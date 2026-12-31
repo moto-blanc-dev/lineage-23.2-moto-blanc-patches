@@ -1,0 +1,33 @@
+From f9aa11fbc0debce00f2b2f0173f6721c4dad9266 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 15:12:28 +0800
+Subject: [PATCH 21/22] blanc: reset brightness cache and cancel touches on
+ HWC2 DOZE transition
+
+---
+ hwcomposer_blanc/BlancHwc2.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/hwcomposer_blanc/BlancHwc2.cpp b/hwcomposer_blanc/BlancHwc2.cpp
+index 2759a62..7d660fb 100644
+--- a/hwcomposer_blanc/BlancHwc2.cpp
++++ b/hwcomposer_blanc/BlancHwc2.cpp
+@@ -1382,6 +1382,8 @@ int32_t BlancHwc2Device::setPowerMode(hwc2_display_t display, int32_t mode) {
+         if (!dpy.powerModeSent || dpy.powerMode != mode) {
+             dpy.powerMode = mode;
+             dpy.powerModeSent = true;
++            // Clear cached brightness so post-transition ON/DOZE brightness is always forwarded.
++            dpy.lastBrightness = -1.0f;
+             changed = true;
+         }
+     }
+@@ -1391,6 +1393,9 @@ int32_t BlancHwc2Device::setPowerMode(hwc2_display_t display, int32_t mode) {
+         mDisplays[display].resetHistoryOnWake.store(true, std::memory_order_release);
+         mReleaseCv.notify_all();
+         cancelDisplayTouches(static_cast<size_t>(display));
++    } else if (changed &&
++               (mode == HWC2_POWER_MODE_DOZE || mode == HWC2_POWER_MODE_DOZE_SUSPEND)) {
++        cancelDisplayTouches(static_cast<size_t>(display));
+     }
+ 
+     if (changed) {

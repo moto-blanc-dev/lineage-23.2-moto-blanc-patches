@@ -1,0 +1,2071 @@
+From 77afa7f5740832d87e65907de00edfdd0ea5aa21 Mon Sep 17 00:00:00 2001
+From: moto-blanc-dev <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 15:34:33 +0800
+Subject: [PATCH 22/22] blanc: implement DSDS dual-SIM Radio AIDL HAL across
+ slot1 and slot2
+
+---
+ radio/BlancRadioHals.cpp      | 580 ++++++++++++++++++----------------
+ radio/BlancRadioHals.h        |  30 +-
+ radio/BlancRadioMessaging.cpp |  64 +++-
+ radio/BlancRadioMessaging.h   |   1 +
+ radio/BlancRadioVoice.cpp     |  31 +-
+ radio/BlancRadioVoice.h       |   1 +
+ radio/ModemBridge.cpp         | 295 ++++++++++++-----
+ radio/ModemBridge.h           |  69 ++--
+ radio/service.cpp             |  39 ++-
+ 9 files changed, 680 insertions(+), 430 deletions(-)
+
+diff --git a/radio/BlancRadioHals.cpp b/radio/BlancRadioHals.cpp
+index 25ba190..9d9658a 100644
+--- a/radio/BlancRadioHals.cpp
++++ b/radio/BlancRadioHals.cpp
+@@ -47,6 +47,9 @@ namespace aidlModem = ::aidl::android::hardware::radio::modem;
+ namespace aidlNet = ::aidl::android::hardware::radio::network;
+ namespace aidlSim = ::aidl::android::hardware::radio::sim;
+ 
++std::mutex BlancRadioModem::sPowerMutex;
++std::array<std::optional<bool>, 2> BlancRadioModem::sSlotPower{};
++
+ namespace {
+ 
+ constexpr auto ok = &ScopedAStatus::ok;
+@@ -69,15 +72,15 @@ std::string digitsOnly(const std::string& in) {
+     return out;
+ }
+ 
+-std::string effectiveImsi(const ModemSnapshot& snap) {
+-    if (!snap.hasRealSim) return "";
+-    std::string d = digitsOnly(snap.simImsi);
++std::string effectiveImsi(const SlotSnapshot& slot) {
++    if (!slot.hasRealSim) return "";
++    std::string d = digitsOnly(slot.simImsi);
+     if (d.size() >= 14 && d.size() <= 15) return d;
+     // Only fall back to SIM HOME operator code (never visited network operatorCode/mcc/mnc!).
+-    std::string simOp = digitsOnly(snap.simOperatorCode);
++    std::string simOp = digitsOnly(slot.simOperatorCode);
+     if (simOp.size() < 5) {
+-        std::string smcc = digitsOnly(snap.simMcc);
+-        std::string smnc = digitsOnly(snap.simMnc);
++        std::string smcc = digitsOnly(slot.simMcc);
++        std::string smnc = digitsOnly(slot.simMnc);
+         if (smcc.size() == 3 && (smnc.size() == 2 || smnc.size() == 3)) {
+             simOp = smcc + smnc;
+         }
+@@ -93,13 +96,11 @@ std::string effectiveImsi(const ModemSnapshot& snap) {
+     return "";
+ }
+ 
+-std::string effectiveIccid(const ModemSnapshot& snap) {
+-    if (!snap.hasRealSim) return "";
+-    std::string d = digitsOnly(snap.simIccid);
++std::string effectiveIccid(const SlotSnapshot& slot) {
++    if (!slot.hasRealSim) return "";
++    std::string d = digitsOnly(slot.simIccid);
+     if (d.size() >= 10 && d.size() <= 20) return d;
+-    // Rare modem quirk where IMSI is available without ICCID: derive a deterministic
+-    // SIM-specific ICCID from IMSI rather than hardcoding another carrier's ICCID.
+-    std::string imsi = effectiveImsi(snap);
++    std::string imsi = effectiveImsi(slot);
+     if (imsi.size() >= 14) {
+         std::string synth = "89000" + imsi;
+         if (synth.size() > 20) synth.resize(20);
+@@ -108,12 +109,12 @@ std::string effectiveIccid(const ModemSnapshot& snap) {
+     return "";
+ }
+ 
+-uint8_t resolveSimMncLength(const ModemSnapshot& snap) {
+-    std::string smnc = digitsOnly(snap.simMnc);
++uint8_t resolveSimMncLength(const SlotSnapshot& slot) {
++    std::string smnc = digitsOnly(slot.simMnc);
+     if (smnc.size() == 2 || smnc.size() == 3) {
+         return static_cast<uint8_t>(smnc.size());
+     }
+-    std::string simOp = digitsOnly(snap.simOperatorCode);
++    std::string simOp = digitsOnly(slot.simOperatorCode);
+     if (simOp.size() == 5) return 2;
+     if (simOp.size() == 6) return 3;
+     return 0;
+@@ -218,24 +219,24 @@ bool decodeNonFfHex(const std::string& hex, std::vector<uint8_t>& out) {
+     return true;
+ }
+ 
+-std::string registeredMcc(const ModemSnapshot& snap) {
+-    std::string d = digitsOnly(snap.mcc);
++std::string registeredMcc(const SlotSnapshot& slot) {
++    std::string d = digitsOnly(slot.mcc);
+     if (d.size() == 3) return d;
+-    std::string op = digitsOnly(snap.operatorCode);
++    std::string op = digitsOnly(slot.operatorCode);
+     if (op.size() >= 5) return op.substr(0, 3);
+     return "";
+ }
+ 
+-std::string registeredMnc(const ModemSnapshot& snap) {
+-    std::string d = digitsOnly(snap.mnc);
++std::string registeredMnc(const SlotSnapshot& slot) {
++    std::string d = digitsOnly(slot.mnc);
+     if (d.size() == 2 || d.size() == 3) return d;
+-    std::string op = digitsOnly(snap.operatorCode);
++    std::string op = digitsOnly(slot.operatorCode);
+     if (op.size() >= 5) return op.substr(3);
+     return "";
+ }
+ 
+-bool isSimAvailable(const ModemSnapshot& snap) {
+-    return snap.hasRealSim && !effectiveIccid(snap).empty() && !effectiveImsi(snap).empty();
++bool isSimAvailable(const SlotSnapshot& slot) {
++    return slot.hasRealSim && !effectiveIccid(slot).empty() && !effectiveImsi(slot).empty();
+ }
+ 
+ }  // namespace
+@@ -276,6 +277,8 @@ ScopedAStatus BlancRadioConfig::setNumOfLiveModems(int32_t serial, int8_t numOfL
+ ScopedAStatus BlancRadioConfig::setPreferredDataModem(int32_t serial, int8_t modemId) {
+     LOG_CALL << static_cast<int>(modemId);
+     if (modemId == 0 || modemId == 1) {
++        (void)mBridge->setPreferredDataSlot(static_cast<int32_t>(modemId));
++        (void)mBridge->refreshNow();
+         respond()->setPreferredDataModemResponse(noError(serial));
+     } else {
+         respond()->setPreferredDataModemResponse(
+@@ -286,43 +289,43 @@ ScopedAStatus BlancRadioConfig::setPreferredDataModem(int32_t serial, int8_t mod
+ 
+ std::vector<aidlConfig::SimSlotStatus> BlancRadioConfig::buildSlotsStatus(
+         const ModemSnapshot& snap) {
+-    const bool sim1Present = isSimAvailable(snap);
+-    aidlConfig::SimSlotStatus slot0{
+-            .cardState = sim1Present ? aidlSim::CardStatus::STATE_PRESENT
++    std::vector<aidlConfig::SimSlotStatus> res;
++    res.reserve(2);
++    for (int32_t i = 0; i < 2; ++i) {
++        const auto& s = snap.slot(i);
++        const bool present = isSimAvailable(s);
++        // Keep eid="" because Waydroid has no LPA / EuiccService; UiccSlot treats non-empty
++        // EID as EuiccCard and blocks subscription loading without an LPA.
++        aidlConfig::SimSlotStatus st{
++                .cardState = present ? aidlSim::CardStatus::STATE_PRESENT
+                                      : aidlSim::CardStatus::STATE_ABSENT,
+-            .atr = "",
+-            .eid = "",
+-            .portInfo = {{
+-                    .iccId = sim1Present ? effectiveIccid(snap) : "",
+-                    .logicalSlotId = 0,
+-                    .portActive = true,
+-            }},
+-    };
+-    // Hardware is dual-SIM (2 IMEIs), while currently only slot 1 is wired to ModemManager.
+-    aidlConfig::SimSlotStatus slot1{
+-            .cardState = aidlSim::CardStatus::STATE_ABSENT,
+-            .atr = "",
+-            .eid = "",
+-            .portInfo = {{
+-                    .iccId = "",
+-                    .logicalSlotId = 1,
+-                    .portActive = true,
+-            }},
+-    };
+-    return {slot0, slot1};
++                .atr = "",
++                .eid = "",
++                .portInfo = {{
++                        .iccId = present ? effectiveIccid(s) : "",
++                        .logicalSlotId = i,
++                        .portActive = true,
++                }},
++        };
++        res.push_back(std::move(st));
++    }
++    return res;
+ }
+ 
+ void BlancRadioConfig::onModemChanged(const ModemSnapshot& snap) {
+-    const bool simPresent = isSimAvailable(snap);
+-    const std::string iccid = simPresent ? effectiveIccid(snap) : "";
+     bool changed = false;
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+-        if (!mLastSlotPresent.has_value() || *mLastSlotPresent != simPresent ||
+-            mLastSlotIccid != iccid) {
+-            mLastSlotPresent = simPresent;
+-            mLastSlotIccid = iccid;
+-            changed = true;
++        for (int32_t i = 0; i < 2; ++i) {
++            const auto& s = snap.slot(i);
++            const bool present = isSimAvailable(s);
++            const std::string iccid = present ? effectiveIccid(s) : "";
++            if (!mLastSlotPresent[i].has_value() || *mLastSlotPresent[i] != present ||
++                mLastSlotIccid[i] != iccid) {
++                mLastSlotPresent[i] = present;
++                mLastSlotIccid[i] = iccid;
++                changed = true;
++            }
+         }
+     }
+     if (changed) {
+@@ -334,12 +337,14 @@ void BlancRadioConfig::onModemChanged(const ModemSnapshot& snap) {
+ ScopedAStatus BlancRadioConfig::getSimSlotsStatus(int32_t serial) {
+     LOG_CALL;
+     ModemSnapshot snap = mBridge->getSnapshot();
+-    const bool simPresent = isSimAvailable(snap);
+-    const std::string iccid = simPresent ? effectiveIccid(snap) : "";
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+-        mLastSlotPresent = simPresent;
+-        mLastSlotIccid = iccid;
++        for (int32_t i = 0; i < 2; ++i) {
++            const auto& s = snap.slot(i);
++            const bool present = isSimAvailable(s);
++            mLastSlotPresent[i] = present;
++            mLastSlotIccid[i] = present ? effectiveIccid(s) : "";
++        }
+     }
+     respond()->getSimSlotsStatusResponse(noError(serial), buildSlotsStatus(snap));
+     return ok();
+@@ -358,18 +363,22 @@ BlancRadioModem::BlancRadioModem(std::shared_ptr<minimal::SlotContext> context,
+ 
+ bool BlancRadioModem::buildImeiInfo(const ModemSnapshot& snap,
+                                     aidlModem::ImeiInfo& out) const {
+-    const std::string rawImei = isPrimarySlot() ? snap.imei : snap.imei2;
++    const int32_t idx = slotIdx();
++    std::string rawImei = snap.slot(idx).imei;
++    if (rawImei.empty()) {
++        rawImei = (idx == 0) ? snap.imei : snap.imei2;
++    }
+     const std::string imei = digitsOnly(rawImei);
+     if (imei.size() < 14 || imei.size() > 16) {
+         return false;
+     }
+-    std::string svn = digitsOnly(snap.imeiSv);
++    std::string svn = digitsOnly(snap.slot(idx).imeiSv.empty() ? snap.imeiSv : snap.slot(idx).imeiSv);
+     if (svn.empty()) {
+         svn = "01";
+     }
+     out = aidlModem::ImeiInfo{
+-            .type = isPrimarySlot() ? aidlModem::ImeiInfo::ImeiType::PRIMARY
+-                                    : aidlModem::ImeiInfo::ImeiType::SECONDARY,
++            .type = (idx == 0) ? aidlModem::ImeiInfo::ImeiType::PRIMARY
++                               : aidlModem::ImeiInfo::ImeiType::SECONDARY,
+             .imei = imei,
+             .svn = svn,
+     };
+@@ -412,7 +421,7 @@ void BlancRadioModem::onModemChanged(const ModemSnapshot& snap) {
+ 
+ ScopedAStatus BlancRadioModem::getBasebandVersion(int32_t serial) {
+     LOG_CALL;
+-    respond()->getBasebandVersionResponse(noError(serial), "blanc-SM8845-ModemManager");
++    respond()->getBasebandVersionResponse(noError(serial), "blanc-SM8845-DSDS");
+     return ok();
+ }
+ 
+@@ -452,27 +461,27 @@ ScopedAStatus BlancRadioModem::getHardwareConfig(int32_t serial) {
+     const std::string modemUuid = "com.android.minradio.modem" + slotIdxStr;
+     const std::string simUuid = "com.android.minradio.sim" + slotIdxStr;
+ 
+-    aidlModem::HardwareConfig modem1Config{};
+-    modem1Config.type = aidlModem::HardwareConfig::TYPE_MODEM;
+-    modem1Config.uuid = modemUuid;
+-    modem1Config.state = aidlModem::HardwareConfig::STATE_ENABLED;
++    aidlModem::HardwareConfig modemConfig{};
++    modemConfig.type = aidlModem::HardwareConfig::TYPE_MODEM;
++    modemConfig.uuid = modemUuid;
++    modemConfig.state = aidlModem::HardwareConfig::STATE_ENABLED;
+     aidlModem::HardwareConfigModem modemCfg{};
+     modemCfg.rilModel = 0;
+     modemCfg.rat = static_cast<RadioTechnology>(kRatBitmap);
+     modemCfg.maxVoiceCalls = 2;
+     modemCfg.maxDataCalls = 1;
+-    modemCfg.maxStandby = 1;
+-    modem1Config.modem = {modemCfg};
++    modemCfg.maxStandby = 2;
++    modemConfig.modem = {modemCfg};
+ 
+-    aidlModem::HardwareConfig sim1Config{};
+-    sim1Config.type = aidlModem::HardwareConfig::TYPE_SIM;
+-    sim1Config.uuid = simUuid;
+-    sim1Config.state = aidlModem::HardwareConfig::STATE_ENABLED;
++    aidlModem::HardwareConfig simConfig{};
++    simConfig.type = aidlModem::HardwareConfig::TYPE_SIM;
++    simConfig.uuid = simUuid;
++    simConfig.state = aidlModem::HardwareConfig::STATE_ENABLED;
+     aidlModem::HardwareConfigSim simCfg{};
+     simCfg.modemUuid = modemUuid;
+-    sim1Config.sim = {simCfg};
++    simConfig.sim = {simCfg};
+ 
+-    respond()->getHardwareConfigResponse(noError(serial), {modem1Config, sim1Config});
++    respond()->getHardwareConfigResponse(noError(serial), {modemConfig, simConfig});
+     return ok();
+ }
+ 
+@@ -499,29 +508,41 @@ ScopedAStatus BlancRadioModem::getImei(int32_t serial) {
+ 
+ ScopedAStatus BlancRadioModem::setRadioPower(int32_t serial, bool powerOn, bool forEmergencyCall,
+                                              bool preferredForEmergencyCall) {
+-    LOG_CALL << powerOn << ' ' << forEmergencyCall << ' ' << preferredForEmergencyCall;
+-    if (isPrimarySlot()) {
+-        // Only primary slot controls host WWAN (never Wi-Fi/BT via airplane_set, so Wi-Fi/BT
+-        // remain independently usable in Airplane Mode). Also apply on first OFF call even if
+-        // mLastPowerOn was not yet initialized.
+-        bool shouldApply = false;
+-        if (!mLastPowerOn.has_value()) {
+-            if (!powerOn) {
+-                shouldApply = true;
+-            } else {
++    LOG_CALL << "slot=" << slotIdx() << " power=" << powerOn << ' ' << forEmergencyCall << ' '
++             << preferredForEmergencyCall;
++    const int32_t idx = slotIdx();
++    const int32_t other = 1 - idx;
++
++    std::optional<bool> applyWwan;
++    {
++        std::lock_guard<std::mutex> lock(sPowerMutex);
++        const bool hadPrev = sSlotPower[idx].has_value();
++        const bool prevVal = sSlotPower[idx].value_or(false);
++        const bool otherOn = sSlotPower[other].value_or(false);
++        sSlotPower[idx] = powerOn;
++
++        if (powerOn) {
++            if (!hadPrev) {
+                 ModemSnapshot snap = mBridge->getSnapshot();
+                 if (snap.valid && !snap.dataEnabled) {
+-                    shouldApply = true;
++                    applyWwan = true;
+                 }
++            } else if (!prevVal && !otherOn) {
++                applyWwan = true;
++            }
++        } else {
++            // Only disable host WWAN once BOTH slots are powered OFF (e.g. Airplane Mode),
++            // so disabling a single SIM does not cut cellular data for the remaining active SIM.
++            if (!otherOn && (!hadPrev || prevVal)) {
++                applyWwan = false;
+             }
+-        } else if (*mLastPowerOn != powerOn) {
+-            shouldApply = true;
+-        }
+-        if (shouldApply) {
+-            mBridge->setWwanEnabled(powerOn);
+         }
+     }
+-    mLastPowerOn = powerOn;
++
++    if (applyWwan.has_value()) {
++        (void)mBridge->setWwanEnabled(*applyWwan);
++    }
++
+     respond()->setRadioPowerResponse(noError(serial));
+     indicate()->radioStateChanged(RadioIndicationType::UNSOLICITED,
+                                   powerOn ? aidlModem::RadioState::ON
+@@ -534,65 +555,61 @@ ScopedAStatus BlancRadioModem::setRadioPower(int32_t serial, bool powerOn, bool
+ BlancRadioSim::BlancRadioSim(std::shared_ptr<minimal::SlotContext> context,
+                              std::shared_ptr<ModemBridge> bridge)
+     : minimal::RadioSim(std::move(context)), mBridge(std::move(bridge)) {
+-    if (isPrimarySlot()) {
+-        ModemSnapshot snap = mBridge->getSnapshot();
+-        std::lock_guard<std::mutex> lock(mMutex);
+-        syncSimMetadataLocked(snap);
+-    }
++    ModemSnapshot snap = mBridge->getSnapshot();
++    std::lock_guard<std::mutex> lock(mMutex);
++    syncSimMetadataLocked(snap.slot(slotIdx()));
+ }
+ 
+-void BlancRadioSim::syncSimMetadataLocked(const ModemSnapshot& snap) {
+-    if (!isSimAvailable(snap)) {
++void BlancRadioSim::syncSimMetadataLocked(const SlotSnapshot& slot) {
++    if (!isSimAvailable(slot)) {
+         return;
+     }
+ 
+-    const std::string iccid = effectiveIccid(snap);
++    const std::string iccid = effectiveIccid(slot);
+     if (!iccid.empty() && iccid != mLastIccid) {
+         setIccid(iccid);
+     }
+ 
+-    const uint8_t mncLen = resolveSimMncLength(snap);
++    const uint8_t mncLen = resolveSimMncLength(slot);
+     if (mncLen == 2 || mncLen == 3) {
+         mFilesystem->write(minimal::sim::paths::ad, minimal::sim::encodeAd(mncLen));
+     }
+ 
+-    if (!snap.simOperatorName.empty()) {
++    if (!slot.simOperatorName.empty()) {
+         static const minimal::sim::Filesystem::Path kEfSpnPath{
+                 minimal::sim::constants::EF_SPN,
+                 minimal::sim::constants::MF_SIM + minimal::sim::constants::DF_ADF};
+-        mFilesystem->write(kEfSpnPath, encodeSpn(snap.simOperatorName));
++        mFilesystem->write(kEfSpnPath, encodeSpn(slot.simOperatorName));
+     }
+ 
+     std::vector<uint8_t> gidBytes;
+-    if (decodeNonFfHex(snap.simGid1, gidBytes)) {
++    if (decodeNonFfHex(slot.simGid1, gidBytes)) {
+         static const minimal::sim::Filesystem::Path kEfGid1Path{
+                 minimal::sim::constants::EF_GID1,
+                 minimal::sim::constants::MF_SIM + minimal::sim::constants::DF_ADF};
+         mFilesystem->write(kEfGid1Path, std::move(gidBytes));
+     }
+-    if (decodeNonFfHex(snap.simGid2, gidBytes)) {
++    if (decodeNonFfHex(slot.simGid2, gidBytes)) {
+         static const minimal::sim::Filesystem::Path kEfGid2Path{
+                 minimal::sim::constants::EF_GID2,
+                 minimal::sim::constants::MF_SIM + minimal::sim::constants::DF_ADF};
+         mFilesystem->write(kEfGid2Path, std::move(gidBytes));
+     }
+ 
+-    if (!snap.phoneNumber.empty()) {
++    if (!slot.phoneNumber.empty()) {
+         mFilesystem->write(minimal::sim::paths::msisdn,
+-                           minimal::sim::encodeMsisdn(snap.phoneNumber));
++                           minimal::sim::encodeMsisdn(slot.phoneNumber));
+     }
+ }
+ 
+ void BlancRadioSim::onModemChanged(const ModemSnapshot& snap) {
+-    if (!isPrimarySlot()) {
+-        return;
+-    }
+-    const bool present = isSimAvailable(snap);
+-    const std::string iccid = present ? effectiveIccid(snap) : "";
+-    const std::string imsi = present ? effectiveImsi(snap) : "";
++    const auto& slot = snap.slot(slotIdx());
++    const bool present = isSimAvailable(slot);
++    const std::string iccid = present ? effectiveIccid(slot) : "";
++    const std::string imsi = present ? effectiveImsi(slot) : "";
+     const std::string metaSig =
+-            present ? (std::to_string(resolveSimMncLength(snap)) + "|" + snap.simOperatorName +
+-                       "|" + snap.simGid1 + "|" + snap.simGid2)
++            present ? (std::to_string(resolveSimMncLength(slot)) + "|" + slot.simOperatorName +
++                       "|" + slot.simGid1 + "|" + slot.simGid2 + "|" + slot.phoneNumber)
+                     : "";
+ 
+     bool notifyStatusChanged = false;
+@@ -600,15 +617,13 @@ void BlancRadioSim::onModemChanged(const ModemSnapshot& snap) {
+ 
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+-        syncSimMetadataLocked(snap);
++        syncSimMetadataLocked(slot);
+ 
+         if (!mLastSimPresent.has_value()) {
+             mLastSimPresent = present;
+             mLastIccid = iccid;
+             mLastImsi = imsi;
+             mLastSimMetaSig = metaSig;
+-            // Always notify once a real SIM is ready so UiccController re-queries even
+-            // if an earlier getIccCardStatus returned ABSENT before onModemChanged ran.
+             notifyStatusChanged = present;
+         } else if (present != *mLastSimPresent) {
+             mLastSimPresent = present;
+@@ -640,40 +655,20 @@ void BlancRadioSim::onModemChanged(const ModemSnapshot& snap) {
+ }
+ 
+ ScopedAStatus BlancRadioSim::getIccCardStatus(int32_t serial) {
+-    LOG_CALL;
+-    if (!isPrimarySlot()) {
+-        aidlSim::CardStatus absentStatus{
+-                .cardState = aidlSim::CardStatus::STATE_ABSENT,
+-                .universalPinState = aidlSim::PinState::DISABLED,
+-                .gsmUmtsSubscriptionAppIndex = -1,
+-                .imsSubscriptionAppIndex = -1,
+-                .applications = {},
+-                .atr = "",
+-                .iccid = "",
+-                .eid = "",
+-                .slotMap =
+-                        {
+-                                .physicalSlotId = 1,
+-                                .portId = 0,
+-                        },
+-                .supportedMepMode = aidlConfig::MultipleEnabledProfilesMode::NONE,
+-        };
+-        respond()->getIccCardStatusResponse(noError(serial), absentStatus);
+-        return ok();
+-    }
+-
++    LOG_CALL << "slot=" << slotIdx();
+     ModemSnapshot snap = mBridge->getSnapshot();
+-    const bool simPresent = isSimAvailable(snap);
+-    const std::string iccid = simPresent ? effectiveIccid(snap) : "";
+-    const std::string imsi = simPresent ? effectiveImsi(snap) : "";
++    const auto& slot = snap.slot(slotIdx());
++    const bool simPresent = isSimAvailable(slot);
++    const std::string iccid = simPresent ? effectiveIccid(slot) : "";
++    const std::string imsi = simPresent ? effectiveImsi(slot) : "";
+     const std::string metaSig =
+-            simPresent ? (std::to_string(resolveSimMncLength(snap)) + "|" + snap.simOperatorName +
+-                          "|" + snap.simGid1 + "|" + snap.simGid2)
++            simPresent ? (std::to_string(resolveSimMncLength(slot)) + "|" + slot.simOperatorName +
++                          "|" + slot.simGid1 + "|" + slot.simGid2 + "|" + slot.phoneNumber)
+                        : "";
+ 
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+-        syncSimMetadataLocked(snap);
++        syncSimMetadataLocked(slot);
+         mLastSimPresent = simPresent;
+         mLastIccid = iccid;
+         mLastImsi = imsi;
+@@ -692,7 +687,7 @@ ScopedAStatus BlancRadioSim::getIccCardStatus(int32_t serial) {
+             .eid = "",
+             .slotMap =
+                     {
+-                            .physicalSlotId = 0,
++                            .physicalSlotId = slotIdx(),
+                             .portId = 0,
+                     },
+             .supportedMepMode = aidlConfig::MultipleEnabledProfilesMode::NONE,
+@@ -709,13 +704,9 @@ ScopedAStatus BlancRadioSim::getIccCardStatus(int32_t serial) {
+ }
+ 
+ ScopedAStatus BlancRadioSim::getImsiForApp(int32_t serial, const std::string& aid) {
+-    LOG_CALL << aid;
+-    if (!isPrimarySlot()) {
+-        respond()->getImsiForAppResponse(errorResponse(serial, RadioError::SIM_ABSENT), "");
+-        return ok();
+-    }
++    LOG_CALL << "slot=" << slotIdx() << " aid=" << aid;
+     ModemSnapshot snap = mBridge->getSnapshot();
+-    std::string imsi = effectiveImsi(snap);
++    std::string imsi = effectiveImsi(snap.slot(slotIdx()));
+     if (imsi.empty()) {
+         respond()->getImsiForAppResponse(errorResponse(serial, RadioError::SIM_ABSENT), "");
+         return ok();
+@@ -730,9 +721,9 @@ BlancRadioNetwork::BlancRadioNetwork(std::shared_ptr<minimal::SlotContext> conte
+                                      std::shared_ptr<ModemBridge> bridge)
+     : minimal::RadioNetwork(std::move(context)), mBridge(std::move(bridge)) {}
+ 
+-RadioTechnology BlancRadioNetwork::mapRat(const ModemSnapshot& snap) {
+-    std::string code = toLowerAscii(snap.accessTechCode);
+-    std::string tech = toLowerAscii(snap.accessTech);
++RadioTechnology BlancRadioNetwork::mapRat(const SlotSnapshot& slot) {
++    std::string code = toLowerAscii(slot.accessTechCode);
++    std::string tech = toLowerAscii(slot.accessTech);
+     if (code.find("5g") != std::string::npos || code == "nr" ||
+         tech.find("5g") != std::string::npos || tech.find("nr") != std::string::npos) {
+         return RadioTechnology::NR;
+@@ -752,8 +743,19 @@ RadioTechnology BlancRadioNetwork::mapRat(const ModemSnapshot& snap) {
+     return RadioTechnology::LTE;
+ }
+ 
+-aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const ModemSnapshot& snap) {
+-    std::string reg = toLowerAscii(snap.registrationState);
++aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const SlotSnapshot& slot) {
++    if (!isSimAvailable(slot)) {
++        return aidlNet::RegStateResult{
++                .regState = aidlNet::RegState::NOT_REG_MT_NOT_SEARCHING_OP,
++                .rat = RadioTechnology::UNKNOWN,
++                .reasonForDenial = aidlNet::RegistrationFailCause::NONE,
++                .cellIdentity = aidlNet::CellIdentityLte{},
++                .registeredPlmn = "",
++                .accessTechnologySpecificInfo = {},
++        };
++    }
++
++    std::string reg = toLowerAscii(slot.registrationState);
+     aidlNet::RegState regState = aidlNet::RegState::NOT_REG_MT_NOT_SEARCHING_OP;
+     if (reg == "home") {
+         regState = aidlNet::RegState::REG_HOME;
+@@ -763,18 +765,25 @@ aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const ModemSnapshot& sn
+         regState = aidlNet::RegState::NOT_REG_MT_SEARCHING_OP;
+     } else if (reg == "denied") {
+         regState = aidlNet::RegState::REG_DENIED;
+-    } else if (snap.dataConnected || snap.state == "connected" || snap.state == "registered") {
+-        regState = snap.roaming ? aidlNet::RegState::REG_ROAMING : aidlNet::RegState::REG_HOME;
++    } else if (slot.dataConnected || slot.state == "connected" || slot.state == "registered") {
++        regState = slot.roaming ? aidlNet::RegState::REG_ROAMING : aidlNet::RegState::REG_HOME;
+     }
+ 
+     const bool registered = (regState == aidlNet::RegState::REG_HOME ||
+                              regState == aidlNet::RegState::REG_ROAMING);
+-    const std::string mcc = registered ? registeredMcc(snap) : "";
+-    const std::string mnc = registered ? registeredMnc(snap) : "";
++    const std::string mcc = registered ? registeredMcc(slot) : "";
++    const std::string mnc = registered ? registeredMnc(slot) : "";
+     const std::string plmn = (!mcc.empty() && !mnc.empty()) ? (mcc + mnc) : "";
+-    const std::string opName = registered ? (!snap.operatorName.empty() ? snap.operatorName : plmn)
++    const std::string opName = registered ? (!slot.operatorName.empty() ? slot.operatorName : plmn)
+                                           : "";
+ 
++    const int32_t validTac =
++            (slot.tac > 0 && slot.tac <= 65535u) ? static_cast<int32_t>(slot.tac) : 1040;
++    const int32_t validCi =
++            (slot.cellId > 0 && slot.cellId <= 268435455u)
++                    ? static_cast<int32_t>(slot.cellId)
++                    : 12345;
++
+     aidlNet::OperatorInfo opInfo{
+             .alphaLong = opName,
+             .alphaShort = opName,
+@@ -783,7 +792,7 @@ aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const ModemSnapshot& sn
+                                  : aidlNet::OperatorInfo::STATUS_UNKNOWN,
+     };
+ 
+-    RadioTechnology rat = registered ? mapRat(snap) : RadioTechnology::UNKNOWN;
++    RadioTechnology rat = registered ? mapRat(slot) : RadioTechnology::UNKNOWN;
+     aidlNet::CellIdentity cellId;
+     aidlNet::AccessTechnologySpecificInfo techInfo;
+ 
+@@ -791,9 +800,9 @@ aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const ModemSnapshot& sn
+         aidlNet::CellIdentityNr nr{
+                 .mcc = mcc,
+                 .mnc = mnc,
+-                .nci = 12345,
++                .nci = (slot.cellId > 0) ? static_cast<int64_t>(slot.cellId) : 12345,
+                 .pci = 101,
+-                .tac = 1040,
++                .tac = validTac,
+                 .nrarfcn = 632628,
+                 .operatorNames = opInfo,
+                 .additionalPlmns = {},
+@@ -809,8 +818,8 @@ aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const ModemSnapshot& sn
+         aidlNet::CellIdentityWcdma wcdma{
+                 .mcc = mcc,
+                 .mnc = mnc,
+-                .lac = 1040,
+-                .cid = 12345,
++                .lac = validTac,
++                .cid = validCi,
+                 .psc = 100,
+                 .uarfcn = 10700,
+                 .operatorNames = opInfo,
+@@ -822,8 +831,10 @@ aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const ModemSnapshot& sn
+         aidlNet::CellIdentityGsm gsm{
+                 .mcc = mcc,
+                 .mnc = mnc,
+-                .lac = 1040,
+-                .cid = 12345,
++                .lac = validTac,
++                .cid = (slot.cellId > 0 && slot.cellId <= 65535u)
++                               ? static_cast<int32_t>(slot.cellId)
++                               : 12345,
+                 .arfcn = 50,
+                 .bsic = 1,
+                 .operatorNames = opInfo,
+@@ -834,9 +845,9 @@ aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const ModemSnapshot& sn
+         aidlNet::CellIdentityLte lte{
+                 .mcc = mcc,
+                 .mnc = mnc,
+-                .ci = 12345,
++                .ci = validCi,
+                 .pci = 102,
+-                .tac = 1040,
++                .tac = validTac,
+                 .earfcn = 1850,
+                 .operatorNames = opInfo,
+                 .bandwidth = 20000,
+@@ -860,18 +871,21 @@ aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const ModemSnapshot& sn
+     };
+ }
+ 
+-aidlNet::SignalStrength BlancRadioNetwork::buildSignalStrength(const ModemSnapshot& snap) {
++aidlNet::SignalStrength BlancRadioNetwork::buildSignalStrength(const SlotSnapshot& slot) {
+     auto signal = minimal::structs::makeSignalStrength();
++    if (!isSimAvailable(slot)) {
++        return signal;
++    }
+ 
+-    int32_t dbm = snap.signalDbm;
++    int32_t dbm = slot.signalDbm;
+     if (dbm > -44 || dbm < -140) {
+-        int32_t q = std::clamp(snap.signalQuality, 0, 100);
+-        dbm = -120 + (q * 60) / 100;  // 0% -> -120 dBm, 88% -> -67 dBm, 100% -> -60 dBm
++        int32_t q = std::clamp(slot.signalQuality, 0, 100);
++        dbm = -120 + (q * 60) / 100;
+     }
+     int32_t rsrpPos = minimal::structs::validateRsrp(dbm);
+     int32_t asu = minimal::structs::rssiToSignalStrength(dbm);
+ 
+-    RadioTechnology rat = mapRat(snap);
++    RadioTechnology rat = mapRat(slot);
+     if (rat == RadioTechnology::NR) {
+         signal.nr.ssRsrp = rsrpPos;
+         signal.nr.ssRsrq = 10;
+@@ -901,57 +915,53 @@ aidlNet::SignalStrength BlancRadioNetwork::buildSignalStrength(const ModemSnapsh
+ }
+ 
+ void BlancRadioNetwork::onModemChanged(const ModemSnapshot& snap) {
+-    if (!isPrimarySlot()) {
+-        return;
++    const auto& slot = snap.slot(slotIdx());
++    const std::string sig = std::to_string(isSimAvailable(slot) ? 1 : 0) + "|" +
++                            slot.state + "|" + slot.registrationState + "|" +
++                            (slot.roaming ? "1" : "0") + "|" + slot.operatorCode + "|" +
++                            slot.operatorName + "|" + slot.accessTechCode + "|" +
++                            std::to_string(slot.signalLevel) + "|" +
++                            std::to_string(slot.cellId) + "|" + std::to_string(slot.tac);
++    bool changed = false;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (sig != mLastNetSig) {
++            mLastNetSig = sig;
++            changed = true;
++        }
+     }
++    if (!changed) return;
++
+     indicate()->networkStateChanged(RadioIndicationType::UNSOLICITED);
+-    indicate()->currentSignalStrength(RadioIndicationType::UNSOLICITED, buildSignalStrength(snap));
++    indicate()->currentSignalStrength(RadioIndicationType::UNSOLICITED, buildSignalStrength(slot));
+     indicate()->cellInfoList(RadioIndicationType::UNSOLICITED, getCellInfoListBase());
+ }
+ 
+ ScopedAStatus BlancRadioNetwork::getDataRegistrationState(int32_t serial) {
+-    LOG_CALL;
+-    if (!isPrimarySlot()) {
+-        respond()->getDataRegistrationStateResponse(noError(serial), buildRegState({}));
+-        return ok();
+-    }
+-    respond()->getDataRegistrationStateResponse(noError(serial),
+-                                                buildRegState(mBridge->getSnapshot()));
++    LOG_CALL << "slot=" << slotIdx();
++    respond()->getDataRegistrationStateResponse(
++            noError(serial), buildRegState(mBridge->getSnapshot().slot(slotIdx())));
+     return ok();
+ }
+ 
+ ScopedAStatus BlancRadioNetwork::getVoiceRegistrationState(int32_t serial) {
+-    LOG_CALL;
+-    if (!isPrimarySlot()) {
+-        respond()->getVoiceRegistrationStateResponse(noError(serial), buildRegState({}));
+-        return ok();
+-    }
+-    respond()->getVoiceRegistrationStateResponse(noError(serial),
+-                                                 buildRegState(mBridge->getSnapshot()));
++    LOG_CALL << "slot=" << slotIdx();
++    respond()->getVoiceRegistrationStateResponse(
++            noError(serial), buildRegState(mBridge->getSnapshot().slot(slotIdx())));
+     return ok();
+ }
+ 
+ ScopedAStatus BlancRadioNetwork::getVoiceRadioTechnology(int32_t serial) {
+-    LOG_CALL;
+-    if (!isPrimarySlot()) {
+-        respond()->getVoiceRadioTechnologyResponse(noError(serial), RadioTechnology::UNKNOWN);
+-        return ok();
+-    }
+-    ModemSnapshot snap = mBridge->getSnapshot();
+-    auto reg = buildRegState(snap);
++    LOG_CALL << "slot=" << slotIdx();
++    auto reg = buildRegState(mBridge->getSnapshot().slot(slotIdx()));
+     respond()->getVoiceRadioTechnologyResponse(noError(serial), reg.rat);
+     return ok();
+ }
+ 
+ ScopedAStatus BlancRadioNetwork::getSignalStrength(int32_t serial) {
+-    LOG_CALL;
+-    if (!isPrimarySlot()) {
+-        respond()->getSignalStrengthResponse(noError(serial),
+-                                             minimal::structs::makeSignalStrength());
+-        return ok();
+-    }
+-    respond()->getSignalStrengthResponse(noError(serial),
+-                                         buildSignalStrength(mBridge->getSnapshot()));
++    LOG_CALL << "slot=" << slotIdx();
++    respond()->getSignalStrengthResponse(
++            noError(serial), buildSignalStrength(mBridge->getSnapshot().slot(slotIdx())));
+     return ok();
+ }
+ 
+@@ -973,20 +983,19 @@ ScopedAStatus BlancRadioNetwork::setUsageSetting(int32_t serial,
+ 
+ namespace {
+ 
+-constexpr const char* kCellularIfname = "rmnet0";
+-
+-std::pair<std::string, std::string> resolveRmnetAddrAndGw() {
++std::pair<std::string, std::string> resolveRmnetAddrAndGw(int32_t slotIdx) {
+     // Derive the waydroid0 bridge subnet from eth0 (default 192.168.240.0/24) so
+-    // rmnet0 always gets a non-colliding routable address on waydroid0 (.200/24, gw .1).
++    // rmnet0 gets .200/24 and rmnet1 gets .201/24 (non-colliding with eth0 DHCP, gw .1).
++    const std::string hostOctet = (slotIdx == 1) ? ".201" : ".200";
+     auto ethAddrs = netdevice::getAllAddr4("eth0");
+     for (const auto& addr : ethAddrs) {
+         auto lastDot = addr.rfind('.');
+         if (lastDot != std::string::npos) {
+             std::string prefix = addr.substr(0, lastDot);
+-            return {prefix + ".200", prefix + ".1"};
++            return {prefix + hostOctet, prefix + ".1"};
+         }
+     }
+-    return {"192.168.240.200", "192.168.240.1"};
++    return {"192.168.240" + hostOctet, "192.168.240.1"};
+ }
+ 
+ }  // namespace
+@@ -996,43 +1005,59 @@ BlancRadioData::BlancRadioData(std::shared_ptr<minimal::SlotContext> context,
+     : minimal::RadioData(std::move(context)), mBridge(std::move(bridge)) {}
+ 
+ void BlancRadioData::onModemChanged(const ModemSnapshot& snap) {
+-    if (!isPrimarySlot()) {
+-        return;
+-    }
+-    const bool ready = snap.dataEnabled && snap.dataConnected;
+-    if (!ready) {
+-        auto active = getDataCallListBase();
+-        if (!active.empty()) {
+-            for (const auto& call : active) {
+-                deactivateDataCallBase(call.cid);
+-            }
+-            if (netdevice::exists(kCellularIfname)) {
+-                (void)netdevice::down(kCellularIfname);
++    const int32_t idx = slotIdx();
++    const char* iface = ifname();
++    const auto& s = snap.slot(idx);
++    const bool ready = (snap.preferredDataSlot == idx) && snap.dataEnabled && s.dataConnected;
++
++    bool shouldNudge = false;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (!ready) {
++            auto active = getDataCallListBase();
++            if (!active.empty()) {
++                for (const auto& call : active) {
++                    deactivateDataCallBase(call.cid);
++                }
++                if (netdevice::exists(iface)) {
++                    (void)netdevice::down(iface);
++                }
+             }
++        } else if (!mLastDataConnected && getDataCallListBase().empty()) {
++            shouldNudge = true;
+         }
+-    } else if (!mLastDataConnected && getDataCallListBase().empty()) {
+-        // Modem bearer just came back online (e.g. after Airplane Mode OFF):
+-        // nudge DataNetworkController to call setupDataCall() right away.
++        mLastDataConnected = ready;
++    }
++
++    if (shouldNudge) {
+         indicate()->dataCallListChanged(RadioIndicationType::UNSOLICITED, {});
+     }
+-    mLastDataConnected = ready;
+ }
+ 
+ ScopedAStatus BlancRadioData::setDataAllowed(int32_t serial, bool allow) {
+-    LOG_CALL << allow;
+-    if (!isPrimarySlot()) {
+-        respond()->setDataAllowedResponse(noError(serial));
+-        return ok();
+-    }
+-    mBridge->setDataEnabled(allow);
+-    if (!allow) {
++    LOG_CALL << "slot=" << slotIdx() << " allow=" << allow;
++    const int32_t idx = slotIdx();
++    const char* iface = ifname();
++
++    if (allow) {
++        ModemSnapshot snap = mBridge->getSnapshot();
++        if (snap.preferredDataSlot != idx) {
++            (void)mBridge->setPreferredDataSlot(idx);
++        }
++        if (!snap.dataEnabled) {
++            (void)mBridge->setDataEnabled(true);
++        }
++        (void)mBridge->refreshNow();
++    } else {
++        std::lock_guard<std::mutex> lock(mMutex);
+         auto active = getDataCallListBase();
+         for (const auto& call : active) {
+             deactivateDataCallBase(call.cid);
+         }
+-        if (netdevice::exists(kCellularIfname)) {
+-            (void)netdevice::down(kCellularIfname);
++        if (netdevice::exists(iface)) {
++            (void)netdevice::down(iface);
+         }
++        mLastDataConnected = false;
+     }
+     respond()->setDataAllowedResponse(noError(serial));
+     return ok();
+@@ -1040,14 +1065,14 @@ ScopedAStatus BlancRadioData::setDataAllowed(int32_t serial, bool allow) {
+ 
+ ScopedAStatus BlancRadioData::deactivateDataCall(int32_t serial, int32_t cid,
+                                                  aidlData::DataRequestReason reason) {
+-    LOG_CALL << cid << ' ' << reason;
+-    if (!isPrimarySlot()) {
+-        respond()->deactivateDataCallResponse(noError(serial));
+-        return ok();
+-    }
+-    deactivateDataCallBase(cid);
+-    if (getDataCallListBase().empty() && netdevice::exists(kCellularIfname)) {
+-        (void)netdevice::down(kCellularIfname);
++    LOG_CALL << "slot=" << slotIdx() << " cid=" << cid << ' ' << reason;
++    const char* iface = ifname();
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        deactivateDataCallBase(cid);
++        if (getDataCallListBase().empty() && netdevice::exists(iface)) {
++            (void)netdevice::down(iface);
++        }
+     }
+     respond()->deactivateDataCallResponse(noError(serial));
+     return ok();
+@@ -1059,13 +1084,17 @@ ScopedAStatus BlancRadioData::setupDataCall(
+         const std::vector<aidlData::LinkAddress>& addresses, const std::vector<std::string>& dnses,
+         int32_t pduSessId, const std::optional<aidlData::SliceInfo>& sliceInfo,
+         bool matchAllRuleAllowed) {
+-    LOG_CALL << accessNetwork << " profile=" << dataProfileInfo.profileId
++    const int32_t idx = slotIdx();
++    const char* iface = ifname();
++    LOG_CALL << "slot=" << idx << " if=" << iface << " net=" << accessNetwork
++             << " profile=" << dataProfileInfo.profileId
+              << " roaming=" << roamingAllowed << " reason=" << reason
+              << " addrs=" << addresses.size() << " dns=" << dnses.size()
+              << " pdu=" << pduSessId << " slice=" << sliceInfo.has_value()
+              << " matchAll=" << matchAllRuleAllowed;
+ 
+-    if (!isPrimarySlot()) {
++    ModemSnapshot snap = mBridge->getSnapshot();
++    if (!isSimAvailable(snap.slot(idx))) {
+         aidlData::SetupDataCallResult failResult{};
+         failResult.cause = aidlData::DataCallFailCause::NETWORK_FAILURE;
+         failResult.suggestedRetryTime = RadioConst::VALUE_UNAVAILABLE_LONG;
+@@ -1077,14 +1106,20 @@ ScopedAStatus BlancRadioData::setupDataCall(
+         return ok();
+     }
+ 
+-    ModemSnapshot snap = mBridge->getSnapshot();
++    if (snap.preferredDataSlot != idx) {
++        (void)mBridge->setPreferredDataSlot(idx);
++        (void)mBridge->refreshNow();
++        snap = mBridge->getSnapshot();
++    }
+     if (!snap.dataEnabled) {
+-        mBridge->setDataEnabled(true);
+-        mBridge->refreshNow();
++        (void)mBridge->setDataEnabled(true);
++        (void)mBridge->refreshNow();
+         snap = mBridge->getSnapshot();
+     }
+ 
+-    if (!snap.dataEnabled || (!snap.dataConnected && snap.valid && snap.state != "connected")) {
++    const auto& s = snap.slot(idx);
++    if (snap.preferredDataSlot != idx || !snap.dataEnabled ||
++        (!s.dataConnected && s.valid && s.state != "connected")) {
+         aidlData::SetupDataCallResult failResult{};
+         failResult.cause = aidlData::DataCallFailCause::NETWORK_FAILURE;
+         failResult.suggestedRetryTime = 2000;
+@@ -1096,24 +1131,25 @@ ScopedAStatus BlancRadioData::setupDataCall(
+         return ok();
+     }
+ 
+-    // Reuse existing active data call on rmnet0 if already established.
+-    auto existing = getDataCallListBase();
+-    if (!existing.empty()) {
+-        respond()->setupDataCallResponse(noError(serial), existing.front());
+-        return ok();
++    // Reuse existing active data call on this slot's rmnet interface if already established.
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        auto existing = getDataCallListBase();
++        if (!existing.empty()) {
++            respond()->setupDataCallResponse(noError(serial), existing.front());
++            return ok();
++        }
+     }
+ 
+-    if (!netdevice::exists(kCellularIfname)) {
+-        // Fallback if LXC veth rmnet0 wasn't attached yet; try creating dummy so
+-        // Telephony DataNetwork does not crash.
+-        (void)netdevice::add(kCellularIfname, "dummy");
++    if (!netdevice::exists(iface)) {
++        (void)netdevice::add(iface, "dummy");
+     }
+ 
+-    auto [rmnetIp, rmnetGw] = resolveRmnetAddrAndGw();
+-    bool ifaceOk = netdevice::exists(kCellularIfname);
++    auto [rmnetIp, rmnetGw] = resolveRmnetAddrAndGw(idx);
++    bool ifaceOk = netdevice::exists(iface);
+     if (ifaceOk) {
+-        (void)netdevice::setAddr4(kCellularIfname, rmnetIp, 24);
+-        ifaceOk = netdevice::up(kCellularIfname);
++        (void)netdevice::setAddr4(iface, rmnetIp, 24);
++        ifaceOk = netdevice::up(iface);
+     }
+ 
+     if (!ifaceOk) {
+@@ -1135,8 +1171,8 @@ ScopedAStatus BlancRadioData::setupDataCall(
+             resolvedDns.push_back(ip);
+         }
+     };
+-    pushUniqueDns(snap.dns1);
+-    pushUniqueDns(snap.dns2);
++    pushUniqueDns(s.dns1);
++    pushUniqueDns(s.dns2);
+     pushUniqueDns(rmnetGw);
+     pushUniqueDns("223.5.5.5");
+     pushUniqueDns("8.8.8.8");
+@@ -1147,7 +1183,7 @@ ScopedAStatus BlancRadioData::setupDataCall(
+             .cid = setupDataCallCid(),
+             .active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_ACTIVE,
+             .type = aidlData::PdpProtocolType::IP,
+-            .ifname = kCellularIfname,
++            .ifname = iface,
+             .addresses = {{
+                     .address = rmnetIp + "/24",
+                     .addressProperties = 0,
+@@ -1167,7 +1203,11 @@ ScopedAStatus BlancRadioData::setupDataCall(
+             .trafficDescriptors = {},
+     };
+ 
+-    setupDataCallBase(result);
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        setupDataCallBase(result);
++        mLastDataConnected = true;
++    }
+     respond()->setupDataCallResponse(noError(serial), result);
+     return ok();
+ }
+diff --git a/radio/BlancRadioHals.h b/radio/BlancRadioHals.h
+index 5cbf1a0..d45e010 100644
+--- a/radio/BlancRadioHals.h
++++ b/radio/BlancRadioHals.h
+@@ -18,6 +18,7 @@
+ #include <libminradio/network/RadioNetwork.h>
+ #include <libminradio/sim/RadioSim.h>
+ 
++#include <array>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
+@@ -44,8 +45,8 @@ class BlancRadioConfig : public minimal::RadioConfig {
+ 
+     std::shared_ptr<ModemBridge> mBridge;
+     std::mutex mMutex;
+-    std::optional<bool> mLastSlotPresent;
+-    std::string mLastSlotIccid;
++    std::array<std::optional<bool>, 2> mLastSlotPresent{};
++    std::array<std::string, 2> mLastSlotIccid{};
+ };
+ 
+ class BlancRadioModem : public minimal::RadioModem {
+@@ -65,15 +66,17 @@ class BlancRadioModem : public minimal::RadioModem {
+                                        bool preferredForEmergencyCall) override;
+ 
+   private:
+-    bool isPrimarySlot() const { return mContext->getSlotIndex() == 1; }
++    int32_t slotIdx() const { return (mContext->getSlotIndex() == 2) ? 1 : 0; }
+     bool buildImeiInfo(const ModemSnapshot& snap,
+                        ::aidl::android::hardware::radio::modem::ImeiInfo& out) const;
+ 
+     std::shared_ptr<ModemBridge> mBridge;
+     std::mutex mMutex;
+-    std::optional<bool> mLastPowerOn;
+     std::string mLastReportedImei;
+     std::string mLastReportedSvn;
++
++    static std::mutex sPowerMutex;
++    static std::array<std::optional<bool>, 2> sSlotPower;
+ };
+ 
+ class BlancRadioSim : public minimal::RadioSim {
+@@ -88,8 +91,8 @@ class BlancRadioSim : public minimal::RadioSim {
+     ::ndk::ScopedAStatus getImsiForApp(int32_t serial, const std::string& aid) override;
+ 
+   private:
+-    bool isPrimarySlot() const { return mContext->getSlotIndex() == 1; }
+-    void syncSimMetadataLocked(const ModemSnapshot& snap);
++    int32_t slotIdx() const { return (mContext->getSlotIndex() == 2) ? 1 : 0; }
++    void syncSimMetadataLocked(const SlotSnapshot& slot);
+ 
+     std::shared_ptr<ModemBridge> mBridge;
+     std::mutex mMutex;
+@@ -117,14 +120,16 @@ class BlancRadioNetwork : public minimal::RadioNetwork {
+             ::aidl::android::hardware::radio::network::UsageSetting usageSetting) override;
+ 
+   private:
+-    bool isPrimarySlot() const { return mContext->getSlotIndex() == 1; }
+-    static ::aidl::android::hardware::radio::RadioTechnology mapRat(const ModemSnapshot& snap);
++    int32_t slotIdx() const { return (mContext->getSlotIndex() == 2) ? 1 : 0; }
++    static ::aidl::android::hardware::radio::RadioTechnology mapRat(const SlotSnapshot& slot);
+     static ::aidl::android::hardware::radio::network::RegStateResult buildRegState(
+-            const ModemSnapshot& snap);
++            const SlotSnapshot& slot);
+     static ::aidl::android::hardware::radio::network::SignalStrength buildSignalStrength(
+-            const ModemSnapshot& snap);
++            const SlotSnapshot& slot);
+ 
+     std::shared_ptr<ModemBridge> mBridge;
++    std::mutex mMutex;
++    std::string mLastNetSig;
+     ::aidl::android::hardware::radio::network::UsageSetting mUsageSetting =
+             ::aidl::android::hardware::radio::network::UsageSetting::VOICE_CENTRIC;
+ };
+@@ -151,8 +156,11 @@ class BlancRadioData : public minimal::RadioData {
+             bool matchAllRuleAllowed) override;
+ 
+   private:
+-    bool isPrimarySlot() const { return mContext->getSlotIndex() == 1; }
++    int32_t slotIdx() const { return (mContext->getSlotIndex() == 2) ? 1 : 0; }
++    const char* ifname() const { return (slotIdx() == 1) ? "rmnet1" : "rmnet0"; }
++
+     std::shared_ptr<ModemBridge> mBridge;
++    std::mutex mMutex;
+     bool mLastDataConnected = false;
+ };
+ 
+diff --git a/radio/BlancRadioMessaging.cpp b/radio/BlancRadioMessaging.cpp
+index b68be26..4d84b8e 100644
+--- a/radio/BlancRadioMessaging.cpp
++++ b/radio/BlancRadioMessaging.cpp
+@@ -65,6 +65,28 @@ size_t utf8ChunkEnd(const std::string& text, size_t start, size_t maxBytes) {
+     return (end > start) ? end : (start + maxBytes);
+ }
+ 
++bool decodeHexPdu(const std::string& hex, std::vector<uint8_t>& out) {
++    out.clear();
++    if (hex.empty() || (hex.size() % 2) != 0) return false;
++    auto nib = [](char c) -> int {
++        if (c >= '0' && c <= '9') return c - '0';
++        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
++        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
++        return -1;
++    };
++    out.reserve(hex.size() / 2);
++    for (size_t i = 0; i < hex.size(); i += 2) {
++        int hi = nib(hex[i]);
++        int lo = nib(hex[i + 1]);
++        if (hi < 0 || lo < 0) {
++            out.clear();
++            return false;
++        }
++        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
++    }
++    return !out.empty();
++}
++
+ }  // namespace
+ 
+ BlancRadioMessaging::BlancRadioMessaging(std::shared_ptr<minimal::SlotContext> context,
+@@ -72,9 +94,6 @@ BlancRadioMessaging::BlancRadioMessaging(std::shared_ptr<minimal::SlotContext> c
+     : minimal::RadioSlotBase(std::move(context)), mBridge(std::move(bridge)) {}
+ 
+ void BlancRadioMessaging::onUpdatedResponseFunctions() {
+-    if (mContext->getSlotIndex() != 1) {
+-        return;
+-    }
+     std::deque<std::vector<uint8_t>> toDeliver;
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+@@ -107,10 +126,20 @@ void BlancRadioMessaging::onSmsReceived(const SmsInfo& sms) {
+         }
+     }
+ 
+-    uint8_t ref = mIncomingConcatRef.fetch_add(1);
+-    auto pdus = encodeSmsDeliverPdus(sms.number, sms.text, sms.timestamp, ref);
++    std::vector<std::vector<uint8_t>> pdus;
++    if (!sms.pduHex.empty()) {
++        std::vector<uint8_t> rawPdu;
++        if (decodeHexPdu(sms.pduHex, rawPdu)) {
++            pdus.push_back(std::move(rawPdu));
++        }
++    }
+     if (pdus.empty()) {
+-        LOG(WARNING) << "Failed to encode SMS-DELIVER PDU for sender=" << sms.number;
++        uint8_t ref = mIncomingConcatRef.fetch_add(1);
++        pdus = encodeSmsDeliverPdus(sms.number, sms.text, sms.timestamp, ref);
++    }
++    if (pdus.empty()) {
++        LOG(WARNING) << "Failed to encode SMS-DELIVER PDU for slot=" << slotIdx()
++                     << " sender=" << sms.number;
+         return;
+     }
+ 
+@@ -133,12 +162,12 @@ void BlancRadioMessaging::onSmsReceived(const SmsInfo& sms) {
+ bool BlancRadioMessaging::sendChunkedUtf8Sms(const std::string& destination,
+                                              const std::string& utf8Text) {
+     if (utf8Text.size() <= kMaxBridgeSmsChunkBytes) {
+-        return mBridge->sendSms(destination, utf8Text);
++        return mBridge->sendSms(slotIdx(), destination, utf8Text);
+     }
+     size_t pos = 0;
+     while (pos < utf8Text.size()) {
+         size_t next = utf8ChunkEnd(utf8Text, pos, kMaxBridgeSmsChunkBytes);
+-        if (!mBridge->sendSms(destination, utf8Text.substr(pos, next - pos))) {
++        if (!mBridge->sendSms(slotIdx(), destination, utf8Text.substr(pos, next - pos))) {
+             return false;
+         }
+         pos = next;
+@@ -158,8 +187,23 @@ void BlancRadioMessaging::handleSendSmsInternal(int32_t serial,
+         }
+     };
+ 
+-    if (mContext->getSlotIndex() != 1) {
+-        reply(errorResponse(serial, RadioError::SIM_ABSENT), makeSendSmsResult(0, "", 500));
++    if (slotIdx() == 1) {
++        // Slot 2 routes raw 3GPP SMS-SUBMIT TPDUs directly through QMI WMS RAW_SEND,
++        // supporting single-part, multipart UDH, GSM-7, UCS-2, and binary SMS natively.
++        std::vector<uint8_t> tpduBytes;
++        if (!decodeHexPdu(message.pdu, tpduBytes) || tpduBytes.size() < 2) {
++            LOG(WARNING) << "Invalid Slot 2 SMS-SUBMIT TPDU hex (len=" << message.pdu.size() << ")";
++            reply(errorResponse(serial, RadioError::INVALID_SMS_FORMAT),
++                  makeSendSmsResult(0, "", 500));
++            return;
++        }
++        int32_t msgRef = static_cast<int32_t>(tpduBytes[1]);
++        if (!mBridge->sendSms(1, "", "", message.pdu)) {
++            reply(errorResponse(serial, RadioError::SMS_SEND_FAIL_RETRY),
++                  makeSendSmsResult(msgRef, "", 332));
++            return;
++        }
++        reply(noError(serial), makeSendSmsResult(msgRef, "", 0));
+         return;
+     }
+ 
+diff --git a/radio/BlancRadioMessaging.h b/radio/BlancRadioMessaging.h
+index 5ee57d6..3b03028 100644
+--- a/radio/BlancRadioMessaging.h
++++ b/radio/BlancRadioMessaging.h
+@@ -97,6 +97,7 @@ class BlancRadioMessaging
+             const ::aidl::android::hardware::radio::messaging::SmsWriteArgs& smsWriteArgs) override;
+ 
+   private:
++    int32_t slotIdx() const { return (mContext->getSlotIndex() == 2) ? 1 : 0; }
+     struct PendingOutgoingConcat {
+         std::vector<std::string> parts;
+         std::vector<bool> received;
+diff --git a/radio/BlancRadioVoice.cpp b/radio/BlancRadioVoice.cpp
+index 7bd6f36..3cc0467 100644
+--- a/radio/BlancRadioVoice.cpp
++++ b/radio/BlancRadioVoice.cpp
+@@ -120,7 +120,7 @@ void BlancRadioVoice::updateFailCauseLocked(const std::string& stateReason) {
+ 
+ std::string BlancRadioVoice::findCallPathByStates(const std::vector<std::string>& preferredStates) {
+     std::vector<CallInfo> calls;
+-    if (mBridge->listCalls(calls)) {
++    if (mBridge->listCalls(slotIdx(), calls)) {
+         std::lock_guard<std::mutex> lock(mMutex);
+         for (const auto& c : calls) {
+             int32_t aidlState = 0;
+@@ -158,12 +158,9 @@ void BlancRadioVoice::notifyCallStateChanged() {
+ }
+ 
+ void BlancRadioVoice::onUpdatedResponseFunctions() {
+-    if (mContext->getSlotIndex() != 1) {
+-        return;
+-    }
+     // If there are already active/incoming calls when Telephony attaches, prompt a poll.
+     std::vector<CallInfo> calls;
+-    if (mBridge->listCalls(calls)) {
++    if (mBridge->listCalls(slotIdx(), calls)) {
+         bool hasActive = false;
+         for (const auto& c : calls) {
+             int32_t st = 0;
+@@ -218,11 +215,7 @@ ScopedAStatus BlancRadioVoice::setResponseFunctions(
+ }
+ 
+ ScopedAStatus BlancRadioVoice::dial(int32_t serial, const aidlVoice::Dial& dialInfo) {
+-    LOG_CALL << dialInfo.address;
+-    if (mContext->getSlotIndex() != 1) {
+-        respond()->dialResponse(errorResponse(serial, RadioError::SIM_ABSENT));
+-        return ok();
+-    }
++    LOG_CALL << "slot=" << slotIdx() << " addr=" << dialInfo.address;
+     bool wasMuted = false;
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+@@ -240,7 +233,7 @@ ScopedAStatus BlancRadioVoice::dial(int32_t serial, const aidlVoice::Dial& dialI
+     }
+ 
+     std::string callPath;
+-    if (!mBridge->dialCall(dialInfo.address, callPath)) {
++    if (!mBridge->dialCall(slotIdx(), dialInfo.address, callPath)) {
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+             mLastFailCause = aidlVoice::LastCallFailCause::ERROR_UNSPECIFIED;
+@@ -279,16 +272,12 @@ ScopedAStatus BlancRadioVoice::emergencyDial(int32_t serial, const aidlVoice::Di
+         respond()->emergencyDialResponse(notSupported(serial));
+         return ok();
+     }
+-    if (mContext->getSlotIndex() != 1) {
+-        respond()->emergencyDialResponse(errorResponse(serial, RadioError::SIM_ABSENT));
+-        return ok();
+-    }
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+         mMuted = false;
+     }
+     std::string callPath;
+-    if (dialInfo.address.empty() || !mBridge->dialCall(dialInfo.address, callPath)) {
++    if (dialInfo.address.empty() || !mBridge->dialCall(slotIdx(), dialInfo.address, callPath)) {
+         respond()->emergencyDialResponse(errorResponse(serial, RadioError::GENERIC_FAILURE));
+         return ok();
+     }
+@@ -348,7 +337,7 @@ ScopedAStatus BlancRadioVoice::hangup(int32_t serial, int32_t gsmIndex) {
+     if (path.empty()) {
+         // Refresh call list in case index wasn't cached yet.
+         std::vector<CallInfo> calls;
+-        if (mBridge->listCalls(calls)) {
++        if (mBridge->listCalls(slotIdx(), calls)) {
+             std::lock_guard<std::mutex> lock(mMutex);
+             std::string soleActive;
+             size_t activeCount = 0;
+@@ -441,13 +430,9 @@ ScopedAStatus BlancRadioVoice::rejectCall(int32_t serial) {
+ }
+ 
+ ScopedAStatus BlancRadioVoice::getCurrentCalls(int32_t serial) {
+-    LOG_CALL;
+-    if (mContext->getSlotIndex() != 1) {
+-        respond()->getCurrentCallsResponse(noError(serial), {});
+-        return ok();
+-    }
++    LOG_CALL << "slot=" << slotIdx();
+     std::vector<CallInfo> liveCalls;
+-    bool okList = mBridge->listCalls(liveCalls);
++    bool okList = mBridge->listCalls(slotIdx(), liveCalls);
+ 
+     std::vector<aidlVoice::Call> aidlCalls;
+     {
+diff --git a/radio/BlancRadioVoice.h b/radio/BlancRadioVoice.h
+index 67af0a3..f6a319b 100644
+--- a/radio/BlancRadioVoice.h
++++ b/radio/BlancRadioVoice.h
+@@ -94,6 +94,7 @@ class BlancRadioVoice : public minimal::RadioSlotBase,
+     ::ndk::ScopedAStatus switchWaitingOrHoldingAndActive(int32_t serial) override;
+ 
+   private:
++    int32_t slotIdx() const { return (mContext->getSlotIndex() == 2) ? 1 : 0; }
+     int32_t getOrAssignIndexLocked(const std::string& path);
+     void releaseIndexLocked(const std::string& path);
+     void updateFailCauseLocked(const std::string& stateReason);
+diff --git a/radio/ModemBridge.cpp b/radio/ModemBridge.cpp
+index fb5ed22..6b9259d 100644
+--- a/radio/ModemBridge.cpp
++++ b/radio/ModemBridge.cpp
+@@ -254,6 +254,17 @@ bool jsonGetInt(const std::string& json, const char* key, int32_t& out) {
+     return true;
+ }
+ 
++bool jsonGetUint32(const std::string& json, const char* key, uint32_t& out) {
++    size_t vs = 0, ve = 0;
++    if (!findTopLevelField(json, 0, json.size(), key, vs, ve)) return false;
++    std::string slice = json.substr(vs, ve - vs);
++    char* end = nullptr;
++    unsigned long v = std::strtoul(slice.c_str(), &end, 10);
++    if (end == slice.c_str()) return false;
++    out = static_cast<uint32_t>(v);
++    return true;
++}
++
+ bool jsonGetString(const std::string& json, const char* key, std::string& out) {
+     size_t vs = 0, ve = 0;
+     if (!findTopLevelField(json, 0, json.size(), key, vs, ve)) return false;
+@@ -306,29 +317,42 @@ std::string digitsOnlyStr(const std::string& in) {
+     return out;
+ }
+ 
+-bool isTransientModemState(const ModemSnapshot& s) {
++bool isTransientSlotState(const SlotSnapshot& s) {
+     if (!s.valid || !s.available) return true;
+     return s.state.empty() || s.state == "unavailable" || s.state == "initializing" ||
+            s.state == "disabled" || s.state == "enabling" || s.state == "disabling" ||
+            s.state == "unknown";
+ }
+ 
+-bool snapshotCoreChanged(const ModemSnapshot& a, const ModemSnapshot& b) {
++bool slotCoreChanged(const SlotSnapshot& a, const SlotSnapshot& b) {
+     return a.valid != b.valid || a.available != b.available ||
+            a.hasRealSim != b.hasRealSim || a.simPresent != b.simPresent ||
+            a.simReady != b.simReady || a.simIccid != b.simIccid ||
+            a.simImsi != b.simImsi || a.simOperatorCode != b.simOperatorCode ||
+            a.simOperatorName != b.simOperatorName || a.simGid1 != b.simGid1 ||
+-           a.simGid2 != b.simGid2 || a.state != b.state ||
+-           a.registrationState != b.registrationState || a.roaming != b.roaming ||
+-           a.operatorCode != b.operatorCode || a.operatorName != b.operatorName ||
++           a.simGid2 != b.simGid2 || a.phoneNumber != b.phoneNumber ||
++           a.state != b.state || a.registrationState != b.registrationState ||
++           a.roaming != b.roaming || a.operatorCode != b.operatorCode ||
++           a.operatorName != b.operatorName || a.accessTechCode != b.accessTechCode ||
++           a.signalLevel != b.signalLevel || a.cellId != b.cellId || a.tac != b.tac ||
+            a.dataEnabled != b.dataEnabled || a.dataConnected != b.dataConnected ||
+-           a.imei != b.imei || a.imei2 != b.imei2 || a.imeiSv != b.imeiSv;
++           a.imei != b.imei || a.imeiSv != b.imeiSv;
++}
++
++bool snapshotCoreChanged(const ModemSnapshot& a, const ModemSnapshot& b) {
++    return a.valid != b.valid || a.dataEnabled != b.dataEnabled ||
++           a.preferredDataSlot != b.preferredDataSlot ||
++           a.imei != b.imei || a.imei2 != b.imei2 || a.imeiSv != b.imeiSv ||
++           slotCoreChanged(a.slots[0], b.slots[0]) ||
++           slotCoreChanged(a.slots[1], b.slots[1]);
+ }
+ 
+ }  // namespace
+ 
+-ModemBridge::ModemBridge() = default;
++ModemBridge::ModemBridge() {
++    mSnapshot.slots[0].slotIndex = 0;
++    mSnapshot.slots[1].slotIndex = 1;
++}
+ 
+ ModemBridge::~ModemBridge() {
+     stop();
+@@ -426,13 +450,21 @@ bool ModemBridge::rpcExchange(const std::string& reqJson, int timeoutMs, std::st
+     return jsonGetBool(respJson, "ok", rpcOk) && rpcOk;
+ }
+ 
+-bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
+-    ModemSnapshot s;
++bool ModemBridge::parseSlotJson(const std::string& json, int32_t defaultSlotIdx,
++                                SlotSnapshot& out) {
++    SlotSnapshot s;
++    s.slotIndex = defaultSlotIdx;
++    int32_t parsedIdx = defaultSlotIdx;
++    if (jsonGetInt(json, "slot", parsedIdx) && (parsedIdx == 0 || parsedIdx == 1)) {
++        s.slotIndex = parsedIdx;
++    }
++
+     bool any = false;
+     any |= jsonGetBool(json, "available", s.available);
+     any |= jsonGetBool(json, "present", s.present);
+     any |= jsonGetBool(json, "simPresent", s.simPresent);
+     any |= jsonGetBool(json, "simReady", s.simReady);
++    any |= jsonGetBool(json, "simIsEuicc", s.simIsEuicc);
+     any |= jsonGetBool(json, "roaming", s.roaming);
+     any |= jsonGetBool(json, "dataEnabled", s.dataEnabled);
+     any |= jsonGetBool(json, "dataConnected", s.dataConnected);
+@@ -440,11 +472,14 @@ bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
+     any |= jsonGetInt(json, "signalQuality", s.signalQuality);
+     any |= jsonGetInt(json, "signalDbm", s.signalDbm);
+     any |= jsonGetInt(json, "signalLevel", s.signalLevel);
++    any |= jsonGetUint32(json, "cellId", s.cellId);
++    any |= jsonGetUint32(json, "tac", s.tac);
+ 
+     any |= jsonGetString(json, "state", s.state);
+     any |= jsonGetString(json, "simState", s.simState);
+     any |= jsonGetString(json, "simIccid", s.simIccid);
+     any |= jsonGetString(json, "simImsi", s.simImsi);
++    any |= jsonGetString(json, "simEid", s.simEid);
+     any |= jsonGetString(json, "simOperatorName", s.simOperatorName);
+     any |= jsonGetString(json, "simOperatorCode", s.simOperatorCode);
+     any |= jsonGetString(json, "simMcc", s.simMcc);
+@@ -465,7 +500,6 @@ bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
+     any |= jsonGetString(json, "interface", s.interfaceName);
+     any |= jsonGetString(json, "phoneNumber", s.phoneNumber);
+     any |= jsonGetString(json, "imei", s.imei);
+-    any |= jsonGetString(json, "imei2", s.imei2);
+     any |= jsonGetString(json, "imeiSv", s.imeiSv);
+ 
+     if (s.simMcc.empty() && s.simOperatorCode.size() >= 5) {
+@@ -490,29 +524,62 @@ bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
+     return any;
+ }
+ 
+-void ModemBridge::applySimCacheLocked(ModemSnapshot& s) {
+-    const std::string imei1Digits = digitsOnlyStr(s.imei);
+-    const std::string imei2Digits = digitsOnlyStr(s.imei2);
+-    const std::string imeiSvDigits = digitsOnlyStr(s.imeiSv);
+-    if (imei1Digits.size() >= 14 && imei1Digits.size() <= 16) {
+-        mCachedImei1 = imei1Digits;
+-        s.imei = imei1Digits;
+-    } else if (!mCachedImei1.empty()) {
+-        s.imei = mCachedImei1;
++bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
++    ModemSnapshot s;
++    s.slots[0].slotIndex = 0;
++    s.slots[1].slotIndex = 1;
++
++    bool any = false;
++    any |= jsonGetBool(json, "dataEnabled", s.dataEnabled);
++    int32_t prefSlot = 0;
++    if (jsonGetInt(json, "preferredDataSlot", prefSlot) && (prefSlot == 0 || prefSlot == 1)) {
++        s.preferredDataSlot = prefSlot;
++        any = true;
+     }
+-    if (imei2Digits.size() >= 14 && imei2Digits.size() <= 16) {
+-        mCachedImei2 = imei2Digits;
+-        s.imei2 = imei2Digits;
+-    } else if (!mCachedImei2.empty()) {
+-        s.imei2 = mCachedImei2;
++    any |= jsonGetString(json, "imei", s.imei);
++    any |= jsonGetString(json, "imei2", s.imei2);
++    any |= jsonGetString(json, "imeiSv", s.imeiSv);
++
++    std::vector<std::string> slotObjs;
++    bool parsedSlots = false;
++    if (jsonGetObjectArray(json, "slots", slotObjs) && !slotObjs.empty()) {
++        for (size_t i = 0; i < slotObjs.size() && i < 2; ++i) {
++            SlotSnapshot slotSnap;
++            if (parseSlotJson(slotObjs[i], static_cast<int32_t>(i), slotSnap)) {
++                int32_t target = (slotSnap.slotIndex == 1) ? 1 : 0;
++                s.slots[target] = std::move(slotSnap);
++                parsedSlots = true;
++                any = true;
++            }
++        }
+     }
+-    if (!imeiSvDigits.empty()) {
+-        mCachedImeiSv = imeiSvDigits;
+-        s.imeiSv = imeiSvDigits;
+-    } else if (!mCachedImeiSv.empty()) {
+-        s.imeiSv = mCachedImeiSv;
++
++    if (!parsedSlots) {
++        // Legacy single-SIM host bridge fallback: top-level fields describe slot 0.
++        SlotSnapshot slot0;
++        if (parseSlotJson(json, 0, slot0)) {
++            s.slots[0] = std::move(slot0);
++            any = true;
++        }
+     }
+ 
++    if (s.slots[0].imei.empty() && !s.imei.empty()) s.slots[0].imei = s.imei;
++    if (s.slots[1].imei.empty() && !s.imei2.empty()) s.slots[1].imei = s.imei2;
++    if (s.imei.empty() && !s.slots[0].imei.empty()) s.imei = s.slots[0].imei;
++    if (s.imei2.empty() && !s.slots[1].imei.empty()) s.imei2 = s.slots[1].imei;
++    if (s.slots[0].imeiSv.empty() && !s.imeiSv.empty()) s.slots[0].imeiSv = s.imeiSv;
++    if (s.slots[1].imeiSv.empty() && !s.imeiSv.empty()) s.slots[1].imeiSv = s.imeiSv;
++
++    if (any) {
++        s.valid = true;
++        out = std::move(s);
++    }
++    return any;
++}
++
++void ModemBridge::applySlotSimCacheLocked(int32_t slotIdx, SlotSnapshot& s) {
++    auto& cache = mCachedSim[(slotIdx == 1) ? 1 : 0];
++
+     const std::string iccidDigits = digitsOnlyStr(s.simIccid);
+     const std::string imsiDigits = digitsOnlyStr(s.simImsi);
+     const std::string simOpDigits = digitsOnlyStr(s.simOperatorCode);
+@@ -526,39 +593,36 @@ void ModemBridge::applySimCacheLocked(ModemSnapshot& s) {
+ 
+     if (liveRealSim) {
+         s.hasRealSim = true;
+-        mCachedSim.valid = true;
+-        mCachedSim.simState = s.simState.empty() ? "ready" : s.simState;
+-        mCachedSim.simIccid = s.simIccid;
+-        mCachedSim.simImsi = s.simImsi;
+-        mCachedSim.simOperatorName = s.simOperatorName;
+-        mCachedSim.simOperatorCode = s.simOperatorCode;
+-        mCachedSim.simMcc = s.simMcc;
+-        mCachedSim.simMnc = s.simMnc;
+-        mCachedSim.simGid1 = s.simGid1;
+-        mCachedSim.simGid2 = s.simGid2;
+-        mCachedSim.phoneNumber = s.phoneNumber;
++        cache.valid = true;
++        cache.simState = s.simState.empty() ? "ready" : s.simState;
++        cache.simIccid = s.simIccid;
++        cache.simImsi = s.simImsi;
++        cache.simOperatorName = s.simOperatorName;
++        cache.simOperatorCode = s.simOperatorCode;
++        cache.simMcc = s.simMcc;
++        cache.simMnc = s.simMnc;
++        cache.simGid1 = s.simGid1;
++        cache.simGid2 = s.simGid2;
++        cache.phoneNumber = s.phoneNumber;
+         return;
+     }
+ 
+-    if (isTransientModemState(s)) {
+-        // Keep the last known REAL SIM across Airplane Mode / WWAN toggle / ModemManager
+-        // re-enabling, but NEVER fabricate a fake SIM during cold boot before ModemManager
+-        // has read the physical SIM card.
+-        if (mCachedSim.valid) {
++    if (isTransientSlotState(s)) {
++        if (cache.valid) {
+             s.hasRealSim = true;
+             s.simPresent = true;
+             s.simReady = true;
+-            s.simState = mCachedSim.simState;
+-            s.simIccid = mCachedSim.simIccid;
+-            s.simImsi = mCachedSim.simImsi;
+-            s.simOperatorName = mCachedSim.simOperatorName;
+-            s.simOperatorCode = mCachedSim.simOperatorCode;
+-            s.simMcc = mCachedSim.simMcc;
+-            s.simMnc = mCachedSim.simMnc;
+-            s.simGid1 = mCachedSim.simGid1;
+-            s.simGid2 = mCachedSim.simGid2;
++            s.simState = cache.simState;
++            s.simIccid = cache.simIccid;
++            s.simImsi = cache.simImsi;
++            s.simOperatorName = cache.simOperatorName;
++            s.simOperatorCode = cache.simOperatorCode;
++            s.simMcc = cache.simMcc;
++            s.simMnc = cache.simMnc;
++            s.simGid1 = cache.simGid1;
++            s.simGid2 = cache.simGid2;
+             if (s.phoneNumber.empty()) {
+-                s.phoneNumber = mCachedSim.phoneNumber;
++                s.phoneNumber = cache.phoneNumber;
+             }
+         } else {
+             s.hasRealSim = false;
+@@ -568,15 +632,50 @@ void ModemBridge::applySimCacheLocked(ModemSnapshot& s) {
+         return;
+     }
+ 
+-    // Modem is in a steady active state without a SIM -> genuine SIM absence/removal.
+     if (!s.simPresent && !s.simReady) {
+-        mCachedSim = {};
++        cache = {};
+     }
+     s.hasRealSim = false;
+ }
+ 
++void ModemBridge::applySimCacheLocked(ModemSnapshot& s) {
++    const std::string imei1Digits = digitsOnlyStr(s.imei.empty() ? s.slots[0].imei : s.imei);
++    const std::string imei2Digits = digitsOnlyStr(s.imei2.empty() ? s.slots[1].imei : s.imei2);
++    const std::string imeiSvDigits = digitsOnlyStr(s.imeiSv);
++    if (imei1Digits.size() >= 14 && imei1Digits.size() <= 16) {
++        mCachedImei1 = imei1Digits;
++        s.imei = imei1Digits;
++    } else if (!mCachedImei1.empty()) {
++        s.imei = mCachedImei1;
++    }
++    if (imei2Digits.size() >= 14 && imei2Digits.size() <= 16) {
++        mCachedImei2 = imei2Digits;
++        s.imei2 = imei2Digits;
++    } else if (!mCachedImei2.empty()) {
++        s.imei2 = mCachedImei2;
++    }
++    if (!imeiSvDigits.empty()) {
++        mCachedImeiSv = imeiSvDigits;
++        s.imeiSv = imeiSvDigits;
++    } else if (!mCachedImeiSv.empty()) {
++        s.imeiSv = mCachedImeiSv;
++    }
++
++    s.slots[0].imei = s.imei;
++    s.slots[1].imei = s.imei2;
++    s.slots[0].imeiSv = s.imeiSv;
++    s.slots[1].imeiSv = s.imeiSv;
++
++    applySlotSimCacheLocked(0, s.slots[0]);
++    applySlotSimCacheLocked(1, s.slots[1]);
++}
++
+ bool ModemBridge::parseCallJson(const std::string& json, CallInfo& out) {
+     CallInfo c;
++    int32_t slot = 0;
++    if (jsonGetInt(json, "slot", slot) && (slot == 0 || slot == 1)) {
++        c.slot = slot;
++    }
+     bool hasPath = jsonGetString(json, "path", c.path);
+     jsonGetString(json, "number", c.number);
+     jsonGetString(json, "direction", c.direction);
+@@ -590,20 +689,25 @@ bool ModemBridge::parseCallJson(const std::string& json, CallInfo& out) {
+ 
+ bool ModemBridge::parseSmsJson(const std::string& json, SmsInfo& out) {
+     SmsInfo s;
++    int32_t slot = 0;
++    if (jsonGetInt(json, "slot", slot) && (slot == 0 || slot == 1)) {
++        s.slot = slot;
++    }
+     bool hasPath = jsonGetString(json, "path", s.path);
+     bool hasNumber = jsonGetString(json, "number", s.number);
+     bool hasText = jsonGetString(json, "text", s.text);
++    bool hasPdu = jsonGetString(json, "pduHex", s.pduHex);
+     jsonGetString(json, "timestamp", s.timestamp);
+     jsonGetString(json, "state", s.state);
+     jsonGetString(json, "pduType", s.pduType);
+-    if (!hasPath && !hasNumber && !hasText) return false;
++    if (!hasPath && !hasNumber && !hasText && !hasPdu) return false;
+     out = std::move(s);
+     return true;
+ }
+ 
+ bool ModemBridge::refreshNow() {
+     std::string line;
+-    if (!rpcExchange("{\"id\":1,\"cmd\":\"modem_state\"}\n", 1500, line)) {
++    if (!rpcExchange("{\"id\":1,\"cmd\":\"modem_state\"}\n", 2000, line)) {
+         return false;
+     }
+     std::lock_guard<std::mutex> lock(mStateMutex);
+@@ -634,9 +738,10 @@ bool ModemBridge::setDataEnabled(bool enabled) {
+     std::string req = std::string("{\"id\":1,\"cmd\":\"modem_set_data_enabled\",\"enabled\":") +
+                       (enabled ? "true" : "false") + "}\n";
+     std::string line;
+-    if (!rpcExchange(req, 2000, line)) return false;
++    if (!rpcExchange(req, 5000, line)) return false;
+     std::lock_guard<std::mutex> lock(mStateMutex);
+     mSnapshot.dataEnabled = enabled;
++    mSnapshot.slots[mSnapshot.preferredDataSlot == 1 ? 1 : 0].dataEnabled = enabled;
+     return true;
+ }
+ 
+@@ -644,25 +749,41 @@ bool ModemBridge::setWwanEnabled(bool enabled) {
+     std::string req = std::string("{\"id\":1,\"cmd\":\"wwan_set_enabled\",\"enabled\":") +
+                       (enabled ? "true" : "false") + "}\n";
+     std::string line;
+-    if (rpcExchange(req, 2000, line)) {
++    if (rpcExchange(req, 5000, line)) {
+         std::lock_guard<std::mutex> lock(mStateMutex);
+         mSnapshot.dataEnabled = enabled;
++        mSnapshot.slots[mSnapshot.preferredDataSlot == 1 ? 1 : 0].dataEnabled = enabled;
+         return true;
+     }
+     return setDataEnabled(enabled);
+ }
+ 
++bool ModemBridge::setPreferredDataSlot(int32_t slot) {
++    if (slot != 0 && slot != 1) return false;
++    std::string req = std::string("{\"id\":1,\"cmd\":\"modem_set_data_slot\",\"slot\":") +
++                      std::to_string(slot) + "}\n";
++    std::string line;
++    if (!rpcExchange(req, 10000, line)) return false;
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        mSnapshot.preferredDataSlot = slot;
++    }
++    return true;
++}
++
+ bool ModemBridge::setAirplaneMode(bool enabled) {
+     std::string req = std::string("{\"id\":1,\"cmd\":\"airplane_set\",\"enabled\":") +
+                       (enabled ? "true" : "false") + "}\n";
+     std::string line;
+-    return rpcExchange(req, 2000, line);
++    return rpcExchange(req, 3000, line);
+ }
+ 
+-bool ModemBridge::listCalls(std::vector<CallInfo>& out) {
++bool ModemBridge::listCalls(int32_t slot, std::vector<CallInfo>& out) {
+     out.clear();
++    std::string req = std::string("{\"id\":1,\"cmd\":\"call_list\",\"slot\":") +
++                      std::to_string((slot == 1) ? 1 : 0) + "}\n";
+     std::string line;
+-    if (!rpcExchange("{\"id\":1,\"cmd\":\"call_list\"}\n", 2000, line)) {
++    if (!rpcExchange(req, 2000, line)) {
+         return false;
+     }
+     std::vector<std::string> objs;
+@@ -678,10 +799,11 @@ bool ModemBridge::listCalls(std::vector<CallInfo>& out) {
+     return true;
+ }
+ 
+-bool ModemBridge::dialCall(const std::string& number, std::string& outPath) {
++bool ModemBridge::dialCall(int32_t slot, const std::string& number, std::string& outPath) {
+     outPath.clear();
+-    std::string req =
+-            std::string("{\"id\":1,\"cmd\":\"call_dial\",\"number\":") + jsonEscape(number) + "}\n";
++    std::string req = std::string("{\"id\":1,\"cmd\":\"call_dial\",\"slot\":") +
++                      std::to_string((slot == 1) ? 1 : 0) +
++                      ",\"number\":" + jsonEscape(number) + "}\n";
+     std::string line;
+     if (!rpcExchange(req, 5000, line)) return false;
+     jsonGetString(line, "path", outPath);
+@@ -716,10 +838,12 @@ bool ModemBridge::setCallAudioMute(bool muted) {
+     return rpcExchange(req, 1000, line);
+ }
+ 
+-bool ModemBridge::listSms(std::vector<SmsInfo>& out) {
++bool ModemBridge::listSms(int32_t slot, std::vector<SmsInfo>& out) {
+     out.clear();
++    std::string req = std::string("{\"id\":1,\"cmd\":\"sms_list\",\"slot\":") +
++                      std::to_string((slot == 1) ? 1 : 0) + "}\n";
+     std::string line;
+-    if (!rpcExchange("{\"id\":1,\"cmd\":\"sms_list\"}\n", 3000, line)) {
++    if (!rpcExchange(req, 3000, line)) {
+         return false;
+     }
+     std::vector<std::string> objs;
+@@ -735,11 +859,22 @@ bool ModemBridge::listSms(std::vector<SmsInfo>& out) {
+     return true;
+ }
+ 
+-bool ModemBridge::sendSms(const std::string& number, const std::string& text) {
+-    std::string req = std::string("{\"id\":1,\"cmd\":\"sms_send\",\"number\":") +
+-                      jsonEscape(number) + ",\"text\":" + jsonEscape(text) + "}\n";
++bool ModemBridge::sendSms(int32_t slot, const std::string& number, const std::string& text,
++                          const std::string& pduHex) {
++    std::string req = std::string("{\"id\":1,\"cmd\":\"sms_send\",\"slot\":") +
++                      std::to_string((slot == 1) ? 1 : 0);
++    if (!pduHex.empty()) {
++        req += ",\"pduHex\":" + jsonEscape(pduHex);
++    }
++    if (!number.empty()) {
++        req += ",\"number\":" + jsonEscape(number);
++    }
++    if (!text.empty()) {
++        req += ",\"text\":" + jsonEscape(text);
++    }
++    req += "}\n";
+     std::string line;
+-    return rpcExchange(req, 10000, line);
++    return rpcExchange(req, 12000, line);
+ }
+ 
+ bool ModemBridge::deleteSms(const std::string& path) {
+@@ -756,8 +891,6 @@ void ModemBridge::subscriberLoop() {
+             std::this_thread::sleep_for(std::chrono::seconds(2));
+             continue;
+         }
+-        // Set a modest receive timeout so shutdown checks remain responsive,
+-        // while keeping the subscription socket alive across idle periods.
+         struct timeval tv {};
+         tv.tv_sec = 5;
+         tv.tv_usec = 0;
+@@ -770,10 +903,9 @@ void ModemBridge::subscriberLoop() {
+             continue;
+         }
+ 
+-        ALOGI("Subscribed to hal.sock network/calls/sms events");
++        ALOGI("Subscribed to hal.sock network/calls/sms events (DSDS)");
+ 
+-        // Re-sync right after subscribing so we never miss a ModemManager readiness
+-        // transition that occurred before the subscription socket was established.
++        // Re-sync right after subscribing so we never miss a SIM readiness transition.
+         {
+             ModemSnapshot prev;
+             ChangeCallback cb;
+@@ -803,15 +935,14 @@ void ModemBridge::subscriberLoop() {
+                     continue;
+                 }
+                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
+-                    // While still waiting for ModemManager to finish initial SIM discovery,
+-                    // poll modem_state on the 5s recv timeout as a safety net.
+                     bool needSimPoll = false;
+                     ModemSnapshot prev;
+                     ChangeCallback cb;
+                     {
+                         std::lock_guard<std::mutex> lock(mStateMutex);
+-                        needSimPoll = !mSnapshot.hasRealSim || mSnapshot.imei.empty() ||
+-                                      mSnapshot.imei2.empty();
++                        needSimPoll = !mSnapshot.slots[0].hasRealSim ||
++                                      !mSnapshot.slots[1].hasRealSim ||
++                                      mSnapshot.imei.empty() || mSnapshot.imei2.empty();
+                         prev = mSnapshot;
+                         cb = mCallback;
+                     }
+diff --git a/radio/ModemBridge.h b/radio/ModemBridge.h
+index afc2435..184062f 100644
+--- a/radio/ModemBridge.h
++++ b/radio/ModemBridge.h
+@@ -10,6 +10,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <atomic>
+ #include <cstdint>
+ #include <functional>
+@@ -20,36 +21,41 @@
+ 
+ namespace android::hardware::radio::blanc {
+ 
+-struct ModemSnapshot {
++struct SlotSnapshot {
++    int32_t slotIndex = 0;       // 0 = Slot 1 (Primary), 1 = Slot 2 (Secondary)
+     bool valid = false;
+     bool available = false;
+     bool present = false;
+     bool simPresent = false;
+     bool simReady = false;
++    bool simIsEuicc = false;
+     bool hasRealSim = false;
+     bool roaming = false;
+-    bool dataEnabled = true;
++    bool dataEnabled = false;
+     bool dataConnected = false;
+ 
+     int32_t signalQuality = 0;   // 0..100
+     int32_t signalDbm = -113;    // negative dBm (e.g. -58)
+     int32_t signalLevel = 0;     // 0..4
++    uint32_t cellId = 0;
++    uint32_t tac = 0;
+ 
+     std::string state;              // "connected", "registered", etc.
+     std::string simState;           // "ready", "absent", etc.
+     std::string simIccid;
+     std::string simImsi;
+-    std::string simOperatorName;    // SIM SPN, e.g. "CMLink"
+-    std::string simOperatorCode;    // SIM home PLMN, e.g. "45412"
+-    std::string simMcc;             // SIM home MCC, e.g. "454"
+-    std::string simMnc;             // SIM home MNC, e.g. "12"
++    std::string simEid;
++    std::string simOperatorName;    // SIM SPN, e.g. "CMLink" or "CMCC"
++    std::string simOperatorCode;    // SIM home PLMN, e.g. "45412" or "46002"
++    std::string simMcc;             // SIM home MCC
++    std::string simMnc;             // SIM home MNC
+     std::string simGid1;            // uppercase hex GID1 (empty if absent/all-FF)
+     std::string simGid2;            // uppercase hex GID2 (empty if absent/all-FF)
+-    std::string operatorName;       // registered/visited network name, e.g. "CHINA MOBILE"
+-    std::string operatorCode;       // registered/visited PLMN, e.g. "46000"
+-    std::string mcc;                // registered/visited MCC, e.g. "460"
+-    std::string mnc;                // registered/visited MNC, e.g. "00"
+-    std::string registrationState;  // "home", "roaming", "searching", "idle", ...
++    std::string operatorName;       // registered/visited network name
++    std::string operatorCode;       // registered/visited PLMN
++    std::string mcc;                // registered/visited MCC
++    std::string mnc;                // registered/visited MNC
++    std::string registrationState;  // "home", "roaming", "searching", "denied", ...
+     std::string accessTech;         // "LTE", "5G NR", ...
+     std::string accessTechCode;     // "5gnr", "lte", "umts", "gsm"
+     std::string apn;
+@@ -59,12 +65,29 @@ struct ModemSnapshot {
+     std::string interfaceName;
+     std::string phoneNumber;
+     std::string imei;
++    std::string imeiSv;
++};
++
++struct ModemSnapshot {
++    bool valid = false;
++    bool dataEnabled = true;
++    int32_t preferredDataSlot = 0;  // 0 = Slot 1, 1 = Slot 2
++    std::string imei;
+     std::string imei2;
+     std::string imeiSv;
++    std::array<SlotSnapshot, 2> slots{};
++
++    const SlotSnapshot& slot(int32_t idx) const {
++        return slots[(idx == 1) ? 1 : 0];
++    }
++    SlotSnapshot& slot(int32_t idx) {
++        return slots[(idx == 1) ? 1 : 0];
++    }
+ };
+ 
+ struct CallInfo {
+-    std::string path;         // e.g. "/org/freedesktop/ModemManager1/Call/0"
++    int32_t slot = 0;         // 0 = Slot 1, 1 = Slot 2
++    std::string path;         // e.g. "/org/freedesktop/ModemManager1/Call/0" or "qmi-voice://slot2/call/1"
+     std::string number;       // e.g. "+8610086"
+     std::string direction;    // "incoming", "outgoing", "unknown"
+     std::string state;        // "dialing", "ringing_out", "ringing_in", "active", "held", "waiting", "terminated"
+@@ -73,9 +96,11 @@ struct CallInfo {
+ };
+ 
+ struct SmsInfo {
+-    std::string path;       // e.g. "/org/freedesktop/ModemManager1/SMS/0"
++    int32_t slot = 0;       // 0 = Slot 1, 1 = Slot 2
++    std::string path;       // e.g. "/org/freedesktop/ModemManager1/SMS/0" or "qmi-wms://slot2/..."
+     std::string number;     // sender or recipient number
+     std::string text;       // UTF-8 message body
++    std::string pduHex;     // raw 3GPP SMS-DELIVER PDU hex (Slot 2 QMI WMS)
+     std::string timestamp;  // ISO-8601 timestamp from ModemManager
+     std::string state;      // "stored", "receiving", "received", "sending", "sent"
+     std::string pduType;    // "deliver", "submit", "status_report"
+@@ -100,19 +125,21 @@ class ModemBridge {
+     bool refreshNow();
+     bool setDataEnabled(bool enabled);
+     bool setWwanEnabled(bool enabled);
++    bool setPreferredDataSlot(int32_t slot);
+     bool setAirplaneMode(bool enabled);
+ 
+-    // Voice call RPCs via hal.sock (ModemManager + callaudiod)
+-    bool listCalls(std::vector<CallInfo>& out);
+-    bool dialCall(const std::string& number, std::string& outPath);
++    // Voice call RPCs via hal.sock (Slot 0: ModemManager, Slot 1: QMI VOICE)
++    bool listCalls(int32_t slot, std::vector<CallInfo>& out);
++    bool dialCall(int32_t slot, const std::string& number, std::string& outPath);
+     bool answerCall(const std::string& path);
+     bool hangupCall(const std::string& path);
+     bool sendDtmf(const std::string& path, const std::string& tones);
+     bool setCallAudioMute(bool muted);
+ 
+-    // SMS RPCs via hal.sock (ModemManager)
+-    bool listSms(std::vector<SmsInfo>& out);
+-    bool sendSms(const std::string& number, const std::string& text);
++    // SMS RPCs via hal.sock (Slot 0: ModemManager, Slot 1: QMI WMS)
++    bool listSms(int32_t slot, std::vector<SmsInfo>& out);
++    bool sendSms(int32_t slot, const std::string& number, const std::string& text,
++                 const std::string& pduHex = "");
+     bool deleteSms(const std::string& path);
+ 
+   private:
+@@ -138,16 +165,18 @@ class ModemBridge {
+     static bool sendLine(int fd, const std::string& line);
+     static bool readLine(int fd, std::string& out);
+     static bool rpcExchange(const std::string& reqJson, int timeoutMs, std::string& respJson);
++    static bool parseSlotJson(const std::string& json, int32_t defaultSlotIdx, SlotSnapshot& out);
+     static bool parseModemJson(const std::string& json, ModemSnapshot& out);
+     static bool parseCallJson(const std::string& json, CallInfo& out);
+     static bool parseSmsJson(const std::string& json, SmsInfo& out);
++    void applySlotSimCacheLocked(int32_t slotIdx, SlotSnapshot& slot);
+     void applySimCacheLocked(ModemSnapshot& snap);
+ 
+     void subscriberLoop();
+ 
+     std::mutex mStateMutex;
+     ModemSnapshot mSnapshot;
+-    CachedSimIdentity mCachedSim;
++    std::array<CachedSimIdentity, 2> mCachedSim{};
+     ChangeCallback mCallback;
+     CallEventCallback mCallCallback;
+     SmsEventCallback mSmsCallback;
+diff --git a/radio/service.cpp b/radio/service.cpp
+index bae8bb5..4d860e5 100644
+--- a/radio/service.cpp
++++ b/radio/service.cpp
+@@ -60,13 +60,13 @@ void runService() {
+     base::InitLogging(nullptr, base::LogdLogger(base::RADIO));
+     base::SetDefaultTag("blanc-radio");
+     base::SetMinimumLogSeverity(base::INFO);
+-    LOG(INFO) << "Blanc Radio AIDL HAL service starting...";
++    LOG(INFO) << "Blanc Radio AIDL HAL service (DSDS) starting...";
+ 
+     ABinderProcess_setThreadPoolMaxThreadCount(8);
+     ABinderProcess_startThreadPool();
+ 
+     auto bridge = std::make_shared<ModemBridge>();
+-    // Pre-fetch initial modem & dual-IMEI snapshot before marking slots connected so
++    // Pre-fetch initial dual-SIM & dual-IMEI snapshot before marking slots connected so
+     // early getImei() / getSimSlotsStatus() requests get real values immediately.
+     (void)bridge->refreshNow();
+ 
+@@ -82,36 +82,47 @@ void runService() {
+     auto simHal1 = publishRadioHal<BlancRadioSim>("slot1", slot1Context, bridge);
+     auto voiceHal1 = publishRadioHal<BlancRadioVoice>("slot1", slot1Context, bridge);
+ 
+-    publishRadioHal<BlancRadioData>("slot2", slot2Context, bridge);
+-    publishRadioHal<BlancRadioMessaging>("slot2", slot2Context, bridge);
++    auto dataHal2 = publishRadioHal<BlancRadioData>("slot2", slot2Context, bridge);
++    auto msgHal2 = publishRadioHal<BlancRadioMessaging>("slot2", slot2Context, bridge);
+     auto modemHal2 = publishRadioHal<BlancRadioModem>("slot2", slot2Context, bridge);
+-    publishRadioHal<BlancRadioNetwork>("slot2", slot2Context, bridge);
+-    publishRadioHal<BlancRadioSim>("slot2", slot2Context, bridge);
+-    publishRadioHal<BlancRadioVoice>("slot2", slot2Context, bridge);
++    auto netHal2 = publishRadioHal<BlancRadioNetwork>("slot2", slot2Context, bridge);
++    auto simHal2 = publishRadioHal<BlancRadioSim>("slot2", slot2Context, bridge);
++    auto voiceHal2 = publishRadioHal<BlancRadioVoice>("slot2", slot2Context, bridge);
+ 
+     // Mark slots connected before starting async bridge sync so early RIL polls
+     // never fail with IllegalStateException: Service not connected.
+     slot1Context->setConnected();
+     slot2Context->setConnected();
+ 
+-    bridge->setCallCallback([voiceHal1](const CallInfo& call) {
+-        if (voiceHal1) voiceHal1->onCallStateEvent(call);
++    bridge->setCallCallback([voiceHal1, voiceHal2](const CallInfo& call) {
++        if (call.slot == 1) {
++            if (voiceHal2) voiceHal2->onCallStateEvent(call);
++        } else {
++            if (voiceHal1) voiceHal1->onCallStateEvent(call);
++        }
+     });
+-    bridge->setSmsCallback([msgHal1](const SmsInfo& sms) {
+-        if (msgHal1) msgHal1->onSmsReceived(sms);
++    bridge->setSmsCallback([msgHal1, msgHal2](const SmsInfo& sms) {
++        if (sms.slot == 1) {
++            if (msgHal2) msgHal2->onSmsReceived(sms);
++        } else {
++            if (msgHal1) msgHal1->onSmsReceived(sms);
++        }
+     });
+ 
+-    bridge->start([configHal, modemHal1, modemHal2, netHal1, simHal1,
+-                   dataHal1](const ModemSnapshot& snap) {
++    bridge->start([configHal, modemHal1, modemHal2, netHal1, netHal2, simHal1, simHal2, dataHal1,
++                   dataHal2](const ModemSnapshot& snap) {
+         if (configHal) configHal->onModemChanged(snap);
+         if (modemHal1) modemHal1->onModemChanged(snap);
+         if (modemHal2) modemHal2->onModemChanged(snap);
+         if (simHal1) simHal1->onModemChanged(snap);
++        if (simHal2) simHal2->onModemChanged(snap);
+         if (netHal1) netHal1->onModemChanged(snap);
++        if (netHal2) netHal2->onModemChanged(snap);
+         if (dataHal1) dataHal1->onModemChanged(snap);
++        if (dataHal2) dataHal2->onModemChanged(snap);
+     });
+ 
+-    LOG(INFO) << "Blanc Radio AIDL HAL service is operational";
++    LOG(INFO) << "Blanc Radio AIDL HAL service (DSDS) is operational";
+     ABinderProcess_joinThreadPool();
+     bridge->stop();
+ }

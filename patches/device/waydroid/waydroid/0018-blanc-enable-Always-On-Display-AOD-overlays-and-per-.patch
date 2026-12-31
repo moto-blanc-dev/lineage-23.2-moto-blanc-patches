@@ -1,0 +1,72 @@
+From 9c64bd86eed7f84d7cade0146b08fa823dd923aa Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 15:12:28 +0800
+Subject: [PATCH] blanc: enable Always-On Display (AOD) overlays and
+ per-display doze brightness
+
+---
+ configs/display_port_0.xml                           |  1 +
+ configs/display_port_1.xml                           |  1 +
+ .../frameworks/base/core/res/res/values/config.xml   | 11 +++++++++++
+ .../base/packages/SystemUI/res/values/config.xml     | 12 ++++++++++++
+ 4 files changed, 25 insertions(+)
+ create mode 100644 overlay/frameworks/base/packages/SystemUI/res/values/config.xml
+
+diff --git a/configs/display_port_0.xml b/configs/display_port_0.xml
+index 2410518..1097a5c 100644
+--- a/configs/display_port_0.xml
++++ b/configs/display_port_0.xml
+@@ -23,4 +23,5 @@
+     <screenBrightnessRampFastIncrease>0.5</screenBrightnessRampFastIncrease>
+     <screenBrightnessRampSlowDecrease>0.2</screenBrightnessRampSlowDecrease>
+     <screenBrightnessRampSlowIncrease>0.2</screenBrightnessRampSlowIncrease>
++    <defaultDozeBrightness>0.07</defaultDozeBrightness>
+ </displayConfiguration>
+diff --git a/configs/display_port_1.xml b/configs/display_port_1.xml
+index 8fab8ef..0111b57 100644
+--- a/configs/display_port_1.xml
++++ b/configs/display_port_1.xml
+@@ -23,4 +23,5 @@
+     <screenBrightnessRampFastIncrease>0.5</screenBrightnessRampFastIncrease>
+     <screenBrightnessRampSlowDecrease>0.2</screenBrightnessRampSlowDecrease>
+     <screenBrightnessRampSlowIncrease>0.2</screenBrightnessRampSlowIncrease>
++    <defaultDozeBrightness>0.07</defaultDozeBrightness>
+ </displayConfiguration>
+diff --git a/overlay/frameworks/base/core/res/res/values/config.xml b/overlay/frameworks/base/core/res/res/values/config.xml
+index 2190191..b6f371c 100644
+--- a/overlay/frameworks/base/core/res/res/values/config.xml
++++ b/overlay/frameworks/base/core/res/res/values/config.xml
+@@ -95,4 +95,15 @@
+ 
+     <!-- Handle SIM hot-swap / late ModemManager initialization without reboot dialog -->
+     <bool name="config_hotswapCapable">true</bool>
++
++    <!-- Always-On Display (AOD / Doze) support for dual CSOT AMOLED panels (DSI-1 outer & DSI-2 inner) -->
++    <string name="config_dozeComponent" translatable="false">com.android.systemui/com.android.systemui.doze.DozeService</string>
++    <bool name="config_dozeAlwaysOnDisplayAvailable">true</bool>
++    <bool name="config_dozeAlwaysOnEnabled">true</bool>
++    <bool name="config_dozeAfterScreenOffByDefault">false</bool>
++    <bool name="config_displayBlanksAfterDoze">false</bool>
++    <bool name="config_powerDecoupleAutoSuspendModeFromDisplay">true</bool>
++    <bool name="config_powerDecoupleInteractiveModeFromDisplay">true</bool>
++    <integer name="config_screenBrightnessDoze">18</integer>
++    <item name="config_screenBrightnessDozeFloat" format="float" type="dimen">0.07</item>
+ </resources>
+diff --git a/overlay/frameworks/base/packages/SystemUI/res/values/config.xml b/overlay/frameworks/base/packages/SystemUI/res/values/config.xml
+new file mode 100644
+index 0000000..512468a
+--- /dev/null
++++ b/overlay/frameworks/base/packages/SystemUI/res/values/config.xml
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++     SPDX-License-Identifier: Apache-2.0
++-->
++<resources>
++    <!-- Dual CSOT AMOLED panels (hwcomposer.blanc + robot-wm) natively support Display.STATE_DOZE -->
++    <bool name="doze_display_state_supported">true</bool>
++
++    <!-- Keep SurfaceFlinger refreshable in STATE_DOZE so minute clock ticks & burn-in shifts always present -->
++    <bool name="doze_suspend_display_state_supported">false</bool>
++</resources>
