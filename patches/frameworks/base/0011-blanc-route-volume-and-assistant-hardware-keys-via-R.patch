@@ -1,0 +1,65 @@
+From 3ef1a57f1ad4bb9b7e39d691d1188f734e7561a6 Mon Sep 17 00:00:00 2001
+From: moto-blanc-dev <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 17:23:53 +0800
+Subject: [PATCH] blanc: route volume and assistant hardware keys via
+ RobotBridgeSyncService hw_key
+
+Change-Id: I6fc60b86b05261768dc352e01a1ad15bdac855dc
+---
+ .../server/linux/RobotBridgeSyncService.java  | 29 +++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/services/core/java/com/android/server/linux/RobotBridgeSyncService.java b/services/core/java/com/android/server/linux/RobotBridgeSyncService.java
+index 016b90004..34e240303 100644
+--- a/services/core/java/com/android/server/linux/RobotBridgeSyncService.java
++++ b/services/core/java/com/android/server/linux/RobotBridgeSyncService.java
+@@ -78,6 +78,7 @@ public final class RobotBridgeSyncService extends SystemService {
+     private final Object mUsbStorageLock = new Object();
+     private final Map<String, String> mUsbStubVolIds = new HashMap<>();
+     private final Set<String> mHostRemovedUuids = new HashSet<>();
++    private final Map<Integer, Long> mHwKeyDownTimes = new HashMap<>();
+ 
+     public RobotBridgeSyncService(Context context) {
+         super(context);
+@@ -442,12 +443,36 @@ public final class RobotBridgeSyncService extends SystemService {
+             } else if ("hw_key".equals(type)) {
+                 String key = ev.optString("key", "");
+                 String action = ev.optString("action", "");
+-                if (!"power".equals(key)) return;
++                final int keyCode;
++                switch (key) {
++                    case "power":
++                        keyCode = KeyEvent.KEYCODE_POWER;
++                        break;
++                    case "volume_up":
++                        keyCode = KeyEvent.KEYCODE_VOLUME_UP;
++                        break;
++                    case "volume_down":
++                        keyCode = KeyEvent.KEYCODE_VOLUME_DOWN;
++                        break;
++                    case "assistant":
++                        keyCode = KeyEvent.KEYCODE_ASSIST;
++                        break;
++                    default:
++                        return;
++                }
+                 int keyAction = "press".equals(action) ? KeyEvent.ACTION_DOWN
+                         : ("release".equals(action) ? KeyEvent.ACTION_UP : -1);
+                 if (keyAction < 0) return;
+                 long now = SystemClock.uptimeMillis();
+-                KeyEvent ke = new KeyEvent(now, now, keyAction, KeyEvent.KEYCODE_POWER,
++                long downTime;
++                if (keyAction == KeyEvent.ACTION_DOWN) {
++                    mHwKeyDownTimes.put(keyCode, now);
++                    downTime = now;
++                } else {
++                    Long prev = mHwKeyDownTimes.remove(keyCode);
++                    downTime = (prev != null) ? prev : now;
++                }
++                KeyEvent ke = new KeyEvent(downTime, now, keyAction, keyCode,
+                         0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+                         KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD);
+                 InputManagerGlobal.getInstance().injectInputEvent(
+-- 
+2.98.0
+

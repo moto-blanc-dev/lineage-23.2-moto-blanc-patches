@@ -1,0 +1,26 @@
+From c8c57f8ab3a212cdb723f31f22dfb09a871dea6d Mon Sep 17 00:00:00 2001
+From: moto-blanc-dev <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 17:23:53 +0800
+Subject: [PATCH] blanc: remove def_show_ime_with_hard_keyboard workaround
+ after removing wayland_keyboard
+
+---
+ .../base/packages/SettingsProvider/res/values/config.xml      | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/overlay/frameworks/base/packages/SettingsProvider/res/values/config.xml b/overlay/frameworks/base/packages/SettingsProvider/res/values/config.xml
+index c0c5fbf..bab5928 100644
+--- a/overlay/frameworks/base/packages/SettingsProvider/res/values/config.xml
++++ b/overlay/frameworks/base/packages/SettingsProvider/res/values/config.xml
+@@ -23,8 +23,4 @@
+ 
+     <!-- Enable accelerometer-based auto-rotation by default on blanc -->
+     <bool name="def_accelerometer_rotation">true</bool>
+-
+-    <!-- Allow users to use both the on-screen keyboard, as well as a real
+-         keyboard -->
+-    <bool name="def_show_ime_with_hard_keyboard">true</bool>
+ </resources>
+-- 
+2.98.0
+

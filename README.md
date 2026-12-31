@@ -1,6 +1,6 @@
 # LineageOS 23.2 (Android 16 QPR2) Patches for Motorola Razr Fold (`moto-blanc` / Robot Shell)
 
-Reproducible `git format-patch` series, `local_manifests`, MindTheGapps integration script, and `user` build instructions for building **Robot Shell** LineageOS 23.2 Waydroid images (`system.img` + `vendor.img`) for **Motorola Razr Fold (`blanc` / SM8845 / Adreno 829)**.
+Reproducible `git format-patch` series, `local_manifests`, NikGapps Stock / MindTheGapps integration scripts, and `user` build instructions for building **Robot Shell** LineageOS 23.2 Waydroid images (`system.img` + `vendor.img`) for **Motorola Razr Fold (`blanc` / SM8845 / Adreno 829)**.
 
 ## Standalone Android App Repositories
 
@@ -21,7 +21,7 @@ The 4 brand-new Robot Shell system apps live in dedicated repositories (automati
 | `external/mesa3d` | Mainline MSM Adreno 829 chip IDs & VPC cache sizes |
 | `external/v4l2_codec2` | Qualcomm Iris VPU40 stateful V4L2 M2M HW decode/encode & AV1 decode |
 | `frameworks/base` | Foldable cutouts, OLED DPMS, PAM/Gatekeeper lockscreen, Desktop Windowing, `RobotBridgeSyncService`, LinuxHost TaskDescription headers |
-| `frameworks/native` | Dual Wayland touch FIFOs with per-display port association & clamped axis bounds |
+| `frameworks/native` | Dual Wayland touch FIFOs with per-display port association, clamped axis bounds, and removal of simulated Waydroid hardware keyboard |
 | `packages/apps/Launcher3` | LinuxHost TaskDescription labels/icons & foldable taskbar layout |
 | `packages/inputmethods/LatinIME` | Fcitx5/LibIME Chinese Pinyin input integration |
 | `packages/modules/Wifi` | `BlancWifiBridge` (NetworkManager Wi-Fi + SoftAP hotspot bridge) |
@@ -73,16 +73,18 @@ ccache -M 100G
   --out-dir ./release-images
 ```
 
-### 6. Build GApps (`user` + MindTheGapps 16.0) Variant
+### 6. Build GApps (`user` + NikGapps Stock 16) Variant
 
-Download `MindTheGapps-16.0.0-arm64-*.zip` and run:
+Download `NikGapps-stock-arm64-16-*.zip` (Android 16 QPR2 Stock) and run:
 
 ```bash
 /path/to/lineage-23.2-moto-blanc-patches/scripts/build-lineage.sh \
   --tree "$(pwd)" \
   --variant gapps \
-  --gapps-zip /path/to/MindTheGapps-16.0.0-arm64-20260409_073023.zip \
+  --gapps-zip /path/to/NikGapps-stock-arm64-16-20260222-signed.zip \
   --out-dir ./release-images
 ```
+
+`build-lineage.sh` automatically detects NikGapps archives and invokes `unpack-nikgapps.py`, replacing the corresponding LineageOS/AOSP stock apps via Soong `overrides` while keeping Robot Shell Linux apps intact. MindTheGapps ZIPs remain supported via `unpack-mindthegapps.py`.
 
 Both commands output device-named compressed Waydroid archives (`lineage-23.2-moto-blanc-vanilla-<date>.tar.zst` and `lineage-23.2-moto-blanc-gapps-<date>.tar.zst`) with `.sha256` checksums containing `system.img`, `vendor.img`, and `robot-lineage-version.txt`.

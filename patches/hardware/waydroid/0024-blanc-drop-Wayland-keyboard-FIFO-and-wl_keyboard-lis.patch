@@ -1,0 +1,192 @@
+From 02568a3a4b94fcce25febcf8246cb981726d37ae Mon Sep 17 00:00:00 2001
+From: moto-blanc-dev <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 17:23:53 +0800
+Subject: [PATCH] blanc: drop Wayland keyboard FIFO and wl_keyboard listener in
+ hwcomposer.blanc
+
+---
+ hwcomposer_blanc/BlancHwc2.cpp | 87 +---------------------------------
+ hwcomposer_blanc/BlancHwc2.h   |  5 --
+ 2 files changed, 2 insertions(+), 90 deletions(-)
+
+diff --git a/hwcomposer_blanc/BlancHwc2.cpp b/hwcomposer_blanc/BlancHwc2.cpp
+index 7d660fb..aca708c 100644
+--- a/hwcomposer_blanc/BlancHwc2.cpp
++++ b/hwcomposer_blanc/BlancHwc2.cpp
+@@ -50,7 +50,6 @@ namespace android::blanc {
+ namespace {
+ 
+ constexpr const char* kSysSockPath = "/run/robot-bridge/sys.sock";
+-constexpr const char* kKeyboardPipePath = "/dev/input/wl_keyboard_events";
+ constexpr const char* kPointerPipePath = "/dev/input/wl_pointer_events";
+ constexpr size_t kMaxCachedBuffersPerDisplay = 24;
+ 
+@@ -387,28 +386,6 @@ const struct wl_touch_listener kTouchListener = {
+     .orientation = touchOrientation,
+ };
+ 
+-void kbdKeymap(void*, struct wl_keyboard*, uint32_t, int fd, uint32_t) {
+-    if (fd >= 0) close(fd);
+-}
+-void kbdEnter(void*, struct wl_keyboard*, uint32_t, struct wl_surface*, struct wl_array*) {}
+-void kbdLeave(void* data, struct wl_keyboard*, uint32_t, struct wl_surface*) {
+-    static_cast<BlancHwc2Device*>(data)->onKeyboardLeave();
+-}
+-void kbdKey(void* data, struct wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
+-    static_cast<BlancHwc2Device*>(data)->onKeyboardKey(key, state);
+-}
+-void kbdModifiers(void*, struct wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+-void kbdRepeatInfo(void*, struct wl_keyboard*, int32_t, int32_t) {}
+-
+-const struct wl_keyboard_listener kKeyboardListener = {
+-    .keymap = kbdKeymap,
+-    .enter = kbdEnter,
+-    .leave = kbdLeave,
+-    .key = kbdKey,
+-    .modifiers = kbdModifiers,
+-    .repeat_info = kbdRepeatInfo,
+-};
+-
+ void ptrEnter(void* data, struct wl_pointer*, uint32_t, struct wl_surface* surface,
+               wl_fixed_t xw, wl_fixed_t yw) {
+     static_cast<BlancHwc2Device*>(data)->onPointerEnter(surface, xw, yw);
+@@ -804,10 +781,6 @@ void BlancHwc2Device::shutdown() {
+                 dpy.touchPipeFd = -1;
+             }
+         }
+-        if (mKeyboardPipeFd >= 0) {
+-            close(mKeyboardPipeFd);
+-            mKeyboardPipeFd = -1;
+-        }
+         if (mPointerPipeFd >= 0) {
+             close(mPointerPipeFd);
+             mPointerPipeFd = -1;
+@@ -2068,14 +2041,6 @@ void BlancHwc2Device::onSeatCapabilities(uint32_t caps) {
+         mWlTouch = nullptr;
+     }
+ 
+-    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !mWlKeyboard) {
+-        mWlKeyboard = wl_seat_get_keyboard(mWlSeat);
+-        wl_keyboard_add_listener(mWlKeyboard, &kKeyboardListener, this);
+-    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && mWlKeyboard) {
+-        wl_keyboard_destroy(mWlKeyboard);
+-        mWlKeyboard = nullptr;
+-    }
+-
+     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !mWlPointer) {
+         mWlPointer = wl_seat_get_pointer(mWlSeat);
+         wl_pointer_add_listener(mWlPointer, &kPointerListener, this);
+@@ -2319,7 +2284,6 @@ void BlancHwc2Device::disconnectWaylandLocked() {
+     }
+ 
+     if (mWlTouch) { wl_touch_destroy(mWlTouch); mWlTouch = nullptr; }
+-    if (mWlKeyboard) { wl_keyboard_destroy(mWlKeyboard); mWlKeyboard = nullptr; }
+     if (mWlPointer) { wl_pointer_destroy(mWlPointer); mWlPointer = nullptr; }
+     if (mWlSeat) { wl_seat_destroy(mWlSeat); mWlSeat = nullptr; }
+     if (mPresentation) { wp_presentation_destroy(mPresentation); mPresentation = nullptr; }
+@@ -2858,13 +2822,13 @@ void BlancHwc2Device::controlWatchdogLoop() {
+     }
+ }
+ 
+-// --- Dual Touch + Keyboard + Pointer Input FIFOs ---
++// --- Dual Touch + Pointer Input FIFOs (Waydroid simulated hardware keyboard disabled) ---
+ 
+ void BlancHwc2Device::createInputPipes() {
+     for (size_t i = 0; i < kNumDisplays; i++) {
+         ensureFifoNode(mDisplays[i].spec.touchPipePath);
+     }
+-    ensureFifoNode(kKeyboardPipePath);
++    unlink("/dev/input/wl_keyboard_events");
+     ensureFifoNode(kPointerPipePath);
+ }
+ 
+@@ -3110,53 +3074,6 @@ void BlancHwc2Device::onTouchCancel() {
+     cancelAllTouches();
+ }
+ 
+-void BlancHwc2Device::onKeyboardKey(uint32_t key, uint32_t state) {
+-    // KEY_POWER is delivered by RobotBridgeSyncService via sys.sock HW_KEY (power_key_mode=bridge);
+-    // drop it here to prevent double power-button toggles.
+-    if (key == KEY_POWER) return;
+-
+-    std::lock_guard<std::mutex> lock(mInputMutex);
+-    int fd = ensureAuxPipeLocked(mKeyboardPipeFd, kKeyboardPipePath);
+-    if (fd < 0) return;
+-
+-    struct timespec rt {};
+-    clock_gettime(CLOCK_MONOTONIC, &rt);
+-    struct input_event ev[2];
+-    fillInputEvent(ev[0], rt, EV_KEY, static_cast<uint16_t>(key), static_cast<int32_t>(state));
+-    fillInputEvent(ev[1], rt, EV_SYN, SYN_REPORT, 0);
+-
+-    ssize_t n = write(fd, ev, sizeof(ev));
+-    if (n < 0 && (errno == EPIPE || errno == EBADF)) {
+-        close(fd);
+-        mKeyboardPipeFd = -1;
+-        return;
+-    }
+-    if (state) {
+-        mKeysDown.insert(key);
+-    } else {
+-        mKeysDown.erase(key);
+-    }
+-}
+-
+-void BlancHwc2Device::onKeyboardLeave() {
+-    std::lock_guard<std::mutex> lock(mInputMutex);
+-    if (mKeysDown.empty()) return;
+-    int fd = ensureAuxPipeLocked(mKeyboardPipeFd, kKeyboardPipePath);
+-    if (fd < 0) {
+-        mKeysDown.clear();
+-        return;
+-    }
+-    struct timespec rt {};
+-    clock_gettime(CLOCK_MONOTONIC, &rt);
+-    for (uint32_t key : mKeysDown) {
+-        struct input_event ev[2];
+-        fillInputEvent(ev[0], rt, EV_KEY, static_cast<uint16_t>(key), 0);
+-        fillInputEvent(ev[1], rt, EV_SYN, SYN_REPORT, 0);
+-        (void)write(fd, ev, sizeof(ev));
+-    }
+-    mKeysDown.clear();
+-}
+-
+ void BlancHwc2Device::onPointerEnter(struct wl_surface* surface, wl_fixed_t xw, wl_fixed_t yw) {
+     for (size_t i = 0; i < kNumDisplays; i++) {
+         if (mDisplays[i].surface == surface) {
+diff --git a/hwcomposer_blanc/BlancHwc2.h b/hwcomposer_blanc/BlancHwc2.h
+index a5fd750..d98040e 100644
+--- a/hwcomposer_blanc/BlancHwc2.h
++++ b/hwcomposer_blanc/BlancHwc2.h
+@@ -259,8 +259,6 @@ class BlancHwc2Device {
+     void onTouchUp(uint32_t timeMs, int32_t id);
+     void onTouchMotion(uint32_t timeMs, int32_t id, wl_fixed_t xw, wl_fixed_t yw);
+     void onTouchCancel();
+-    void onKeyboardKey(uint32_t key, uint32_t state);
+-    void onKeyboardLeave();
+     void onPointerEnter(struct wl_surface* surface, wl_fixed_t xw, wl_fixed_t yw);
+     void onPointerMotion(wl_fixed_t xw, wl_fixed_t yw);
+     void onPointerButton(uint32_t button, uint32_t state);
+@@ -364,7 +362,6 @@ class BlancHwc2Device {
+     struct wl_shm* mWlShm = nullptr;
+     struct wl_seat* mWlSeat = nullptr;
+     struct wl_touch* mWlTouch = nullptr;
+-    struct wl_keyboard* mWlKeyboard = nullptr;
+     struct wl_pointer* mWlPointer = nullptr;
+     struct xdg_wm_base* mXdgWmBase = nullptr;
+     struct zwp_linux_dmabuf_v1* mDmabuf = nullptr;
+@@ -391,11 +388,9 @@ class BlancHwc2Device {
+ 
+     // Input state
+     std::mutex mInputMutex;
+-    int mKeyboardPipeFd = -1;
+     int mPointerPipeFd = -1;
+     int32_t mNextTrackingId = 1;
+     std::unordered_map<int32_t, std::pair<size_t, int>> mActiveTouches;  // wl_id -> (displayIdx, slot)
+-    std::unordered_set<uint32_t> mKeysDown;
+     size_t mPointerDisplayIdx = 0;
+ };
+ 
+-- 
+2.98.0
+
