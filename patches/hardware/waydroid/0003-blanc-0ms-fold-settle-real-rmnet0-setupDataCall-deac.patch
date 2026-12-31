@@ -1,0 +1,296 @@
+From 7ff9be553ee8cc9484c2d1a7aac7fc0d28046b32 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:06:04 +0800
+Subject: [PATCH 03/20] blanc: 0ms fold settle, real rmnet0
+ setupDataCall/deactivateDataCall in Radio HAL
+
+---
+ hwcomposer/wayland-hwc.cpp |  11 ++-
+ radio/Android.bp           |   2 +
+ radio/BlancRadioHals.cpp   | 143 ++++++++++++++++++++++++++++++++++---
+ radio/BlancRadioHals.h     |   5 ++
+ radio/radio-blanc.rc       |   1 +
+ radio/service.cpp          |  10 ++-
+ 6 files changed, 157 insertions(+), 15 deletions(-)
+
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index b4d6df2..9a3d8b3 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -343,8 +343,10 @@ static constexpr int32_t kResizeSettleDefaultMs = 250;
+ static void
+ arm_resize_settle(struct display *display, bool turned = false)
+ {
++    int32_t default_settle = property_get_bool("ro.blanc.phone", false)
++            ? 0 : kResizeSettleDefaultMs;
+     auto settle = std::chrono::milliseconds(turned ? 0 : std::max(0, property_get_int32(
+-        "persist.waydroid.resize_settle_ms", kResizeSettleDefaultMs)));
++        "persist.waydroid.resize_settle_ms", default_settle)));
+     std::scoped_lock lock(display->resize_mutex);
+     /* The size the caller just wrote. The worker hotplugs only if it still
+      * stands, so it can never publish a width from one configure and a height
+@@ -742,8 +744,11 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
+                   window->appID.c_str(), window->taskID.c_str(), width, height,
+                   old_width, old_height, display->width, display->height);
+             if (!window->conn->is_ctl) display->card_resize_pending.store(true);
+-            arm_resize_settle(display, (display->width > display->height)
+-                                       != (old_width > old_height));
++            bool is_blanc_fold = property_get_bool("ro.blanc.phone", false) &&
++                    ((display->width == 1080 && display->height == 2520) ||
++                     (display->width == 2232 && display->height == 2484));
++            arm_resize_settle(display, is_blanc_fold || ((display->width > display->height)
++                                       != (old_width > old_height)));
+         }
+     }
+ }
+diff --git a/radio/Android.bp b/radio/Android.bp
+index 5ceb63c..5e37d43 100644
+--- a/radio/Android.bp
++++ b/radio/Android.bp
+@@ -13,6 +13,8 @@ cc_binary {
+     ],
+     static_libs: [
+         "android.hardware.radio-library.minradio",
++        "libnetdevice",
++        "libnl++",
+     ],
+     shared_libs: [
+         "android.hardware.radio.config-V4-ndk",
+diff --git a/radio/BlancRadioHals.cpp b/radio/BlancRadioHals.cpp
+index fb6b657..388b577 100644
+--- a/radio/BlancRadioHals.cpp
++++ b/radio/BlancRadioHals.cpp
+@@ -17,6 +17,7 @@
+ #include <libminradio/network/structs.h>
+ #include <libminradio/response.h>
+ #include <libminradio/sim/IccUtils.h>
++#include <libnetdevice/libnetdevice.h>
+ 
+ #include <algorithm>
+ #include <cctype>
+@@ -454,17 +455,71 @@ ScopedAStatus BlancRadioNetwork::getSignalStrength(int32_t serial) {
+ 
+ // --- BlancRadioData ---
+ 
++namespace {
++
++constexpr const char* kCellularIfname = "rmnet0";
++
++std::pair<std::string, std::string> resolveRmnetAddrAndGw() {
++    // Derive the waydroid0 bridge subnet from eth0 (default 192.168.240.0/24) so
++    // rmnet0 always gets a non-colliding routable address on waydroid0 (.200/24, gw .1).
++    auto ethAddrs = netdevice::getAllAddr4("eth0");
++    for (const auto& addr : ethAddrs) {
++        auto lastDot = addr.rfind('.');
++        if (lastDot != std::string::npos) {
++            std::string prefix = addr.substr(0, lastDot);
++            return {prefix + ".200", prefix + ".1"};
++        }
++    }
++    return {"192.168.240.200", "192.168.240.1"};
++}
++
++}  // namespace
++
+ BlancRadioData::BlancRadioData(std::shared_ptr<minimal::SlotContext> context,
+                                std::shared_ptr<ModemBridge> bridge)
+     : minimal::RadioData(std::move(context)), mBridge(std::move(bridge)) {}
+ 
++void BlancRadioData::onModemChanged(const ModemSnapshot& snap) {
++    if (!snap.dataEnabled || !snap.dataConnected) {
++        auto active = getDataCallListBase();
++        if (!active.empty()) {
++            for (const auto& call : active) {
++                deactivateDataCallBase(call.cid);
++            }
++            if (netdevice::exists(kCellularIfname)) {
++                (void)netdevice::down(kCellularIfname);
++            }
++        }
++    }
++}
++
+ ScopedAStatus BlancRadioData::setDataAllowed(int32_t serial, bool allow) {
+     LOG_CALL << allow;
+     mBridge->setDataEnabled(allow);
++    if (!allow) {
++        auto active = getDataCallListBase();
++        for (const auto& call : active) {
++            deactivateDataCallBase(call.cid);
++        }
++        if (netdevice::exists(kCellularIfname)) {
++            (void)netdevice::down(kCellularIfname);
++        }
++    }
+     respond()->setDataAllowedResponse(noError(serial));
+     return ok();
+ }
+ 
++ScopedAStatus BlancRadioData::deactivateDataCall(int32_t serial, int32_t cid,
++                                                 aidlData::DataRequestReason reason) {
++    LOG_CALL << cid << ' ' << reason;
++    deactivateDataCallBase(cid);
++    if (getDataCallListBase().empty() && netdevice::exists(kCellularIfname)) {
++        (void)netdevice::down(kCellularIfname);
++    }
++    respond()->deactivateDataCallResponse(noError(serial));
++    return ok();
++}
++
+ ScopedAStatus BlancRadioData::setupDataCall(
+         int32_t serial, AccessNetwork accessNetwork, const aidlData::DataProfileInfo& dataProfileInfo,
+         bool roamingAllowed, aidlData::DataRequestReason reason,
+@@ -476,15 +531,85 @@ ScopedAStatus BlancRadioData::setupDataCall(
+              << " addrs=" << addresses.size() << " dns=" << dnses.size()
+              << " pdu=" << pduSessId << " slice=" << sliceInfo.has_value()
+              << " matchAll=" << matchAllRuleAllowed;
+-    // Container IP routing is owned by waydroid0/eth0 while the Linux host routes
+-    // seamlessly over wlp1s0 or rmnet_ipa0; do not create a competing netdev in LXC.
+-    aidlData::SetupDataCallResult result{};
+-    result.cause = aidlData::DataCallFailCause::SERVICE_OPTION_NOT_SUBSCRIBED;
+-    result.suggestedRetryTime = RadioConst::VALUE_UNAVAILABLE_LONG;
+-    result.cid = -1;
+-    result.active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
+-    result.type = aidlData::PdpProtocolType::IP;
+-    result.handoverFailureMode = aidlData::SetupDataCallResult::HANDOVER_FAILURE_MODE_LEGACY;
++
++    ModemSnapshot snap = mBridge->getSnapshot();
++    if (!snap.dataEnabled) {
++        mBridge->setDataEnabled(true);
++        mBridge->refreshNow();
++        snap = mBridge->getSnapshot();
++    }
++
++    if (!snap.dataEnabled || (!snap.dataConnected && snap.valid && snap.state != "connected")) {
++        aidlData::SetupDataCallResult failResult{};
++        failResult.cause = aidlData::DataCallFailCause::NETWORK_FAILURE;
++        failResult.suggestedRetryTime = 15000;
++        failResult.cid = -1;
++        failResult.active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
++        failResult.type = aidlData::PdpProtocolType::IP;
++        failResult.handoverFailureMode = aidlData::SetupDataCallResult::HANDOVER_FAILURE_MODE_LEGACY;
++        respond()->setupDataCallResponse(noError(serial), failResult);
++        return ok();
++    }
++
++    // Reuse existing active data call on rmnet0 if already established.
++    auto existing = getDataCallListBase();
++    if (!existing.empty()) {
++        respond()->setupDataCallResponse(noError(serial), existing.front());
++        return ok();
++    }
++
++    if (!netdevice::exists(kCellularIfname)) {
++        // Fallback if LXC veth rmnet0 wasn't attached yet; try creating dummy so
++        // Telephony DataNetwork does not crash.
++        (void)netdevice::add(kCellularIfname, "dummy");
++    }
++
++    auto [rmnetIp, rmnetGw] = resolveRmnetAddrAndGw();
++    bool ifaceOk = netdevice::exists(kCellularIfname);
++    if (ifaceOk) {
++        (void)netdevice::setAddr4(kCellularIfname, rmnetIp, 24);
++        ifaceOk = netdevice::up(kCellularIfname);
++    }
++
++    if (!ifaceOk) {
++        aidlData::SetupDataCallResult failResult{};
++        failResult.cause = aidlData::DataCallFailCause::OEM_DCFAILCAUSE_1;
++        failResult.suggestedRetryTime = 10000;
++        failResult.cid = -1;
++        failResult.active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
++        failResult.type = aidlData::PdpProtocolType::IP;
++        failResult.handoverFailureMode = aidlData::SetupDataCallResult::HANDOVER_FAILURE_MODE_LEGACY;
++        respond()->setupDataCallResponse(noError(serial), failResult);
++        return ok();
++    }
++
++    aidlData::SetupDataCallResult result{
++            .cause = aidlData::DataCallFailCause::NONE,
++            .suggestedRetryTime = RadioConst::VALUE_UNAVAILABLE_LONG,
++            .cid = setupDataCallCid(),
++            .active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_ACTIVE,
++            .type = aidlData::PdpProtocolType::IP,
++            .ifname = kCellularIfname,
++            .addresses = {{
++                    .address = rmnetIp + "/24",
++                    .addressProperties = 0,
++                    .deprecationTime = RadioConst::VALUE_UNAVAILABLE_LONG,
++                    .expirationTime = RadioConst::VALUE_UNAVAILABLE_LONG,
++            }},
++            .dnses = {rmnetGw, "8.8.8.8"},
++            .gateways = {rmnetGw},
++            .pcscf = {},
++            .mtuV4 = 1500,
++            .mtuV6 = 0,
++            .defaultQos = {},
++            .qosSessions = {},
++            .handoverFailureMode = aidlData::SetupDataCallResult::HANDOVER_FAILURE_MODE_LEGACY,
++            .pduSessionId = pduSessId,
++            .sliceInfo = sliceInfo,
++            .trafficDescriptors = {},
++    };
++
++    setupDataCallBase(result);
+     respond()->setupDataCallResponse(noError(serial), result);
+     return ok();
+ }
+diff --git a/radio/BlancRadioHals.h b/radio/BlancRadioHals.h
+index 29adc90..8c774ee 100644
+--- a/radio/BlancRadioHals.h
++++ b/radio/BlancRadioHals.h
+@@ -97,8 +97,13 @@ class BlancRadioData : public minimal::RadioData {
+     BlancRadioData(std::shared_ptr<minimal::SlotContext> context,
+                    std::shared_ptr<ModemBridge> bridge);
+ 
++    void onModemChanged(const ModemSnapshot& snap);
++
+   protected:
+     ::ndk::ScopedAStatus setDataAllowed(int32_t serial, bool allow) override;
++    ::ndk::ScopedAStatus deactivateDataCall(
++            int32_t serial, int32_t cid,
++            ::aidl::android::hardware::radio::data::DataRequestReason reason) override;
+     ::ndk::ScopedAStatus setupDataCall(
+             int32_t serial, ::aidl::android::hardware::radio::AccessNetwork accessNetwork,
+             const ::aidl::android::hardware::radio::data::DataProfileInfo& dataProfileInfo,
+diff --git a/radio/radio-blanc.rc b/radio/radio-blanc.rc
+index 2b227c2..77f1865 100644
+--- a/radio/radio-blanc.rc
++++ b/radio/radio-blanc.rc
+@@ -2,6 +2,7 @@ service vendor.radio-blanc /vendor/bin/hw/android.hardware.radio-service.blanc
+     class main
+     user radio
+     group radio inet
++    capabilities NET_ADMIN NET_RAW
+     interface aidl android.hardware.radio.config.IRadioConfig/default
+     interface aidl android.hardware.radio.data.IRadioData/slot1
+     interface aidl android.hardware.radio.modem.IRadioModem/slot1
+diff --git a/radio/service.cpp b/radio/service.cpp
+index 21671b1..8627d18 100644
+--- a/radio/service.cpp
++++ b/radio/service.cpp
+@@ -65,17 +65,21 @@ void runService() {
+     auto slot1Context = std::make_shared<minimal::SlotContext>(1);
+ 
+     publishRadioConfig(bridge);
+-    publishRadioHal<BlancRadioData>("slot1", slot1Context, bridge);
++    auto dataHal = publishRadioHal<BlancRadioData>("slot1", slot1Context, bridge);
+     publishRadioHal<BlancRadioModem>("slot1", slot1Context, bridge);
+     auto netHal = publishRadioHal<BlancRadioNetwork>("slot1", slot1Context, bridge);
+     auto simHal = publishRadioHal<BlancRadioSim>("slot1", slot1Context, bridge);
+ 
+-    bridge->start([netHal, simHal](const ModemSnapshot& snap) {
++    // Mark slot connected before starting async bridge sync so early RIL polls
++    // never fail with IllegalStateException: Service not connected.
++    slot1Context->setConnected();
++
++    bridge->start([netHal, simHal, dataHal](const ModemSnapshot& snap) {
+         if (simHal) simHal->onModemChanged(snap);
+         if (netHal) netHal->onModemChanged(snap);
++        if (dataHal) dataHal->onModemChanged(snap);
+     });
+ 
+-    slot1Context->setConnected();
+     LOG(INFO) << "Blanc Radio AIDL HAL service is operational";
+     ABinderProcess_joinThreadPool();
+     bridge->stop();

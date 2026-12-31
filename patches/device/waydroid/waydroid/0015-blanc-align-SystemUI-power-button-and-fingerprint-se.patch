@@ -1,0 +1,42 @@
+From dae68ff861496705aa5ea8cb46303fa8018053dc Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 11:50:20 +0800
+Subject: [PATCH 15/17] blanc: align SystemUI power button and fingerprint
+ sensor center Y
+
+Match Motorola Razr Fold physical side-mounted power-button fingerprint
+sensor center (outer 1080x2520: X=1080 Y=850px; inner 2232x2484 sw600dp:
+X=2232 Y=835px) for AuthRipple and power-button LightRevealScrim.
+---
+ .../base/packages/SystemUI/res/values-sw600dp/dimens.xml     | 5 +++++
+ .../frameworks/base/packages/SystemUI/res/values/dimens.xml  | 5 +++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/overlay/frameworks/base/packages/SystemUI/res/values-sw600dp/dimens.xml b/overlay/frameworks/base/packages/SystemUI/res/values-sw600dp/dimens.xml
+index d051b9d..9ef3f8e 100644
+--- a/overlay/frameworks/base/packages/SystemUI/res/values-sw600dp/dimens.xml
++++ b/overlay/frameworks/base/packages/SystemUI/res/values-sw600dp/dimens.xml
+@@ -6,4 +6,9 @@
+ <resources>
+     <!-- Align unfolded inner-display status bar left clock with sw600dp keyguard_carrier_text_margin (24dp) -->
+     <dimen name="status_bar_padding_start">24dp</dimen>
++
++    <!-- Side-mounted power-button fingerprint sensor center (inner 2232x2484 @ 420dpi) -->
++    <dimen name="physical_power_button_center_screen_location_y">835px</dimen>
++    <dimen name="physical_fingerprint_sensor_center_screen_location_x">2232px</dimen>
++    <dimen name="physical_fingerprint_sensor_center_screen_location_y">835px</dimen>
+ </resources>
+diff --git a/overlay/frameworks/base/packages/SystemUI/res/values/dimens.xml b/overlay/frameworks/base/packages/SystemUI/res/values/dimens.xml
+index b69a525..622d120 100644
+--- a/overlay/frameworks/base/packages/SystemUI/res/values/dimens.xml
++++ b/overlay/frameworks/base/packages/SystemUI/res/values/dimens.xml
+@@ -6,4 +6,9 @@
+ <resources>
+     <!-- Align home/desktop status bar left clock with lockscreen keyguard_carrier_text_margin (16dp) -->
+     <dimen name="status_bar_padding_start">16dp</dimen>
++
++    <!-- Side-mounted power-button fingerprint sensor center (outer 1080x2520 @ 420dpi) -->
++    <dimen name="physical_power_button_center_screen_location_y">850px</dimen>
++    <dimen name="physical_fingerprint_sensor_center_screen_location_x">1080px</dimen>
++    <dimen name="physical_fingerprint_sensor_center_screen_location_y">850px</dimen>
+ </resources>

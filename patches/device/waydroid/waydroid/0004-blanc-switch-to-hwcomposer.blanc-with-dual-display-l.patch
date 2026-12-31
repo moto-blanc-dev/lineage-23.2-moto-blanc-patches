@@ -1,0 +1,202 @@
+From 6bc87f744879f0411bfad0f3ed1c427079a3ed9f Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:34:58 +0800
+Subject: [PATCH 04/17] blanc: switch to hwcomposer.blanc with dual-display
+ layout, HWC brightness, and touch port associations
+
+---
+ configs/device_state_configuration.xml        |  4 +--
+ configs/display_layout_configuration.xml      | 30 +++++++++++++++++++
+ configs/display_port_0.xml                    | 26 ++++++++++++++++
+ configs/display_port_1.xml                    | 26 ++++++++++++++++
+ configs/input-port-associations.xml           |  5 ++++
+ device.mk                                     | 11 +++++--
+ .../base/core/res/res/values/config.xml       |  2 ++
+ 7 files changed, 99 insertions(+), 5 deletions(-)
+ create mode 100644 configs/display_layout_configuration.xml
+ create mode 100644 configs/display_port_0.xml
+ create mode 100644 configs/display_port_1.xml
+ create mode 100644 configs/input-port-associations.xml
+
+diff --git a/configs/device_state_configuration.xml b/configs/device_state_configuration.xml
+index b2b8eee..5656b81 100644
+--- a/configs/device_state_configuration.xml
++++ b/configs/device_state_configuration.xml
+@@ -13,7 +13,7 @@
+                 <name>blanc Hall Hinge</name>
+                 <value>
+                     <min-inclusive>0</min-inclusive>
+-                    <max-inclusive>30</max-inclusive>
++                    <max>90</max>
+                 </value>
+             </sensor>
+         </conditions>
+@@ -31,7 +31,7 @@
+                 <type>android.sensor.hinge_angle</type>
+                 <name>blanc Hall Hinge</name>
+                 <value>
+-                    <min>30</min>
++                    <min-inclusive>90</min-inclusive>
+                     <max-inclusive>180</max-inclusive>
+                 </value>
+             </sensor>
+diff --git a/configs/display_layout_configuration.xml b/configs/display_layout_configuration.xml
+new file mode 100644
+index 0000000..54fc931
+--- /dev/null
++++ b/configs/display_layout_configuration.xml
+@@ -0,0 +1,30 @@
++<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
++<layouts>
++  <layout>
++    <!-- CLOSED (state 0): port 0 (DSI-2 inner) disabled, port 1 (DSI-1 outer) enabled & default -->
++    <state>0</state>
++    <name>CLOSED</name>
++
++    <display enabled="false">
++      <port>0</port>
++    </display>
++
++    <display enabled="true" defaultDisplay="true">
++      <port>1</port>
++    </display>
++  </layout>
++
++  <layout>
++    <!-- OPENED (state 2): port 0 (DSI-2 inner) enabled & default, port 1 (DSI-1 outer) disabled -->
++    <state>2</state>
++    <name>OPENED</name>
++
++    <display enabled="true" defaultDisplay="true">
++      <port>0</port>
++    </display>
++
++    <display enabled="false">
++      <port>1</port>
++    </display>
++  </layout>
++</layouts>
+diff --git a/configs/display_port_0.xml b/configs/display_port_0.xml
+new file mode 100644
+index 0000000..2410518
+--- /dev/null
++++ b/configs/display_port_0.xml
+@@ -0,0 +1,26 @@
++<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
++<displayConfiguration>
++    <name>RazrFoldInner</name>
++    <screenBrightnessMap>
++        <point>
++            <value>0.0</value>
++            <nits>2.0</nits>
++        </point>
++        <point>
++            <value>1.0</value>
++            <nits>1000.0</nits>
++        </point>
++    </screenBrightnessMap>
++    <screenBrightnessDefault>0.35</screenBrightnessDefault>
++    <quirks>
++        <quirk>canSetBrightnessViaHwc</quirk>
++    </quirks>
++    <refreshRate>
++        <defaultRefreshRate>120</defaultRefreshRate>
++        <defaultPeakRefreshRate>120</defaultPeakRefreshRate>
++    </refreshRate>
++    <screenBrightnessRampFastDecrease>0.5</screenBrightnessRampFastDecrease>
++    <screenBrightnessRampFastIncrease>0.5</screenBrightnessRampFastIncrease>
++    <screenBrightnessRampSlowDecrease>0.2</screenBrightnessRampSlowDecrease>
++    <screenBrightnessRampSlowIncrease>0.2</screenBrightnessRampSlowIncrease>
++</displayConfiguration>
+diff --git a/configs/display_port_1.xml b/configs/display_port_1.xml
+new file mode 100644
+index 0000000..8fab8ef
+--- /dev/null
++++ b/configs/display_port_1.xml
+@@ -0,0 +1,26 @@
++<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
++<displayConfiguration>
++    <name>RazrFoldOuter</name>
++    <screenBrightnessMap>
++        <point>
++            <value>0.0</value>
++            <nits>2.0</nits>
++        </point>
++        <point>
++            <value>1.0</value>
++            <nits>1000.0</nits>
++        </point>
++    </screenBrightnessMap>
++    <screenBrightnessDefault>0.35</screenBrightnessDefault>
++    <quirks>
++        <quirk>canSetBrightnessViaHwc</quirk>
++    </quirks>
++    <refreshRate>
++        <defaultRefreshRate>120</defaultRefreshRate>
++        <defaultPeakRefreshRate>120</defaultPeakRefreshRate>
++    </refreshRate>
++    <screenBrightnessRampFastDecrease>0.5</screenBrightnessRampFastDecrease>
++    <screenBrightnessRampFastIncrease>0.5</screenBrightnessRampFastIncrease>
++    <screenBrightnessRampSlowDecrease>0.2</screenBrightnessRampSlowDecrease>
++    <screenBrightnessRampSlowIncrease>0.2</screenBrightnessRampSlowIncrease>
++</displayConfiguration>
+diff --git a/configs/input-port-associations.xml b/configs/input-port-associations.xml
+new file mode 100644
+index 0000000..b5aac88
+--- /dev/null
++++ b/configs/input-port-associations.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<ports>
++    <port display="0" input="waydroid/touch/0" />
++    <port display="1" input="waydroid/touch/1" />
++</ports>
+diff --git a/device.mk b/device.mk
+index 97bb34e..d484bd7 100644
+--- a/device.mk
++++ b/device.mk
+@@ -103,7 +103,8 @@ PRODUCT_PACKAGES += \
+     android.hardware.graphics.composer@2.1-service \
+     android.hardware.graphics.composer@2.4-service \
+     hwcomposer.drm_minigbm \
+-    hwcomposer.waydroid
++    hwcomposer.waydroid \
++    hwcomposer.blanc
+ endif
+ 
+ PRODUCT_PACKAGES += \
+@@ -188,7 +189,11 @@ PRODUCT_PACKAGES += \
+ 
+ PRODUCT_COPY_FILES += \
+     $(LOCAL_PATH)/configs/init.waydroid.vendor.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.waydroid.vendor.rc \
+-    $(LOCAL_PATH)/configs/device_state_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/devicestate/device_state_configuration.xml
++    $(LOCAL_PATH)/configs/device_state_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/devicestate/device_state_configuration.xml \
++    $(LOCAL_PATH)/configs/display_layout_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/displayconfig/display_layout_configuration.xml \
++    $(LOCAL_PATH)/configs/display_port_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/displayconfig/display_port_0.xml \
++    $(LOCAL_PATH)/configs/display_port_1.xml:$(TARGET_COPY_OUT_VENDOR)/etc/displayconfig/display_port_1.xml \
++    $(LOCAL_PATH)/configs/input-port-associations.xml:$(TARGET_COPY_OUT_VENDOR)/etc/input-port-associations.xml
+ 
+ # Keymaster
+ PRODUCT_PACKAGES += \
+@@ -357,7 +362,7 @@ PRODUCT_PROPERTY_OVERRIDES += \
+     ro.hardware.gralloc=minigbm_gbm_mesa \
+     ro.hardware.egl=mesa \
+     ro.hardware.vulkan=freedreno \
+-    ro.hardware.hwcomposer=waydroid \
++    ro.hardware.hwcomposer=blanc \
+     gralloc.gbm.device=/dev/dri/renderD128
+ 
+ # DocumentsUI
+diff --git a/overlay/frameworks/base/core/res/res/values/config.xml b/overlay/frameworks/base/core/res/res/values/config.xml
+index 6870cd9..06eaad6 100644
+--- a/overlay/frameworks/base/core/res/res/values/config.xml
++++ b/overlay/frameworks/base/core/res/res/values/config.xml
+@@ -56,6 +56,8 @@
+     </integer-array>
+     <bool name="config_unfoldTransitionEnabled">true</bool>
+     <bool name="config_unfoldTransitionHingeAngle">false</bool>
++    <bool name="config_supportsConcurrentInternalDisplays">false</bool>
++    <bool name="config_fold_lock_behavior">true</bool>
+     <bool name="config_windowManagerPauseRotationWhenUnfolding">true</bool>
+     <integer name="config_pauseRotationWhenUnfolding_displaySwitchTimeout">800</integer>
+ </resources>

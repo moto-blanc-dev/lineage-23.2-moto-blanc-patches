@@ -1,0 +1,45 @@
+From f60883c98c9b5de380ffa675271eac6221a091eb Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 11:56:15 +0800
+Subject: [PATCH 16/17] blanc: set stock Motorola Razr Fold global (blanc_g)
+ certified build identity
+
+Use Motorola Razr Fold global retail (blanc_g, W3WB36.36-48-5) Android 16 user/release-keys fingerprint, build description, device/name overrides, and android-motorola GMS client ID instead of the generic tangorpro spoof.
+---
+ waydroid_arm64_only/BoardConfig.mk                 |  3 +++
+ waydroid_arm64_only/lineage_waydroid_arm64_only.mk | 11 +++++++++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/waydroid_arm64_only/BoardConfig.mk b/waydroid_arm64_only/BoardConfig.mk
+index 3be38c6..80925b4 100644
+--- a/waydroid_arm64_only/BoardConfig.mk
++++ b/waydroid_arm64_only/BoardConfig.mk
+@@ -31,6 +31,9 @@ TARGET_2ND_CPU_VARIANT :=
+ 
+ AUDIOSERVER_MULTILIB := first
+ 
++# Stock Motorola Razr Fold global (blanc_g) certified fingerprint (W3WB36.36-48-5)
++BUILD_FINGERPRINT := motorola/blanc_g/blanc:16/W3WB36.36-48-5/fb58d2-aa225:user/release-keys
++
+ ifneq ($(TARGET_USE_MESA),false)
+ BOARD_MESA3D_GALLIUM_DRIVERS := freedreno llvmpipe zink
+ BOARD_MESA3D_VULKAN_DRIVERS := freedreno swrast
+diff --git a/waydroid_arm64_only/lineage_waydroid_arm64_only.mk b/waydroid_arm64_only/lineage_waydroid_arm64_only.mk
+index d48ad70..628a972 100644
+--- a/waydroid_arm64_only/lineage_waydroid_arm64_only.mk
++++ b/waydroid_arm64_only/lineage_waydroid_arm64_only.mk
+@@ -32,3 +32,14 @@ PRODUCT_DEVICE := waydroid_arm64_only
+ PRODUCT_MANUFACTURER := motorola
+ PRODUCT_NAME := lineage_waydroid_arm64_only
+ PRODUCT_MODEL := Razr Fold
++
++PRODUCT_GMS_CLIENTID_BASE := android-motorola
++
++# Stock Motorola Razr Fold global (blanc_g) certified build identity (W3WB36.36-48-5)
++PRODUCT_BUILD_PROP_OVERRIDES += \
++    DeviceName=blanc \
++    SystemDevice=blanc \
++    DeviceProduct=blanc_g \
++    SystemName=blanc_g \
++    BuildDesc="blanc_g-user 16 W3WB36.36-48-5 fb58d2-aa225 release-keys" \
++    BuildFingerprint=motorola/blanc_g/blanc:16/W3WB36.36-48-5/fb58d2-aa225:user/release-keys

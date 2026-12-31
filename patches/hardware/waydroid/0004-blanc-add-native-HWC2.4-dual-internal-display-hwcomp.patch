@@ -1,0 +1,2960 @@
+From c9684e691bf907ea550b2811ab74770c788dd44d Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:34:58 +0800
+Subject: [PATCH 04/20] blanc: add native HWC2.4 dual-internal-display
+ hwcomposer.blanc HAL
+
+---
+ hwcomposer_blanc/Android.bp             |   51 +
+ hwcomposer_blanc/BlancHwc2.cpp          | 2432 +++++++++++++++++++++++
+ hwcomposer_blanc/BlancHwc2.h            |  319 +++
+ hwcomposer_blanc/BlancWaydroidStubs.cpp |  117 ++
+ 4 files changed, 2919 insertions(+)
+ create mode 100644 hwcomposer_blanc/Android.bp
+ create mode 100644 hwcomposer_blanc/BlancHwc2.cpp
+ create mode 100644 hwcomposer_blanc/BlancHwc2.h
+ create mode 100644 hwcomposer_blanc/BlancWaydroidStubs.cpp
+
+diff --git a/hwcomposer_blanc/Android.bp b/hwcomposer_blanc/Android.bp
+new file mode 100644
+index 0000000..5516ec1
+--- /dev/null
++++ b/hwcomposer_blanc/Android.bp
+@@ -0,0 +1,51 @@
++// Copyright (C) 2026 Robot Shell / Motorola Razr Fold (blanc)
++// SPDX-License-Identifier: Apache-2.0
++
++cc_library_shared {
++    name: "hwcomposer.blanc",
++    relative_install_path: "hw",
++    vendor: true,
++    shared_libs: [
++        "liblog",
++        "libutils",
++        "libcutils",
++        "libhardware",
++        "libhidlbase",
++        "libsync",
++        "libui",
++        "libdrm",
++        "vendor.waydroid.clipboard@1.0",
++        "vendor.waydroid.display@1.0",
++        "vendor.waydroid.display@1.1",
++        "vendor.waydroid.display@1.2",
++        "vendor.waydroid.display@1.3",
++        "vendor.waydroid.window@1.0",
++        "vendor.waydroid.window@1.1",
++        "vendor.waydroid.window@1.2",
++        "vendor.waydroid.window@1.3",
++    ],
++    static_libs: [
++        "libwayland_client_static",
++        "libffi",
++        "libwayland_extension_client_protocols",
++    ],
++    srcs: [
++        "BlancHwc2.cpp",
++        "BlancWaydroidStubs.cpp",
++    ],
++    header_libs: [
++        "libsystem_headers",
++        "minigbm_headers",
++    ],
++    include_dirs: [
++        "system/core",
++        "system/core/libsync",
++        "system/core/libsync/include",
++    ],
++    cflags: [
++        "-DLOG_TAG=\"hwcomposer.blanc\"",
++        "-Wall",
++        "-Werror",
++        "-Wno-unused-parameter",
++    ],
++}
+diff --git a/hwcomposer_blanc/BlancHwc2.cpp b/hwcomposer_blanc/BlancHwc2.cpp
+new file mode 100644
+index 0000000..4319efc
+--- /dev/null
++++ b/hwcomposer_blanc/BlancHwc2.cpp
+@@ -0,0 +1,2432 @@
++// Copyright (C) 2026 Robot Shell / Motorola Razr Fold (blanc)
++// SPDX-License-Identifier: Apache-2.0
++//
++// Native HWC2.4 dual-internal-display Hardware Composer HAL for Motorola Razr Fold (blanc).
++// Exposes BOTH DSI-2 (port=0, inner 2232x2484@120Hz) and DSI-1 (port=1, outer 1080x2520@120Hz)
++// permanently as INTERNAL physical displays to Android SurfaceFlinger & DisplayManagerService.
++
++#include "BlancHwc2.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <fcntl.h>
++#include <linux/input.h>
++#include <linux/memfd.h>
++#include <poll.h>
++#include <sys/mman.h>
++#include <sys/resource.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include <cutils/properties.h>
++#include <drm_fourcc.h>
++#include <gralloc_handle.h>
++#include <cros_gralloc/cros_gralloc_handle.h>
++#include <log/log.h>
++#include <sync/sync.h>
++#include <ui/GraphicBufferMapper.h>
++#include <ui/Rect.h>
++#include <utils/Timers.h>
++
++#include "linux-dmabuf-unstable-v1-client-protocol.h"
++#include "xdg-shell-client-protocol.h"
++
++namespace android::blanc {
++namespace {
++
++constexpr const char* kSysSockPath = "/run/robot-bridge/sys.sock";
++constexpr const char* kKeyboardPipePath = "/dev/input/wl_keyboard_events";
++constexpr const char* kPointerPipePath = "/dev/input/wl_pointer_events";
++constexpr size_t kMaxCachedBuffersPerDisplay = 24;
++
++const std::array<BlancDisplaySpec, kNumDisplays> kDisplaySpecs = {{
++    {
++        .id = 0,
++        .port = 0,
++        .width = 2232,
++        .height = 2484,
++        .widthMm = 135,
++        .heightMm = 150,
++        .edidProductId = 0x8845,
++        .edidSerial = 1,
++        .name = "RazrFoldInner",
++        .title = "Razr Fold Inner",
++        .appId = "waydroid.display.0",
++        .touchPipePath = "/dev/input/wl_touch_events",
++    },
++    {
++        .id = 1,
++        .port = 1,
++        .width = 1080,
++        .height = 2520,
++        .widthMm = 65,
++        .heightMm = 152,
++        .edidProductId = 0x8846,
++        .edidSerial = 2,
++        .name = "RazrFoldOuter",
++        .title = "Razr Fold Outer",
++        .appId = "waydroid.display.1",
++        .touchPipePath = "/dev/input/wl_touch_events_1",
++    },
++}};
++
++std::array<uint8_t, 128> buildEdid(const BlancDisplaySpec& spec) {
++    std::array<uint8_t, 128> edid{};
++    // Standard 8-byte EDID header
++    static constexpr uint8_t kHeader[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
++    memcpy(edid.data(), kHeader, sizeof(kHeader));
++
++    // Manufacturer PnP ID "MOT" (M=13, O=15, T=20 => 0x35F4 big-endian)
++    edid[8] = 0x35;
++    edid[9] = 0xF4;
++
++    // Product ID (little-endian)
++    edid[10] = static_cast<uint8_t>(spec.edidProductId & 0xFF);
++    edid[11] = static_cast<uint8_t>((spec.edidProductId >> 8) & 0xFF);
++
++    // Serial number (little-endian)
++    edid[12] = static_cast<uint8_t>(spec.edidSerial & 0xFF);
++    edid[13] = static_cast<uint8_t>((spec.edidSerial >> 8) & 0xFF);
++    edid[14] = static_cast<uint8_t>((spec.edidSerial >> 16) & 0xFF);
++    edid[15] = static_cast<uint8_t>((spec.edidSerial >> 24) & 0xFF);
++
++    // Week 1, Year 2026 (2026 - 1990 = 36)
++    edid[16] = 1;
++    edid[17] = 36;
++
++    // EDID 1.3, digital input
++    edid[18] = 1;
++    edid[19] = 3;
++    edid[20] = 0x80;
++
++    // Physical size in cm
++    edid[21] = static_cast<uint8_t>(std::max<uint16_t>(1, (spec.widthMm + 5) / 10));
++    edid[22] = static_cast<uint8_t>(std::max<uint16_t>(1, (spec.heightMm + 5) / 10));
++    edid[23] = 120;  // gamma 2.2
++    edid[24] = 0x0A; // RGB color, preferred timing in DTD 1
++
++    // Descriptor 0 (bytes 54..71): Detailed Timing Descriptor with exact pixel & mm dimensions
++    uint8_t* dtd = &edid[54];
++    dtd[0] = 0x01;  // non-zero pixel clock so SurfaceFlinger recognizes DTD
++    dtd[1] = 0x01;
++    dtd[2] = static_cast<uint8_t>(spec.width & 0xFF);
++    dtd[3] = 16;    // H blanking low
++    dtd[4] = static_cast<uint8_t>(((spec.width >> 8) & 0x0F) << 4);
++    dtd[5] = static_cast<uint8_t>(spec.height & 0xFF);
++    dtd[6] = 16;    // V blanking low
++    dtd[7] = static_cast<uint8_t>(((spec.height >> 8) & 0x0F) << 4);
++    dtd[12] = static_cast<uint8_t>(spec.widthMm & 0xFF);
++    dtd[13] = static_cast<uint8_t>(spec.heightMm & 0xFF);
++    dtd[14] = static_cast<uint8_t>((((spec.widthMm >> 8) & 0x0F) << 4) |
++                                   ((spec.heightMm >> 8) & 0x0F));
++
++    // Descriptor 1 (bytes 72..89): Monitor Display Product Name (tag 0xFC)
++    uint8_t* nameDesc = &edid[72];
++    nameDesc[3] = 0xFC;
++    size_t nameLen = std::min<size_t>(13, strlen(spec.name));
++    memcpy(nameDesc + 5, spec.name, nameLen);
++    if (nameLen < 13) {
++        nameDesc[5 + nameLen] = '\n';
++        for (size_t i = nameLen + 1; i < 13; i++) {
++            nameDesc[5 + i] = ' ';
++        }
++    }
++
++    // Checksum byte 127: sum of all 128 bytes == 0 (mod 256)
++    uint8_t sum = 0;
++    for (size_t i = 0; i < 127; i++) {
++        sum = static_cast<uint8_t>(sum + edid[i]);
++    }
++    edid[127] = static_cast<uint8_t>(256 - sum);
++    return edid;
++}
++
++int64_t monotonicTimeNs() {
++    struct timespec ts {};
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
++}
++
++struct timespec wlTouchTimespec(uint32_t timeMs) {
++    const int64_t nowNs = monotonicTimeNs();
++    const uint32_t ageMs = static_cast<uint32_t>(nowNs / 1000000LL) - timeMs;
++    const int64_t evNs = (ageMs > 1000) ? nowNs : (nowNs - static_cast<int64_t>(ageMs) * 1000000LL);
++    struct timespec rt {};
++    rt.tv_sec = evNs / 1000000000LL;
++    rt.tv_nsec = evNs % 1000000000LL;
++    return rt;
++}
++
++void fillInputEvent(struct input_event& ev, const struct timespec& rt,
++                    uint16_t type, uint16_t code, int32_t value) {
++    ev.time.tv_sec = rt.tv_sec;
++    ev.time.tv_usec = rt.tv_nsec / 1000;
++    ev.type = type;
++    ev.code = code;
++    ev.value = value;
++}
++
++void ensureFifoNode(const char* path) {
++    mkfifo(path, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
++    chown(path, 1000, 1000);
++    chmod(path, 0660);
++}
++
++uint32_t halFormatToDrm(const std::unordered_set<uint32_t>& supported, uint32_t halFormat) {
++    auto pick = [&](uint32_t primary, uint32_t fallback) -> uint32_t {
++        if (supported.empty() || supported.count(primary)) return primary;
++        if (supported.count(fallback)) return fallback;
++        return primary;
++    };
++    switch (halFormat) {
++        case HAL_PIXEL_FORMAT_RGBA_8888:
++            return pick(DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888);
++        case HAL_PIXEL_FORMAT_RGBX_8888:
++            return pick(DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888);
++        case HAL_PIXEL_FORMAT_BGRA_8888:
++            return pick(DRM_FORMAT_ARGB8888, DRM_FORMAT_ABGR8888);
++        case HAL_PIXEL_FORMAT_RGB_565:
++            return pick(DRM_FORMAT_BGR565, DRM_FORMAT_RGB565);
++        case HAL_PIXEL_FORMAT_RGB_888:
++            return pick(DRM_FORMAT_BGR888, DRM_FORMAT_RGB888);
++        default:
++            return DRM_FORMAT_ABGR8888;
++    }
++}
++
++uint32_t halFormatToShm(uint32_t halFormat) {
++    if (halFormat == HAL_PIXEL_FORMAT_RGBX_8888) {
++        return WL_SHM_FORMAT_XRGB8888;
++    }
++    return WL_SHM_FORMAT_ARGB8888;
++}
++
++const char* powerModeToStr(int32_t mode) {
++    switch (mode) {
++        case HWC2_POWER_MODE_OFF:
++            return "off";
++        case HWC2_POWER_MODE_DOZE:
++        case HWC2_POWER_MODE_DOZE_SUSPEND:
++            return "doze";
++        case HWC2_POWER_MODE_ON:
++        default:
++            return "on";
++    }
++}
++
++// --- Wayland C listener trampolines ---
++
++void wlRegistryGlobal(void* data, struct wl_registry* registry, uint32_t id,
++                      const char* interface, uint32_t version) {
++    static_cast<BlancHwc2Device*>(data)->onRegistryGlobal(registry, id, interface, version);
++}
++
++void wlRegistryGlobalRemove(void*, struct wl_registry*, uint32_t) {}
++
++const struct wl_registry_listener kRegistryListener = {
++    .global = wlRegistryGlobal,
++    .global_remove = wlRegistryGlobalRemove,
++};
++
++void xdgWmBasePing(void*, struct xdg_wm_base* base, uint32_t serial) {
++    xdg_wm_base_pong(base, serial);
++}
++
++const struct xdg_wm_base_listener kXdgWmBaseListener = {
++    .ping = xdgWmBasePing,
++};
++
++struct XdgSurfaceCtx {
++    BlancHwc2Device* dev;
++    size_t displayIdx;
++};
++
++void xdgSurfaceConfigure(void* data, struct xdg_surface* xdgSurface, uint32_t serial) {
++    auto* ctx = static_cast<XdgSurfaceCtx*>(data);
++    ctx->dev->onXdgSurfaceConfigure(ctx->displayIdx, xdgSurface, serial);
++}
++
++const struct xdg_surface_listener kXdgSurfaceListener = {
++    .configure = xdgSurfaceConfigure,
++};
++
++void xdgToplevelConfigure(void*, struct xdg_toplevel*, int32_t, int32_t, struct wl_array*) {}
++void xdgToplevelClose(void*, struct xdg_toplevel*) {}
++
++const struct xdg_toplevel_listener kXdgToplevelListener = {
++    .configure = xdgToplevelConfigure,
++    .close = xdgToplevelClose,
++};
++
++void dmabufFormat(void* data, struct zwp_linux_dmabuf_v1*, uint32_t format) {
++    static_cast<BlancHwc2Device*>(data)->onDmabufFormat(format);
++}
++
++void dmabufModifier(void* data, struct zwp_linux_dmabuf_v1*, uint32_t format,
++                    uint32_t modHi, uint32_t modLo) {
++    uint64_t mod = (static_cast<uint64_t>(modHi) << 32) | modLo;
++    static_cast<BlancHwc2Device*>(data)->onDmabufModifier(format, mod);
++}
++
++const struct zwp_linux_dmabuf_v1_listener kDmabufListener = {
++    .format = dmabufFormat,
++    .modifier = dmabufModifier,
++};
++
++void dmabufParamsCreated(void*, struct zwp_linux_buffer_params_v1*, struct wl_buffer*) {}
++void dmabufParamsFailed(void*, struct zwp_linux_buffer_params_v1*) {
++    ALOGE("zwp_linux_buffer_params create_immed failed");
++}
++
++const struct zwp_linux_buffer_params_v1_listener kDmabufParamsListener = {
++    .created = dmabufParamsCreated,
++    .failed = dmabufParamsFailed,
++};
++
++void wlBufferRelease(void* data, struct wl_buffer*) {
++    auto* buf = static_cast<CachedBuffer*>(data);
++    if (buf && buf->owner) {
++        buf->owner->onBufferRelease(buf);
++    }
++}
++
++const struct wl_buffer_listener kBufferListener = {
++    .release = wlBufferRelease,
++};
++
++void seatCapabilities(void* data, struct wl_seat*, uint32_t caps) {
++    static_cast<BlancHwc2Device*>(data)->onSeatCapabilities(caps);
++}
++void seatName(void*, struct wl_seat*, const char*) {}
++
++const struct wl_seat_listener kSeatListener = {
++    .capabilities = seatCapabilities,
++    .name = seatName,
++};
++
++void touchDown(void* data, struct wl_touch*, uint32_t, uint32_t timeMs,
++               struct wl_surface* surface, int32_t id, wl_fixed_t xw, wl_fixed_t yw) {
++    static_cast<BlancHwc2Device*>(data)->onTouchDown(timeMs, surface, id, xw, yw);
++}
++void touchUp(void* data, struct wl_touch*, uint32_t, uint32_t timeMs, int32_t id) {
++    static_cast<BlancHwc2Device*>(data)->onTouchUp(timeMs, id);
++}
++void touchMotion(void* data, struct wl_touch*, uint32_t timeMs, int32_t id,
++                 wl_fixed_t xw, wl_fixed_t yw) {
++    static_cast<BlancHwc2Device*>(data)->onTouchMotion(timeMs, id, xw, yw);
++}
++void touchFrame(void*, struct wl_touch*) {}
++void touchCancel(void* data, struct wl_touch*) {
++    static_cast<BlancHwc2Device*>(data)->onTouchCancel();
++}
++void touchShape(void*, struct wl_touch*, int32_t, wl_fixed_t, wl_fixed_t) {}
++void touchOrientation(void*, struct wl_touch*, int32_t, wl_fixed_t) {}
++
++const struct wl_touch_listener kTouchListener = {
++    .down = touchDown,
++    .up = touchUp,
++    .motion = touchMotion,
++    .frame = touchFrame,
++    .cancel = touchCancel,
++    .shape = touchShape,
++    .orientation = touchOrientation,
++};
++
++void kbdKeymap(void*, struct wl_keyboard*, uint32_t, int fd, uint32_t) {
++    if (fd >= 0) close(fd);
++}
++void kbdEnter(void*, struct wl_keyboard*, uint32_t, struct wl_surface*, struct wl_array*) {}
++void kbdLeave(void* data, struct wl_keyboard*, uint32_t, struct wl_surface*) {
++    static_cast<BlancHwc2Device*>(data)->onKeyboardLeave();
++}
++void kbdKey(void* data, struct wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
++    static_cast<BlancHwc2Device*>(data)->onKeyboardKey(key, state);
++}
++void kbdModifiers(void*, struct wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
++void kbdRepeatInfo(void*, struct wl_keyboard*, int32_t, int32_t) {}
++
++const struct wl_keyboard_listener kKeyboardListener = {
++    .keymap = kbdKeymap,
++    .enter = kbdEnter,
++    .leave = kbdLeave,
++    .key = kbdKey,
++    .modifiers = kbdModifiers,
++    .repeat_info = kbdRepeatInfo,
++};
++
++void ptrEnter(void* data, struct wl_pointer*, uint32_t, struct wl_surface* surface,
++              wl_fixed_t xw, wl_fixed_t yw) {
++    static_cast<BlancHwc2Device*>(data)->onPointerEnter(surface, xw, yw);
++}
++void ptrLeave(void*, struct wl_pointer*, uint32_t, struct wl_surface*) {}
++void ptrMotion(void* data, struct wl_pointer*, uint32_t, wl_fixed_t xw, wl_fixed_t yw) {
++    static_cast<BlancHwc2Device*>(data)->onPointerMotion(xw, yw);
++}
++void ptrButton(void* data, struct wl_pointer*, uint32_t, uint32_t, uint32_t button,
++               uint32_t state) {
++    static_cast<BlancHwc2Device*>(data)->onPointerButton(button, state);
++}
++void ptrAxis(void* data, struct wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t value) {
++    static_cast<BlancHwc2Device*>(data)->onPointerAxis(axis, value);
++}
++void ptrFrame(void*, struct wl_pointer*) {}
++void ptrAxisSource(void*, struct wl_pointer*, uint32_t) {}
++void ptrAxisStop(void*, struct wl_pointer*, uint32_t, uint32_t) {}
++void ptrAxisDiscrete(void*, struct wl_pointer*, uint32_t, int32_t) {}
++
++const struct wl_pointer_listener kPointerListener = {
++    .enter = ptrEnter,
++    .leave = ptrLeave,
++    .motion = ptrMotion,
++    .button = ptrButton,
++    .axis = ptrAxis,
++    .frame = ptrFrame,
++    .axis_source = ptrAxisSource,
++    .axis_stop = ptrAxisStop,
++    .axis_discrete = ptrAxisDiscrete,
++};
++
++// Static XdgSurfaceCtx instances (lifetime == device lifetime)
++std::array<XdgSurfaceCtx, kNumDisplays> gXdgCtx{};
++
++// --- HWC2 C function trampolines ---
++
++void hookGetCapabilities(hwc2_device_t* dev, uint32_t* outCount, int32_t* outCapabilities) {
++    BlancHwc2Device::from(dev)->getCapabilities(outCount, outCapabilities);
++}
++
++hwc2_function_pointer_t hookGetFunction(hwc2_device_t* dev, int32_t descriptor) {
++    return BlancHwc2Device::from(dev)->getFunction(descriptor);
++}
++
++int32_t hookAcceptDisplayChanges(hwc2_device_t* dev, hwc2_display_t dpy) {
++    return BlancHwc2Device::from(dev)->acceptDisplayChanges(dpy);
++}
++int32_t hookCreateLayer(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t* outLayer) {
++    return BlancHwc2Device::from(dev)->createLayer(dpy, outLayer);
++}
++int32_t hookCreateVirtualDisplay(hwc2_device_t*, uint32_t, uint32_t, int32_t*, hwc2_display_t*) {
++    return HWC2_ERROR_NO_RESOURCES;
++}
++int32_t hookDestroyLayer(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t layer) {
++    return BlancHwc2Device::from(dev)->destroyLayer(dpy, layer);
++}
++int32_t hookDestroyVirtualDisplay(hwc2_device_t*, hwc2_display_t) {
++    return HWC2_ERROR_BAD_DISPLAY;
++}
++void hookDump(hwc2_device_t* dev, uint32_t* outSize, char* outBuffer) {
++    BlancHwc2Device::from(dev)->dump(outSize, outBuffer);
++}
++int32_t hookGetActiveConfig(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_config_t* outConfig) {
++    return BlancHwc2Device::from(dev)->getActiveConfig(dpy, outConfig);
++}
++int32_t hookGetChangedCompositionTypes(hwc2_device_t* dev, hwc2_display_t dpy,
++                                       uint32_t* outNumElements, hwc2_layer_t* outLayers,
++                                       int32_t* outTypes) {
++    return BlancHwc2Device::from(dev)->getChangedCompositionTypes(
++        dpy, outNumElements, outLayers, outTypes);
++}
++int32_t hookGetClientTargetSupport(hwc2_device_t* dev, hwc2_display_t dpy, uint32_t width,
++                                   uint32_t height, int32_t format, int32_t dataspace) {
++    return BlancHwc2Device::from(dev)->getClientTargetSupport(dpy, width, height, format, dataspace);
++}
++int32_t hookGetColorModes(hwc2_device_t* dev, hwc2_display_t dpy, uint32_t* outNumModes,
++                          int32_t* outModes) {
++    return BlancHwc2Device::from(dev)->getColorModes(dpy, outNumModes, outModes);
++}
++int32_t hookGetRenderIntents(hwc2_device_t* dev, hwc2_display_t dpy, int32_t mode,
++                             uint32_t* outNumIntents, int32_t* outIntents) {
++    return BlancHwc2Device::from(dev)->getRenderIntents(dpy, mode, outNumIntents, outIntents);
++}
++int32_t hookGetDisplayAttribute(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_config_t config,
++                                int32_t attribute, int32_t* outValue) {
++    return BlancHwc2Device::from(dev)->getDisplayAttribute(dpy, config, attribute, outValue);
++}
++int32_t hookGetDisplayConfigs(hwc2_device_t* dev, hwc2_display_t dpy, uint32_t* outNumConfigs,
++                              hwc2_config_t* outConfigs) {
++    return BlancHwc2Device::from(dev)->getDisplayConfigs(dpy, outNumConfigs, outConfigs);
++}
++int32_t hookGetDisplayName(hwc2_device_t* dev, hwc2_display_t dpy, uint32_t* outSize,
++                           char* outName) {
++    return BlancHwc2Device::from(dev)->getDisplayName(dpy, outSize, outName);
++}
++int32_t hookGetDisplayRequests(hwc2_device_t* dev, hwc2_display_t dpy, int32_t* outDisplayReqs,
++                               uint32_t* outNumElements, hwc2_layer_t* outLayers,
++                               int32_t* outLayerReqs) {
++    return BlancHwc2Device::from(dev)->getDisplayRequests(
++        dpy, outDisplayReqs, outNumElements, outLayers, outLayerReqs);
++}
++int32_t hookGetDisplayType(hwc2_device_t* dev, hwc2_display_t dpy, int32_t* outType) {
++    return BlancHwc2Device::from(dev)->getDisplayType(dpy, outType);
++}
++int32_t hookGetDisplayConnectionType(hwc2_device_t* dev, hwc2_display_t dpy, uint32_t* outType) {
++    return BlancHwc2Device::from(dev)->getDisplayConnectionType(dpy, outType);
++}
++int32_t hookGetDisplayIdentificationData(hwc2_device_t* dev, hwc2_display_t dpy, uint8_t* outPort,
++                                         uint32_t* outDataSize, uint8_t* outData) {
++    return BlancHwc2Device::from(dev)->getDisplayIdentificationData(
++        dpy, outPort, outDataSize, outData);
++}
++int32_t hookGetDozeSupport(hwc2_device_t* dev, hwc2_display_t dpy, int32_t* outSupport) {
++    return BlancHwc2Device::from(dev)->getDozeSupport(dpy, outSupport);
++}
++int32_t hookGetHdrCapabilities(hwc2_device_t* dev, hwc2_display_t dpy, uint32_t* outNumTypes,
++                               int32_t* outTypes, float* outMaxLum, float* outMaxAvgLum,
++                               float* outMinLum) {
++    return BlancHwc2Device::from(dev)->getHdrCapabilities(
++        dpy, outNumTypes, outTypes, outMaxLum, outMaxAvgLum, outMinLum);
++}
++uint32_t hookGetMaxVirtualDisplayCount(hwc2_device_t*) {
++    return 0;
++}
++int32_t hookGetDisplayCapabilities(hwc2_device_t* dev, hwc2_display_t dpy,
++                                   uint32_t* outNumCapabilities, uint32_t* outCapabilities) {
++    return BlancHwc2Device::from(dev)->getDisplayCapabilities(
++        dpy, outNumCapabilities, outCapabilities);
++}
++int32_t hookGetDisplayBrightnessSupport(hwc2_device_t* dev, hwc2_display_t dpy, bool* outSupport) {
++    return BlancHwc2Device::from(dev)->getDisplayBrightnessSupport(dpy, outSupport);
++}
++int32_t hookSetDisplayBrightness(hwc2_device_t* dev, hwc2_display_t dpy, float brightness) {
++    return BlancHwc2Device::from(dev)->setDisplayBrightness(dpy, brightness);
++}
++int32_t hookGetDisplayVsyncPeriod(hwc2_device_t* dev, hwc2_display_t dpy,
++                                  hwc2_vsync_period_t* outPeriod) {
++    return BlancHwc2Device::from(dev)->getDisplayVsyncPeriod(dpy, outPeriod);
++}
++int32_t hookSetActiveConfigWithConstraints(
++    hwc2_device_t* dev, hwc2_display_t dpy, hwc2_config_t config,
++    hwc_vsync_period_change_constraints_t* constraints,
++    hwc_vsync_period_change_timeline_t* outTimeline) {
++    return BlancHwc2Device::from(dev)->setActiveConfigWithConstraints(
++        dpy, config, constraints, outTimeline);
++}
++int32_t hookGetClientTargetProperty(hwc2_device_t* dev, hwc2_display_t dpy,
++                                    hwc_client_target_property_t* outProp) {
++    return BlancHwc2Device::from(dev)->getClientTargetProperty(dpy, outProp);
++}
++int32_t hookGetReleaseFences(hwc2_device_t* dev, hwc2_display_t dpy, uint32_t* outNumElements,
++                             hwc2_layer_t* outLayers, int32_t* outFences) {
++    return BlancHwc2Device::from(dev)->getReleaseFences(dpy, outNumElements, outLayers, outFences);
++}
++int32_t hookPresentDisplay(hwc2_device_t* dev, hwc2_display_t dpy, int32_t* outPresentFence) {
++    return BlancHwc2Device::from(dev)->presentDisplay(dpy, outPresentFence);
++}
++int32_t hookRegisterCallback(hwc2_device_t* dev, int32_t descriptor,
++                             hwc2_callback_data_t callbackData, hwc2_function_pointer_t pointer) {
++    return BlancHwc2Device::from(dev)->registerCallback(descriptor, callbackData, pointer);
++}
++int32_t hookSetActiveConfig(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_config_t config) {
++    return BlancHwc2Device::from(dev)->setActiveConfig(dpy, config);
++}
++int32_t hookSetClientTarget(hwc2_device_t* dev, hwc2_display_t dpy, buffer_handle_t target,
++                            int32_t acquireFence, int32_t dataspace, hwc_region_t damage) {
++    return BlancHwc2Device::from(dev)->setClientTarget(dpy, target, acquireFence, dataspace, damage);
++}
++int32_t hookSetColorMode(hwc2_device_t* dev, hwc2_display_t dpy, int32_t mode) {
++    return BlancHwc2Device::from(dev)->setColorMode(dpy, mode);
++}
++int32_t hookSetColorModeWithRenderIntent(hwc2_device_t* dev, hwc2_display_t dpy, int32_t mode,
++                                         int32_t intent) {
++    return BlancHwc2Device::from(dev)->setColorModeWithRenderIntent(dpy, mode, intent);
++}
++int32_t hookSetColorTransform(hwc2_device_t*, hwc2_display_t, const float*, int32_t) {
++    return HWC2_ERROR_NONE;
++}
++int32_t hookSetCursorPosition(hwc2_device_t*, hwc2_display_t, hwc2_layer_t, int32_t, int32_t) {
++    return HWC2_ERROR_NONE;
++}
++int32_t hookSetLayerBlendMode(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t layer,
++                              int32_t mode) {
++    return BlancHwc2Device::from(dev)->setLayerBlendMode(dpy, layer, mode);
++}
++int32_t hookSetLayerBuffer(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t layer,
++                           buffer_handle_t buffer, int32_t acquireFence) {
++    return BlancHwc2Device::from(dev)->setLayerBuffer(dpy, layer, buffer, acquireFence);
++}
++int32_t hookSetLayerColor(hwc2_device_t*, hwc2_display_t, hwc2_layer_t, hwc_color_t) {
++    return HWC2_ERROR_NONE;
++}
++int32_t hookSetLayerFloatColor(hwc2_device_t*, hwc2_display_t, hwc2_layer_t, hwc_float_color_t) {
++    return HWC2_ERROR_NONE;
++}
++int32_t hookSetLayerCompositionType(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t layer,
++                                    int32_t type) {
++    return BlancHwc2Device::from(dev)->setLayerCompositionType(dpy, layer, type);
++}
++int32_t hookSetLayerDataspace(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t layer,
++                              int32_t dataspace) {
++    return BlancHwc2Device::from(dev)->setLayerDataspace(dpy, layer, dataspace);
++}
++int32_t hookSetLayerDisplayFrame(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t layer,
++                                 hwc_rect_t frame) {
++    return BlancHwc2Device::from(dev)->setLayerDisplayFrame(dpy, layer, frame);
++}
++int32_t hookSetLayerPlaneAlpha(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t layer,
++                               float alpha) {
++    return BlancHwc2Device::from(dev)->setLayerPlaneAlpha(dpy, layer, alpha);
++}
++int32_t hookSetLayerSourceCrop(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t layer,
++                               hwc_frect_t crop) {
++    return BlancHwc2Device::from(dev)->setLayerSourceCrop(dpy, layer, crop);
++}
++int32_t hookSetLayerSurfaceDamage(hwc2_device_t*, hwc2_display_t, hwc2_layer_t, hwc_region_t) {
++    return HWC2_ERROR_NONE;
++}
++int32_t hookSetLayerTransform(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t layer,
++                              int32_t transform) {
++    return BlancHwc2Device::from(dev)->setLayerTransform(dpy, layer, transform);
++}
++int32_t hookSetLayerVisibleRegion(hwc2_device_t*, hwc2_display_t, hwc2_layer_t, hwc_region_t) {
++    return HWC2_ERROR_NONE;
++}
++int32_t hookSetLayerZOrder(hwc2_device_t* dev, hwc2_display_t dpy, hwc2_layer_t layer, uint32_t z) {
++    return BlancHwc2Device::from(dev)->setLayerZOrder(dpy, layer, z);
++}
++int32_t hookSetOutputBuffer(hwc2_device_t*, hwc2_display_t, buffer_handle_t, int32_t releaseFence) {
++    if (releaseFence >= 0) close(releaseFence);
++    return HWC2_ERROR_UNSUPPORTED;
++}
++int32_t hookSetPowerMode(hwc2_device_t* dev, hwc2_display_t dpy, int32_t mode) {
++    return BlancHwc2Device::from(dev)->setPowerMode(dpy, mode);
++}
++int32_t hookSetVsyncEnabled(hwc2_device_t* dev, hwc2_display_t dpy, int32_t enabled) {
++    return BlancHwc2Device::from(dev)->setVsyncEnabled(dpy, enabled);
++}
++int32_t hookValidateDisplay(hwc2_device_t* dev, hwc2_display_t dpy, uint32_t* outNumTypes,
++                            uint32_t* outNumRequests) {
++    return BlancHwc2Device::from(dev)->validateDisplay(dpy, outNumTypes, outNumRequests);
++}
++int32_t hookGetSupportedContentTypes(hwc2_device_t*, hwc2_display_t dpy, uint32_t* outNum,
++                                     uint32_t*) {
++    if (dpy >= kNumDisplays) return HWC2_ERROR_BAD_DISPLAY;
++    if (outNum) *outNum = 0;
++    return HWC2_ERROR_NONE;
++}
++int32_t hookSetContentType(hwc2_device_t*, hwc2_display_t dpy, int32_t contentType) {
++    if (dpy >= kNumDisplays) return HWC2_ERROR_BAD_DISPLAY;
++    return (contentType == HWC2_CONTENT_TYPE_NONE) ? HWC2_ERROR_NONE : HWC2_ERROR_UNSUPPORTED;
++}
++int32_t hookSetAutoLowLatencyMode(hwc2_device_t*, hwc2_display_t dpy, bool) {
++    if (dpy >= kNumDisplays) return HWC2_ERROR_BAD_DISPLAY;
++    return HWC2_ERROR_UNSUPPORTED;
++}
++
++int hookClose(hw_device_t* dev) {
++    auto* self = reinterpret_cast<BlancHwc2Device*>(dev);
++    delete self;
++    return 0;
++}
++
++}  // namespace
++
++// --- BlancHwc2Device implementation ---
++
++BlancHwc2Device::BlancHwc2Device() {
++    mDevice.common.tag = HARDWARE_DEVICE_TAG;
++    mDevice.common.version = HWC_DEVICE_API_VERSION_2_0;
++    mDevice.common.close = hookClose;
++    mDevice.getCapabilities = hookGetCapabilities;
++    mDevice.getFunction = hookGetFunction;
++    initDisplaySpecs();
++}
++
++BlancHwc2Device::~BlancHwc2Device() {
++    shutdown();
++}
++
++void BlancHwc2Device::initDisplaySpecs() {
++    for (size_t i = 0; i < kNumDisplays; i++) {
++        mDisplays[i].spec = kDisplaySpecs[i];
++        mDisplays[i].edid = buildEdid(kDisplaySpecs[i]);
++        mDisplays[i].slotTouchIds.fill(-1);
++        gXdgCtx[i] = {this, i};
++    }
++}
++
++bool BlancHwc2Device::initialize() {
++    char prop[PROPERTY_VALUE_MAX] = {};
++    if (property_get("waydroid.xdg_runtime_dir", prop, "/run/user/1000") > 0) {
++        setenv("XDG_RUNTIME_DIR", prop, 1);
++    }
++    if (property_get("waydroid.wayland_display", prop, "wayland-0") > 0) {
++        setenv("WAYLAND_DISPLAY", prop, 1);
++    }
++
++    if (property_get("ro.hardware.gralloc", prop, "minigbm_gbm_mesa") > 0) {
++        if (strncmp(prop, "minigbm", 7) == 0) {
++            mGrallocKind = GrallocKind::CROS;
++        } else if (strcmp(prop, "gbm") == 0) {
++            mGrallocKind = GrallocKind::GBM;
++        } else {
++            mGrallocKind = GrallocKind::SHM;
++        }
++    }
++
++    // Publish fixed per-display dimensions for EventHub touch axis calibration
++    property_set("waydroid.display0_width", std::to_string(kDisplaySpecs[0].width).c_str());
++    property_set("waydroid.display0_height", std::to_string(kDisplaySpecs[0].height).c_str());
++    property_set("waydroid.display1_width", std::to_string(kDisplaySpecs[1].width).c_str());
++    property_set("waydroid.display1_height", std::to_string(kDisplaySpecs[1].height).c_str());
++    property_set("waydroid.display_width", std::to_string(kDisplaySpecs[0].width).c_str());
++    property_set("waydroid.display_height", std::to_string(kDisplaySpecs[0].height).c_str());
++
++    createInputPipes();
++    registerWaydroidCompatServices();
++
++    {
++        std::lock_guard<std::mutex> lock(mWaylandMutex);
++        // Wait briefly for host Wayland compositor on boot (up to 10s)
++        bool connected = false;
++        for (int attempt = 0; attempt < 50 && !mStopping.load(); attempt++) {
++            if (connectWaylandLocked()) {
++                connected = true;
++                break;
++            }
++            usleep(200 * 1000);
++        }
++        if (!connected) {
++            ALOGW("Wayland display not ready during open(); background thread will keep retrying");
++        }
++    }
++
++    mWaylandThread = std::thread(&BlancHwc2Device::waylandThreadLoop, this);
++    mVsyncThread = std::thread(&BlancHwc2Device::vsyncThreadLoop, this);
++    mControlThread = std::thread(&BlancHwc2Device::controlWatchdogLoop, this);
++
++    ALOGI("Initialized hwcomposer.blanc HWC2.4 (2 INTERNAL displays: port0=%dx%d, port1=%dx%d, gralloc=%d)",
++          kDisplaySpecs[0].width, kDisplaySpecs[0].height,
++          kDisplaySpecs[1].width, kDisplaySpecs[1].height,
++          static_cast<int>(mGrallocKind));
++    return true;
++}
++
++void BlancHwc2Device::shutdown() {
++    if (mStopping.exchange(true)) return;
++
++    mVsyncCv.notify_all();
++    if (mVsyncThread.joinable()) mVsyncThread.join();
++    if (mWaylandThread.joinable()) mWaylandThread.join();
++    if (mControlThread.joinable()) mControlThread.join();
++
++    {
++        std::lock_guard<std::mutex> lock(mWaylandMutex);
++        disconnectWaylandLocked();
++    }
++    {
++        std::lock_guard<std::mutex> lock(mControlMutex);
++        closeControlLocked();
++    }
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        for (auto& dpy : mDisplays) {
++            if (dpy.clientTargetAcquireFence >= 0) {
++                close(dpy.clientTargetAcquireFence);
++                dpy.clientTargetAcquireFence = -1;
++            }
++        }
++    }
++    {
++        std::lock_guard<std::mutex> lock(mInputMutex);
++        for (auto& dpy : mDisplays) {
++            if (dpy.touchPipeFd >= 0) {
++                close(dpy.touchPipeFd);
++                dpy.touchPipeFd = -1;
++            }
++        }
++        if (mKeyboardPipeFd >= 0) {
++            close(mKeyboardPipeFd);
++            mKeyboardPipeFd = -1;
++        }
++        if (mPointerPipeFd >= 0) {
++            close(mPointerPipeFd);
++            mPointerPipeFd = -1;
++        }
++    }
++}
++
++void BlancHwc2Device::getCapabilities(uint32_t* outCount, int32_t* outCapabilities) {
++    (void)outCapabilities;
++    if (outCount) *outCount = 0;
++}
++
++hwc2_function_pointer_t BlancHwc2Device::getFunction(int32_t descriptor) {
++    switch (descriptor) {
++        case HWC2_FUNCTION_ACCEPT_DISPLAY_CHANGES:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookAcceptDisplayChanges);
++        case HWC2_FUNCTION_CREATE_LAYER:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookCreateLayer);
++        case HWC2_FUNCTION_CREATE_VIRTUAL_DISPLAY:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookCreateVirtualDisplay);
++        case HWC2_FUNCTION_DESTROY_LAYER:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookDestroyLayer);
++        case HWC2_FUNCTION_DESTROY_VIRTUAL_DISPLAY:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookDestroyVirtualDisplay);
++        case HWC2_FUNCTION_DUMP:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookDump);
++        case HWC2_FUNCTION_GET_ACTIVE_CONFIG:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetActiveConfig);
++        case HWC2_FUNCTION_GET_CHANGED_COMPOSITION_TYPES:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetChangedCompositionTypes);
++        case HWC2_FUNCTION_GET_CLIENT_TARGET_SUPPORT:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetClientTargetSupport);
++        case HWC2_FUNCTION_GET_COLOR_MODES:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetColorModes);
++        case HWC2_FUNCTION_GET_RENDER_INTENTS:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetRenderIntents);
++        case HWC2_FUNCTION_GET_DISPLAY_ATTRIBUTE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDisplayAttribute);
++        case HWC2_FUNCTION_GET_DISPLAY_CONFIGS:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDisplayConfigs);
++        case HWC2_FUNCTION_GET_DISPLAY_NAME:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDisplayName);
++        case HWC2_FUNCTION_GET_DISPLAY_REQUESTS:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDisplayRequests);
++        case HWC2_FUNCTION_GET_DISPLAY_TYPE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDisplayType);
++        case HWC2_FUNCTION_GET_DISPLAY_CONNECTION_TYPE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDisplayConnectionType);
++        case HWC2_FUNCTION_GET_DISPLAY_IDENTIFICATION_DATA:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDisplayIdentificationData);
++        case HWC2_FUNCTION_GET_DOZE_SUPPORT:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDozeSupport);
++        case HWC2_FUNCTION_GET_HDR_CAPABILITIES:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetHdrCapabilities);
++        case HWC2_FUNCTION_GET_MAX_VIRTUAL_DISPLAY_COUNT:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetMaxVirtualDisplayCount);
++        case HWC2_FUNCTION_GET_DISPLAY_CAPABILITIES:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDisplayCapabilities);
++        case HWC2_FUNCTION_GET_DISPLAY_BRIGHTNESS_SUPPORT:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDisplayBrightnessSupport);
++        case HWC2_FUNCTION_SET_DISPLAY_BRIGHTNESS:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetDisplayBrightness);
++        case HWC2_FUNCTION_GET_DISPLAY_VSYNC_PERIOD:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetDisplayVsyncPeriod);
++        case HWC2_FUNCTION_SET_ACTIVE_CONFIG_WITH_CONSTRAINTS:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetActiveConfigWithConstraints);
++        case HWC2_FUNCTION_GET_CLIENT_TARGET_PROPERTY:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetClientTargetProperty);
++        case HWC2_FUNCTION_GET_RELEASE_FENCES:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetReleaseFences);
++        case HWC2_FUNCTION_PRESENT_DISPLAY:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookPresentDisplay);
++        case HWC2_FUNCTION_REGISTER_CALLBACK:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookRegisterCallback);
++        case HWC2_FUNCTION_SET_ACTIVE_CONFIG:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetActiveConfig);
++        case HWC2_FUNCTION_SET_CLIENT_TARGET:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetClientTarget);
++        case HWC2_FUNCTION_SET_COLOR_MODE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetColorMode);
++        case HWC2_FUNCTION_SET_COLOR_MODE_WITH_RENDER_INTENT:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetColorModeWithRenderIntent);
++        case HWC2_FUNCTION_SET_COLOR_TRANSFORM:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetColorTransform);
++        case HWC2_FUNCTION_SET_CURSOR_POSITION:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetCursorPosition);
++        case HWC2_FUNCTION_SET_LAYER_BLEND_MODE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerBlendMode);
++        case HWC2_FUNCTION_SET_LAYER_BUFFER:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerBuffer);
++        case HWC2_FUNCTION_SET_LAYER_COLOR:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerColor);
++        case HWC2_FUNCTION_SET_LAYER_FLOAT_COLOR:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerFloatColor);
++        case HWC2_FUNCTION_SET_LAYER_COMPOSITION_TYPE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerCompositionType);
++        case HWC2_FUNCTION_SET_LAYER_DATASPACE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerDataspace);
++        case HWC2_FUNCTION_SET_LAYER_DISPLAY_FRAME:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerDisplayFrame);
++        case HWC2_FUNCTION_SET_LAYER_PLANE_ALPHA:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerPlaneAlpha);
++        case HWC2_FUNCTION_SET_LAYER_SOURCE_CROP:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerSourceCrop);
++        case HWC2_FUNCTION_SET_LAYER_SURFACE_DAMAGE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerSurfaceDamage);
++        case HWC2_FUNCTION_SET_LAYER_TRANSFORM:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerTransform);
++        case HWC2_FUNCTION_SET_LAYER_VISIBLE_REGION:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerVisibleRegion);
++        case HWC2_FUNCTION_SET_LAYER_Z_ORDER:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetLayerZOrder);
++        case HWC2_FUNCTION_SET_OUTPUT_BUFFER:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetOutputBuffer);
++        case HWC2_FUNCTION_SET_POWER_MODE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetPowerMode);
++        case HWC2_FUNCTION_SET_VSYNC_ENABLED:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetVsyncEnabled);
++        case HWC2_FUNCTION_VALIDATE_DISPLAY:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookValidateDisplay);
++        case HWC2_FUNCTION_GET_SUPPORTED_CONTENT_TYPES:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookGetSupportedContentTypes);
++        case HWC2_FUNCTION_SET_CONTENT_TYPE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetContentType);
++        case HWC2_FUNCTION_SET_AUTO_LOW_LATENCY_MODE:
++            return reinterpret_cast<hwc2_function_pointer_t>(hookSetAutoLowLatencyMode);
++        default:
++            return nullptr;
++    }
++}
++
++int32_t BlancHwc2Device::registerCallback(int32_t descriptor, hwc2_callback_data_t callbackData,
++                                          hwc2_function_pointer_t pointer) {
++    HWC2_PFN_HOTPLUG hotplugToFire = nullptr;
++    hwc2_callback_data_t hotplugData = nullptr;
++
++    {
++        std::lock_guard<std::mutex> lock(mCallbackMutex);
++        switch (descriptor) {
++            case HWC2_CALLBACK_HOTPLUG:
++                mHotplugData = callbackData;
++                mHotplugFn = reinterpret_cast<HWC2_PFN_HOTPLUG>(pointer);
++                hotplugToFire = mHotplugFn;
++                hotplugData = mHotplugData;
++                break;
++            case HWC2_CALLBACK_REFRESH:
++                mRefreshData = callbackData;
++                mRefreshFn = reinterpret_cast<HWC2_PFN_REFRESH>(pointer);
++                break;
++            case HWC2_CALLBACK_VSYNC:
++                mVsyncData = callbackData;
++                mVsyncFn = reinterpret_cast<HWC2_PFN_VSYNC>(pointer);
++                break;
++            case HWC2_CALLBACK_VSYNC_2_4:
++                mVsync24Data = callbackData;
++                mVsync24Fn = reinterpret_cast<HWC2_PFN_VSYNC_2_4>(pointer);
++                break;
++            case HWC2_CALLBACK_VSYNC_PERIOD_TIMING_CHANGED:
++                mVsyncPeriodTimingData = callbackData;
++                mVsyncPeriodTimingFn =
++                    reinterpret_cast<HWC2_PFN_VSYNC_PERIOD_TIMING_CHANGED>(pointer);
++                break;
++            case HWC2_CALLBACK_SEAMLESS_POSSIBLE:
++                mSeamlessPossibleData = callbackData;
++                mSeamlessPossibleFn = reinterpret_cast<HWC2_PFN_SEAMLESS_POSSIBLE>(pointer);
++                break;
++            default:
++                return HWC2_ERROR_BAD_PARAMETER;
++        }
++    }
++
++    // Per HWC2 spec: synchronously report all physically connected displays on hotplug register.
++    // Expose BOTH port=0 (DSI-2 inner) and port=1 (DSI-1 outer) permanently.
++    if (hotplugToFire) {
++        ALOGI("Firing initial HWC2 hotplug CONNECTED for Display 0 (inner) and Display 1 (outer)");
++        hotplugToFire(hotplugData, 0, HWC2_CONNECTION_CONNECTED);
++        hotplugToFire(hotplugData, 1, HWC2_CONNECTION_CONNECTED);
++    }
++
++    return HWC2_ERROR_NONE;
++}
++
++void BlancHwc2Device::dump(uint32_t* outSize, char* outBuffer) {
++    std::string out = "hwcomposer.blanc (HWC2.4 dual INTERNAL physical displays)\n";
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        for (size_t i = 0; i < kNumDisplays; i++) {
++            const auto& d = mDisplays[i];
++            char line[256];
++            snprintf(line, sizeof(line),
++                     "  display %zu (port=%u %s): %dx%d@120Hz power=%s brightness=%.3f vsync=%d layers=%zu\n",
++                     i, d.spec.port, d.spec.appId, d.spec.width, d.spec.height,
++                     powerModeToStr(d.powerMode), d.lastBrightness, d.vsyncEnabled ? 1 : 0,
++                     d.layers.size());
++            out += line;
++        }
++    }
++    if (!outBuffer) {
++        if (outSize) *outSize = static_cast<uint32_t>(out.size());
++        return;
++    }
++    if (outSize) {
++        uint32_t n = std::min<uint32_t>(*outSize, static_cast<uint32_t>(out.size()));
++        memcpy(outBuffer, out.data(), n);
++        *outSize = n;
++    }
++}
++
++int32_t BlancHwc2Device::createLayer(hwc2_display_t display, hwc2_layer_t* outLayer) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (!outLayer) return HWC2_ERROR_BAD_PARAMETER;
++    hwc2_layer_t id = mNextLayerId.fetch_add(1);
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    LayerState st{};
++    st.id = id;
++    mDisplays[display].layers.emplace(id, st);
++    *outLayer = id;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::destroyLayer(hwc2_display_t display, hwc2_layer_t layer) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto& layers = mDisplays[display].layers;
++    auto it = layers.find(layer);
++    if (it == layers.end()) return HWC2_ERROR_BAD_LAYER;
++    layers.erase(it);
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getActiveConfig(hwc2_display_t display, hwc2_config_t* outConfig) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outConfig) *outConfig = 0;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getChangedCompositionTypes(hwc2_display_t display,
++                                                    uint32_t* outNumElements,
++                                                    hwc2_layer_t* outLayers,
++                                                    int32_t* outTypes) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    const auto& changed = mDisplays[display].changedLayers;
++    if (!outLayers || !outTypes) {
++        if (outNumElements) *outNumElements = static_cast<uint32_t>(changed.size());
++        return HWC2_ERROR_NONE;
++    }
++    uint32_t count = std::min<uint32_t>(*outNumElements, static_cast<uint32_t>(changed.size()));
++    for (uint32_t i = 0; i < count; i++) {
++        outLayers[i] = changed[i];
++        outTypes[i] = HWC2_COMPOSITION_CLIENT;
++    }
++    *outNumElements = count;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getClientTargetSupport(hwc2_display_t display, uint32_t width,
++                                                uint32_t height, int32_t format,
++                                                int32_t dataspace) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    const auto& spec = mDisplays[display].spec;
++    if (static_cast<int32_t>(width) != spec.width || static_cast<int32_t>(height) != spec.height) {
++        return HWC2_ERROR_UNSUPPORTED;
++    }
++    if (format != HAL_PIXEL_FORMAT_RGBA_8888 && format != HAL_PIXEL_FORMAT_RGBX_8888 &&
++        format != HAL_PIXEL_FORMAT_BGRA_8888) {
++        return HWC2_ERROR_UNSUPPORTED;
++    }
++    (void)dataspace;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getColorModes(hwc2_display_t display, uint32_t* outNumModes,
++                                       int32_t* outModes) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (!outModes) {
++        if (outNumModes) *outNumModes = 1;
++        return HWC2_ERROR_NONE;
++    }
++    if (outNumModes && *outNumModes >= 1) {
++        outModes[0] = HAL_COLOR_MODE_NATIVE;
++        *outNumModes = 1;
++    }
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getRenderIntents(hwc2_display_t display, int32_t mode,
++                                          uint32_t* outNumIntents, int32_t* outIntents) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (mode != HAL_COLOR_MODE_NATIVE) return HWC2_ERROR_BAD_PARAMETER;
++    if (!outIntents) {
++        if (outNumIntents) *outNumIntents = 1;
++        return HWC2_ERROR_NONE;
++    }
++    if (outNumIntents && *outNumIntents >= 1) {
++        outIntents[0] = HAL_RENDER_INTENT_COLORIMETRIC;
++        *outNumIntents = 1;
++    }
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getDisplayAttribute(hwc2_display_t display, hwc2_config_t config,
++                                             int32_t attribute, int32_t* outValue) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (config != 0) return HWC2_ERROR_BAD_CONFIG;
++    if (!outValue) return HWC2_ERROR_BAD_PARAMETER;
++
++    const auto& spec = mDisplays[display].spec;
++    switch (attribute) {
++        case HWC2_ATTRIBUTE_WIDTH:
++            *outValue = spec.width;
++            return HWC2_ERROR_NONE;
++        case HWC2_ATTRIBUTE_HEIGHT:
++            *outValue = spec.height;
++            return HWC2_ERROR_NONE;
++        case HWC2_ATTRIBUTE_VSYNC_PERIOD:
++            *outValue = kRefreshPeriodNs;
++            return HWC2_ERROR_NONE;
++        case HWC2_ATTRIBUTE_DPI_X:
++        case HWC2_ATTRIBUTE_DPI_Y:
++            *outValue = kDisplayDpiMilli;
++            return HWC2_ERROR_NONE;
++        case HWC2_ATTRIBUTE_CONFIG_GROUP:
++            *outValue = 0;
++            return HWC2_ERROR_NONE;
++        default:
++            *outValue = -1;
++            return HWC2_ERROR_BAD_PARAMETER;
++    }
++}
++
++int32_t BlancHwc2Device::getDisplayConfigs(hwc2_display_t display, uint32_t* outNumConfigs,
++                                           hwc2_config_t* outConfigs) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (!outConfigs) {
++        if (outNumConfigs) *outNumConfigs = 1;
++        return HWC2_ERROR_NONE;
++    }
++    if (outNumConfigs && *outNumConfigs >= 1) {
++        outConfigs[0] = 0;
++        *outNumConfigs = 1;
++    }
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getDisplayName(hwc2_display_t display, uint32_t* outSize, char* outName) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    const char* name = mDisplays[display].spec.name;
++    uint32_t len = static_cast<uint32_t>(strlen(name));
++    if (!outName) {
++        if (outSize) *outSize = len;
++        return HWC2_ERROR_NONE;
++    }
++    if (outSize) {
++        uint32_t n = std::min<uint32_t>(*outSize, len);
++        memcpy(outName, name, n);
++        *outSize = n;
++    }
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getDisplayRequests(hwc2_display_t display, int32_t* outDisplayRequests,
++                                            uint32_t* outNumElements, hwc2_layer_t*, int32_t*) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outDisplayRequests) *outDisplayRequests = 0;
++    if (outNumElements) *outNumElements = 0;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getDisplayType(hwc2_display_t display, int32_t* outType) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outType) *outType = HWC2_DISPLAY_TYPE_PHYSICAL;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getDisplayConnectionType(hwc2_display_t display, uint32_t* outType) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outType) *outType = HWC2_DISPLAY_CONNECTION_TYPE_INTERNAL;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getDisplayIdentificationData(hwc2_display_t display, uint8_t* outPort,
++                                                      uint32_t* outDataSize, uint8_t* outData) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    const auto& dpy = mDisplays[display];
++    if (outPort) *outPort = dpy.spec.port;
++    if (!outData) {
++        if (outDataSize) *outDataSize = static_cast<uint32_t>(dpy.edid.size());
++        return HWC2_ERROR_NONE;
++    }
++    if (outDataSize) {
++        uint32_t n = std::min<uint32_t>(*outDataSize, static_cast<uint32_t>(dpy.edid.size()));
++        memcpy(outData, dpy.edid.data(), n);
++        *outDataSize = n;
++    }
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getDozeSupport(hwc2_display_t display, int32_t* outSupport) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outSupport) *outSupport = 1;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getHdrCapabilities(hwc2_display_t display, uint32_t* outNumTypes,
++                                            int32_t*, float* outMaxLum, float* outMaxAvgLum,
++                                            float* outMinLum) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outNumTypes) *outNumTypes = 0;
++    if (outMaxLum) *outMaxLum = 0.0f;
++    if (outMaxAvgLum) *outMaxAvgLum = 0.0f;
++    if (outMinLum) *outMinLum = 0.0f;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getDisplayCapabilities(hwc2_display_t display,
++                                                uint32_t* outNumCapabilities,
++                                                uint32_t* outCapabilities) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    static constexpr uint32_t kCaps[2] = {
++        HWC2_DISPLAY_CAPABILITY_DOZE,
++        HWC2_DISPLAY_CAPABILITY_BRIGHTNESS,
++    };
++    if (!outCapabilities) {
++        if (outNumCapabilities) *outNumCapabilities = 2;
++        return HWC2_ERROR_NONE;
++    }
++    if (outNumCapabilities) {
++        uint32_t n = std::min<uint32_t>(*outNumCapabilities, 2);
++        memcpy(outCapabilities, kCaps, n * sizeof(uint32_t));
++        *outNumCapabilities = n;
++    }
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getDisplayBrightnessSupport(hwc2_display_t display, bool* outSupport) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outSupport) *outSupport = true;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setDisplayBrightness(hwc2_display_t display, float brightness) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (std::isnan(brightness)) return HWC2_ERROR_BAD_PARAMETER;
++
++    // Android sends -1.0f (BRIGHTNESS_OFF_FLOAT) when blanking a display; skip forwarding
++    // so robot-wm preserves saved_brightness across fold/sleep transitions.
++    if (brightness < 0.0f) {
++        if (brightness != -1.0f) {
++            return HWC2_ERROR_BAD_PARAMETER;
++        }
++        return HWC2_ERROR_NONE;
++    }
++    if (brightness > 1.0f) {
++        return HWC2_ERROR_BAD_PARAMETER;
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        auto& dpy = mDisplays[display];
++        if (brightness == 0.0f && dpy.powerMode == HWC2_POWER_MODE_OFF) {
++            return HWC2_ERROR_NONE;
++        }
++        if (dpy.lastBrightness >= 0.0f && std::fabs(dpy.lastBrightness - brightness) < 0.0005f) {
++            return HWC2_ERROR_NONE;
++        }
++        dpy.lastBrightness = brightness;
++    }
++
++    sendBrightness(static_cast<size_t>(display), brightness);
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getDisplayVsyncPeriod(hwc2_display_t display,
++                                               hwc2_vsync_period_t* outVsyncPeriod) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outVsyncPeriod) *outVsyncPeriod = kRefreshPeriodNs;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setActiveConfigWithConstraints(
++    hwc2_display_t display, hwc2_config_t config,
++    hwc_vsync_period_change_constraints_t* constraints,
++    hwc_vsync_period_change_timeline_t* outTimeline) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (config != 0) return HWC2_ERROR_BAD_CONFIG;
++    if (outTimeline) {
++        int64_t now = monotonicTimeNs();
++        outTimeline->newVsyncAppliedTimeNanos =
++            (constraints && constraints->desiredTimeNanos > now) ? constraints->desiredTimeNanos
++                                                                 : now;
++        outTimeline->refreshRequired = false;
++        outTimeline->refreshTimeNanos = 0;
++    }
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getClientTargetProperty(hwc2_display_t display,
++                                                 hwc_client_target_property_t* outProperty) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outProperty) {
++        outProperty->pixelFormat = HAL_PIXEL_FORMAT_RGBA_8888;
++        outProperty->dataspace = HAL_DATASPACE_UNKNOWN;
++    }
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::getReleaseFences(hwc2_display_t display, uint32_t* outNumElements,
++                                          hwc2_layer_t*, int32_t*) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outNumElements) *outNumElements = 0;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setActiveConfig(hwc2_display_t display, hwc2_config_t config) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    return (config == 0) ? HWC2_ERROR_NONE : HWC2_ERROR_BAD_CONFIG;
++}
++
++int32_t BlancHwc2Device::setClientTarget(hwc2_display_t display, buffer_handle_t target,
++                                         int32_t acquireFence, int32_t dataspace, hwc_region_t) {
++    if (!isValidDisplay(display)) {
++        if (acquireFence >= 0) close(acquireFence);
++        return HWC2_ERROR_BAD_DISPLAY;
++    }
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto& dpy = mDisplays[display];
++    if (dpy.clientTargetAcquireFence >= 0) {
++        close(dpy.clientTargetAcquireFence);
++        dpy.clientTargetAcquireFence = -1;
++    }
++    dpy.clientTarget = target;
++    dpy.clientTargetAcquireFence = acquireFence;
++    dpy.clientTargetDataspace = dataspace;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setColorMode(hwc2_display_t display, int32_t mode) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    return (mode == HAL_COLOR_MODE_NATIVE) ? HWC2_ERROR_NONE : HWC2_ERROR_UNSUPPORTED;
++}
++
++int32_t BlancHwc2Device::setColorModeWithRenderIntent(hwc2_display_t display, int32_t mode,
++                                                      int32_t intent) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (mode != HAL_COLOR_MODE_NATIVE) return HWC2_ERROR_UNSUPPORTED;
++    if (intent != HAL_RENDER_INTENT_COLORIMETRIC) return HWC2_ERROR_UNSUPPORTED;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setPowerMode(hwc2_display_t display, int32_t mode) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (mode != HWC2_POWER_MODE_OFF && mode != HWC2_POWER_MODE_DOZE &&
++        mode != HWC2_POWER_MODE_ON && mode != HWC2_POWER_MODE_DOZE_SUSPEND) {
++        return HWC2_ERROR_BAD_PARAMETER;
++    }
++
++    bool changed = false;
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        auto& dpy = mDisplays[display];
++        if (!dpy.powerModeSent || dpy.powerMode != mode) {
++            dpy.powerMode = mode;
++            dpy.powerModeSent = true;
++            changed = true;
++        }
++    }
++
++    if (changed) {
++        ALOGI("setPowerMode(display=%" PRIu64 " port=%u) -> %s",
++              display, mDisplays[display].spec.port, powerModeToStr(mode));
++        sendPowerMode(static_cast<size_t>(display), mode);
++    }
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setVsyncEnabled(hwc2_display_t display, int32_t enabled) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (enabled != HWC2_VSYNC_ENABLE && enabled != HWC2_VSYNC_DISABLE) {
++        return HWC2_ERROR_BAD_PARAMETER;
++    }
++    {
++        std::lock_guard<std::mutex> lock(mVsyncMutex);
++        mDisplays[display].vsyncEnabled = (enabled == HWC2_VSYNC_ENABLE);
++    }
++    mVsyncCv.notify_all();
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::validateDisplay(hwc2_display_t display, uint32_t* outNumTypes,
++                                         uint32_t* outNumRequests) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto& dpy = mDisplays[display];
++    dpy.changedLayers.clear();
++    for (const auto& [layerId, layer] : dpy.layers) {
++        if (layer.compositionType != HWC2_COMPOSITION_CLIENT) {
++            dpy.changedLayers.push_back(layerId);
++        }
++    }
++    dpy.validated = true;
++    if (outNumTypes) *outNumTypes = static_cast<uint32_t>(dpy.changedLayers.size());
++    if (outNumRequests) *outNumRequests = 0;
++    return dpy.changedLayers.empty() ? HWC2_ERROR_NONE : HWC2_ERROR_HAS_CHANGES;
++}
++
++int32_t BlancHwc2Device::acceptDisplayChanges(hwc2_display_t display) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto& dpy = mDisplays[display];
++    for (hwc2_layer_t id : dpy.changedLayers) {
++        auto it = dpy.layers.find(id);
++        if (it != dpy.layers.end()) {
++            it->second.compositionType = HWC2_COMPOSITION_CLIENT;
++        }
++    }
++    dpy.changedLayers.clear();
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setLayerCompositionType(hwc2_display_t display, hwc2_layer_t layer,
++                                                 int32_t type) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto it = mDisplays[display].layers.find(layer);
++    if (it == mDisplays[display].layers.end()) return HWC2_ERROR_BAD_LAYER;
++    it->second.compositionType = type;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setLayerBuffer(hwc2_display_t display, hwc2_layer_t layer,
++                                        buffer_handle_t, int32_t acquireFence) {
++    if (acquireFence >= 0) close(acquireFence);
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    if (mDisplays[display].layers.find(layer) == mDisplays[display].layers.end()) {
++        return HWC2_ERROR_BAD_LAYER;
++    }
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setLayerBlendMode(hwc2_display_t display, hwc2_layer_t layer,
++                                           int32_t mode) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto it = mDisplays[display].layers.find(layer);
++    if (it == mDisplays[display].layers.end()) return HWC2_ERROR_BAD_LAYER;
++    it->second.blendMode = mode;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setLayerDataspace(hwc2_display_t display, hwc2_layer_t layer,
++                                           int32_t dataspace) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto it = mDisplays[display].layers.find(layer);
++    if (it == mDisplays[display].layers.end()) return HWC2_ERROR_BAD_LAYER;
++    it->second.dataspace = dataspace;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setLayerDisplayFrame(hwc2_display_t display, hwc2_layer_t layer,
++                                              hwc_rect_t frame) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto it = mDisplays[display].layers.find(layer);
++    if (it == mDisplays[display].layers.end()) return HWC2_ERROR_BAD_LAYER;
++    it->second.displayFrame = frame;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setLayerPlaneAlpha(hwc2_display_t display, hwc2_layer_t layer,
++                                            float alpha) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto it = mDisplays[display].layers.find(layer);
++    if (it == mDisplays[display].layers.end()) return HWC2_ERROR_BAD_LAYER;
++    it->second.planeAlpha = alpha;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setLayerSourceCrop(hwc2_display_t display, hwc2_layer_t layer,
++                                            hwc_frect_t crop) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto it = mDisplays[display].layers.find(layer);
++    if (it == mDisplays[display].layers.end()) return HWC2_ERROR_BAD_LAYER;
++    it->second.sourceCrop = crop;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setLayerTransform(hwc2_display_t display, hwc2_layer_t layer,
++                                           int32_t transform) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto it = mDisplays[display].layers.find(layer);
++    if (it == mDisplays[display].layers.end()) return HWC2_ERROR_BAD_LAYER;
++    it->second.transform = transform;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::setLayerZOrder(hwc2_display_t display, hwc2_layer_t layer, uint32_t z) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    auto it = mDisplays[display].layers.find(layer);
++    if (it == mDisplays[display].layers.end()) return HWC2_ERROR_BAD_LAYER;
++    it->second.zOrder = z;
++    return HWC2_ERROR_NONE;
++}
++
++int32_t BlancHwc2Device::presentDisplay(hwc2_display_t display, int32_t* outPresentFence) {
++    if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
++    if (outPresentFence) *outPresentFence = -1;
++
++    buffer_handle_t target = nullptr;
++    int acquireFence = -1;
++    int32_t powerMode = HWC2_POWER_MODE_OFF;
++    bool powerModeSent = false;
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        auto& dpy = mDisplays[display];
++        if (!dpy.validated) {
++            return HWC2_ERROR_NOT_VALIDATED;
++        }
++        dpy.validated = false;
++        target = dpy.clientTarget;
++        acquireFence = dpy.clientTargetAcquireFence;
++        dpy.clientTargetAcquireFence = -1;
++        powerMode = dpy.powerMode;
++        powerModeSent = dpy.powerModeSent;
++    }
++
++    if (acquireFence >= 0) {
++        sync_wait(acquireFence, 3000);
++        close(acquireFence);
++    }
++
++    if (!target || (powerModeSent && powerMode == HWC2_POWER_MODE_OFF)) {
++        return HWC2_ERROR_NONE;
++    }
++
++    std::lock_guard<std::mutex> wlLock(mWaylandMutex);
++    if (!mWlDisplay) {
++        return HWC2_ERROR_NONE;
++    }
++    auto& dpy = mDisplays[display];
++    if (!dpy.surface) {
++        createDisplaySurfacesLocked();
++    }
++    if (!dpy.surface) {
++        return HWC2_ERROR_NONE;
++    }
++
++    CachedBuffer* buf = getOrCreateBufferLocked(static_cast<size_t>(display), target);
++    if (!buf || !buf->wlBuffer) {
++        return HWC2_ERROR_NONE;
++    }
++
++    if (buf->isShm && buf->shmData) {
++        void* data = nullptr;
++        android::Rect bounds(buf->width, buf->height);
++        if (android::GraphicBufferMapper::get().lock(target, GRALLOC_USAGE_SW_READ_OFTEN, bounds,
++                                                     &data) == 0 &&
++            data) {
++            const uint32_t* src = static_cast<const uint32_t*>(data);
++            uint32_t* dst = static_cast<uint32_t*>(buf->shmData);
++            const size_t total = static_cast<size_t>(buf->width) * buf->height;
++            for (size_t i = 0; i < total; i++) {
++                uint32_t c = src[i];
++                dst[i] = (c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) | ((c & 0x000000FFu) << 16);
++            }
++            android::GraphicBufferMapper::get().unlock(target);
++        }
++    }
++
++    buf->busy = true;
++    wl_surface_attach(dpy.surface, buf->wlBuffer, 0, 0);
++    wl_surface_damage(dpy.surface, 0, 0, dpy.spec.width, dpy.spec.height);
++    wl_surface_commit(dpy.surface);
++    wl_display_flush(mWlDisplay);
++    return HWC2_ERROR_NONE;
++}
++
++// --- Wayland client implementation ---
++
++void BlancHwc2Device::onRegistryGlobal(struct wl_registry* registry, uint32_t id,
++                                       const char* interface, uint32_t version) {
++    if (strcmp(interface, "wl_compositor") == 0) {
++        mWlCompositor = static_cast<struct wl_compositor*>(
++            wl_registry_bind(registry, id, &wl_compositor_interface, std::min<uint32_t>(version, 4)));
++    } else if (strcmp(interface, "wl_shm") == 0) {
++        mWlShm = static_cast<struct wl_shm*>(
++            wl_registry_bind(registry, id, &wl_shm_interface, 1));
++    } else if (strcmp(interface, "xdg_wm_base") == 0) {
++        mXdgWmBase = static_cast<struct xdg_wm_base*>(
++            wl_registry_bind(registry, id, &xdg_wm_base_interface, std::min<uint32_t>(version, 2)));
++        xdg_wm_base_add_listener(mXdgWmBase, &kXdgWmBaseListener, this);
++    } else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0) {
++        mDmabuf = static_cast<struct zwp_linux_dmabuf_v1*>(
++            wl_registry_bind(registry, id, &zwp_linux_dmabuf_v1_interface,
++                             std::min<uint32_t>(version, 3)));
++        zwp_linux_dmabuf_v1_add_listener(mDmabuf, &kDmabufListener, this);
++    } else if (strcmp(interface, "wl_seat") == 0) {
++        mWlSeat = static_cast<struct wl_seat*>(
++            wl_registry_bind(registry, id, &wl_seat_interface, std::min<uint32_t>(version, 5)));
++        wl_seat_add_listener(mWlSeat, &kSeatListener, this);
++    }
++}
++
++void BlancHwc2Device::onDmabufFormat(uint32_t format) {
++    mDmabufFormats.insert(format);
++}
++
++void BlancHwc2Device::onDmabufModifier(uint32_t format, uint64_t modifier) {
++    mDmabufFormats.insert(format);
++    mDmabufModifiers[format].push_back(modifier);
++}
++
++void BlancHwc2Device::onSeatCapabilities(uint32_t caps) {
++    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !mWlTouch) {
++        mWlTouch = wl_seat_get_touch(mWlSeat);
++        wl_touch_add_listener(mWlTouch, &kTouchListener, this);
++    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && mWlTouch) {
++        wl_touch_destroy(mWlTouch);
++        mWlTouch = nullptr;
++    }
++
++    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !mWlKeyboard) {
++        mWlKeyboard = wl_seat_get_keyboard(mWlSeat);
++        wl_keyboard_add_listener(mWlKeyboard, &kKeyboardListener, this);
++    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && mWlKeyboard) {
++        wl_keyboard_destroy(mWlKeyboard);
++        mWlKeyboard = nullptr;
++    }
++
++    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !mWlPointer) {
++        mWlPointer = wl_seat_get_pointer(mWlSeat);
++        wl_pointer_add_listener(mWlPointer, &kPointerListener, this);
++    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && mWlPointer) {
++        wl_pointer_destroy(mWlPointer);
++        mWlPointer = nullptr;
++    }
++}
++
++void BlancHwc2Device::onXdgSurfaceConfigure(size_t displayIdx, struct xdg_surface* xdgSurface,
++                                            uint32_t serial) {
++    xdg_surface_ack_configure(xdgSurface, serial);
++    if (displayIdx < kNumDisplays) {
++        mDisplays[displayIdx].configured = true;
++    }
++}
++
++void BlancHwc2Device::onBufferRelease(CachedBuffer* buf) {
++    buf->busy = false;
++    if (!buf->pendingDestroy || buf->displayIdx >= kNumDisplays) {
++        return;
++    }
++    auto& list = mDisplays[buf->displayIdx].buffers;
++    for (auto it = list.begin(); it != list.end(); ++it) {
++        if (it->get() == buf) {
++            destroyBufferLocked(it->get());
++            list.erase(it);
++            break;
++        }
++    }
++}
++
++bool BlancHwc2Device::connectWaylandLocked() {
++    if (mWlDisplay) return true;
++
++    mWlDisplay = wl_display_connect(nullptr);
++    if (!mWlDisplay) {
++        return false;
++    }
++
++    mWlRegistry = wl_display_get_registry(mWlDisplay);
++    wl_registry_add_listener(mWlRegistry, &kRegistryListener, this);
++    // Two roundtrips: first discovers globals, second gets seat caps & dmabuf formats/modifiers
++    wl_display_roundtrip(mWlDisplay);
++    wl_display_roundtrip(mWlDisplay);
++
++    createDisplaySurfacesLocked();
++    // Third roundtrip receives initial xdg_surface.configure for both pinned surfaces
++    wl_display_roundtrip(mWlDisplay);
++
++    ALOGI("Connected to host Wayland display (dmabuf=%s, formats=%zu, dpy0_cfg=%d, dpy1_cfg=%d)",
++          mDmabuf ? "yes" : "no", mDmabufFormats.size(),
++          mDisplays[0].configured ? 1 : 0, mDisplays[1].configured ? 1 : 0);
++    return true;
++}
++
++void BlancHwc2Device::createDisplaySurfacesLocked() {
++    if (!mWlCompositor || !mXdgWmBase) return;
++
++    for (size_t i = 0; i < kNumDisplays; i++) {
++        auto& dpy = mDisplays[i];
++        if (dpy.surface) continue;
++
++        dpy.surface = wl_compositor_create_surface(mWlCompositor);
++        if (!dpy.surface) {
++            ALOGE("Failed to create wl_surface for display %zu", i);
++            continue;
++        }
++        dpy.xdgSurface = xdg_wm_base_get_xdg_surface(mXdgWmBase, dpy.surface);
++        xdg_surface_add_listener(dpy.xdgSurface, &kXdgSurfaceListener, &gXdgCtx[i]);
++
++        dpy.xdgToplevel = xdg_surface_get_toplevel(dpy.xdgSurface);
++        xdg_toplevel_add_listener(dpy.xdgToplevel, &kXdgToplevelListener, &gXdgCtx[i]);
++        xdg_toplevel_set_app_id(dpy.xdgToplevel, dpy.spec.appId);
++        xdg_toplevel_set_title(dpy.xdgToplevel, dpy.spec.title);
++        xdg_toplevel_set_fullscreen(dpy.xdgToplevel, nullptr);
++
++        // Initial empty commit triggers xdg_surface.configure from robot-wm
++        wl_surface_commit(dpy.surface);
++    }
++    if (mWlDisplay) {
++        wl_display_flush(mWlDisplay);
++    }
++}
++
++void BlancHwc2Device::destroyBufferLocked(CachedBuffer* buf) {
++    if (!buf) return;
++    if (buf->wlBuffer) {
++        wl_buffer_destroy(buf->wlBuffer);
++        buf->wlBuffer = nullptr;
++    }
++    if (buf->shmData && buf->shmData != MAP_FAILED) {
++        munmap(buf->shmData, buf->shmSize);
++        buf->shmData = nullptr;
++    }
++}
++
++void BlancHwc2Device::disconnectWaylandLocked() {
++    for (size_t i = 0; i < kNumDisplays; i++) {
++        auto& dpy = mDisplays[i];
++        for (auto& b : dpy.buffers) {
++            destroyBufferLocked(b.get());
++        }
++        dpy.buffers.clear();
++        if (dpy.xdgToplevel) {
++            xdg_toplevel_destroy(dpy.xdgToplevel);
++            dpy.xdgToplevel = nullptr;
++        }
++        if (dpy.xdgSurface) {
++            xdg_surface_destroy(dpy.xdgSurface);
++            dpy.xdgSurface = nullptr;
++        }
++        if (dpy.surface) {
++            wl_surface_destroy(dpy.surface);
++            dpy.surface = nullptr;
++        }
++        dpy.configured = false;
++    }
++
++    if (mWlTouch) { wl_touch_destroy(mWlTouch); mWlTouch = nullptr; }
++    if (mWlKeyboard) { wl_keyboard_destroy(mWlKeyboard); mWlKeyboard = nullptr; }
++    if (mWlPointer) { wl_pointer_destroy(mWlPointer); mWlPointer = nullptr; }
++    if (mWlSeat) { wl_seat_destroy(mWlSeat); mWlSeat = nullptr; }
++    if (mDmabuf) { zwp_linux_dmabuf_v1_destroy(mDmabuf); mDmabuf = nullptr; }
++    if (mXdgWmBase) { xdg_wm_base_destroy(mXdgWmBase); mXdgWmBase = nullptr; }
++    if (mWlShm) { wl_shm_destroy(mWlShm); mWlShm = nullptr; }
++    if (mWlCompositor) { wl_compositor_destroy(mWlCompositor); mWlCompositor = nullptr; }
++    if (mWlRegistry) { wl_registry_destroy(mWlRegistry); mWlRegistry = nullptr; }
++    if (mWlDisplay) { wl_display_disconnect(mWlDisplay); mWlDisplay = nullptr; }
++    mDmabufFormats.clear();
++    mDmabufModifiers.clear();
++}
++
++CachedBuffer* BlancHwc2Device::getOrCreateBufferLocked(size_t displayIdx, buffer_handle_t handle) {
++    auto& dpy = mDisplays[displayIdx];
++
++    uint32_t grallocId = 0;
++    uint32_t width = static_cast<uint32_t>(dpy.spec.width);
++    uint32_t height = static_cast<uint32_t>(dpy.spec.height);
++
++    if (mGrallocKind == GrallocKind::CROS) {
++        const auto* ch = reinterpret_cast<const cros_gralloc_handle*>(handle);
++        grallocId = ch->id;
++        width = ch->width;
++        height = ch->height;
++    } else if (mGrallocKind == GrallocKind::GBM) {
++        const auto* gh = reinterpret_cast<const gralloc_handle_t*>(handle);
++        width = gh->width;
++        height = gh->height;
++    }
++
++    for (auto it = dpy.buffers.begin(); it != dpy.buffers.end(); ++it) {
++        CachedBuffer* b = it->get();
++        if (b->pendingDestroy) continue;
++        if (b->handle == handle &&
++            (mGrallocKind != GrallocKind::CROS || b->grallocId == grallocId) &&
++            b->width == width && b->height == height) {
++            // Move hit to front (MRU)
++            if (it != dpy.buffers.begin()) {
++                dpy.buffers.splice(dpy.buffers.begin(), dpy.buffers, it);
++            }
++            return b;
++        }
++    }
++
++    auto entry = std::make_unique<CachedBuffer>();
++    entry->handle = handle;
++    entry->grallocId = grallocId;
++    entry->width = width;
++    entry->height = height;
++    entry->owner = this;
++    entry->displayIdx = displayIdx;
++
++    if (mGrallocKind == GrallocKind::CROS && mDmabuf) {
++        const auto* ch = reinterpret_cast<const cros_gralloc_handle*>(handle);
++        if (ch->fds[0] < 0 || fcntl(ch->fds[0], F_GETFD) == -1) {
++            ALOGE("Invalid cros_gralloc dmabuf fd=%d for display %zu", ch->fds[0], displayIdx);
++            return nullptr;
++        }
++        uint32_t drmFormat = ch->format;
++        uint64_t mod = ch->format_modifier;
++        if (mod == DRM_FORMAT_MOD_LINEAR) {
++            auto it = mDmabufModifiers.find(drmFormat);
++            if (it == mDmabufModifiers.end() ||
++                std::find(it->second.begin(), it->second.end(), DRM_FORMAT_MOD_LINEAR) ==
++                    it->second.end()) {
++                mod = DRM_FORMAT_MOD_INVALID;
++            }
++        }
++        struct zwp_linux_buffer_params_v1* params = zwp_linux_dmabuf_v1_create_params(mDmabuf);
++        uint32_t planes = std::clamp<uint32_t>(ch->num_planes, 1, DRV_MAX_PLANES);
++        for (uint32_t p = 0; p < planes; p++) {
++            int pfd = (p < DRV_MAX_FDS && ch->fds[p] >= 0) ? ch->fds[p] : ch->fds[0];
++            zwp_linux_buffer_params_v1_add(params, pfd, p, ch->offsets[p], ch->strides[p],
++                                           static_cast<uint32_t>(mod >> 32),
++                                           static_cast<uint32_t>(mod & 0xFFFFFFFFu));
++        }
++        zwp_linux_buffer_params_v1_add_listener(params, &kDmabufParamsListener, nullptr);
++        entry->wlBuffer = zwp_linux_buffer_params_v1_create_immed(
++            params, static_cast<int32_t>(width), static_cast<int32_t>(height), drmFormat, 0);
++        zwp_linux_buffer_params_v1_destroy(params);
++    } else if (mGrallocKind == GrallocKind::GBM && mDmabuf) {
++        const auto* gh = reinterpret_cast<const gralloc_handle_t*>(handle);
++        if (gh->prime_fd < 0 || fcntl(gh->prime_fd, F_GETFD) == -1) {
++            ALOGE("Invalid gbm dmabuf fd=%d for display %zu", gh->prime_fd, displayIdx);
++            return nullptr;
++        }
++        uint32_t drmFormat = halFormatToDrm(mDmabufFormats, gh->format);
++        uint64_t mod = gh->modifier;
++        if (mod == DRM_FORMAT_MOD_LINEAR) {
++            auto it = mDmabufModifiers.find(drmFormat);
++            if (it == mDmabufModifiers.end() ||
++                std::find(it->second.begin(), it->second.end(), DRM_FORMAT_MOD_LINEAR) ==
++                    it->second.end()) {
++                mod = DRM_FORMAT_MOD_INVALID;
++            }
++        }
++        struct zwp_linux_buffer_params_v1* params = zwp_linux_dmabuf_v1_create_params(mDmabuf);
++        zwp_linux_buffer_params_v1_add(params, gh->prime_fd, 0, 0, gh->stride,
++                                       static_cast<uint32_t>(mod >> 32),
++                                       static_cast<uint32_t>(mod & 0xFFFFFFFFu));
++        zwp_linux_buffer_params_v1_add_listener(params, &kDmabufParamsListener, nullptr);
++        entry->wlBuffer = zwp_linux_buffer_params_v1_create_immed(
++            params, static_cast<int32_t>(width), static_cast<int32_t>(height), drmFormat, 0);
++        zwp_linux_buffer_params_v1_destroy(params);
++    } else if (mWlShm) {
++        entry->isShm = true;
++        int stride = static_cast<int>(width) * 4;
++        size_t size = static_cast<size_t>(stride) * height;
++        int fd = static_cast<int>(syscall(SYS_memfd_create, "blanc-hwc-shm", MFD_ALLOW_SEALING));
++        if (fd < 0 || ftruncate(fd, static_cast<off_t>(size)) != 0) {
++            if (fd >= 0) close(fd);
++            return nullptr;
++        }
++        void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (ptr == MAP_FAILED) {
++            close(fd);
++            return nullptr;
++        }
++        entry->shmData = ptr;
++        entry->shmSize = size;
++        struct wl_shm_pool* pool = wl_shm_create_pool(mWlShm, fd, static_cast<int32_t>(size));
++        entry->wlBuffer = wl_shm_pool_create_buffer(
++            pool, 0, static_cast<int32_t>(width), static_cast<int32_t>(height), stride,
++            halFormatToShm(HAL_PIXEL_FORMAT_RGBA_8888));
++        wl_shm_pool_destroy(pool);
++        close(fd);
++    }
++
++    if (!entry->wlBuffer) {
++        ALOGE("Failed to create wl_buffer for display %zu (%ux%u)", displayIdx, width, height);
++        return nullptr;
++    }
++
++    CachedBuffer* raw = entry.get();
++    wl_buffer_add_listener(entry->wlBuffer, &kBufferListener, raw);
++    dpy.buffers.push_front(std::move(entry));
++
++    // Bound cache size cleanly without destroying in-flight buffers
++    while (dpy.buffers.size() > kMaxCachedBuffersPerDisplay) {
++        auto last = std::prev(dpy.buffers.end());
++        if (!(*last)->busy) {
++            destroyBufferLocked(last->get());
++            dpy.buffers.erase(last);
++        } else {
++            (*last)->pendingDestroy = true;
++            break;
++        }
++    }
++
++    return raw;
++}
++
++void BlancHwc2Device::waylandThreadLoop() {
++    setpriority(PRIO_PROCESS, 0, HAL_PRIORITY_URGENT_DISPLAY);
++
++    while (!mStopping.load()) {
++        struct wl_display* dpy = nullptr;
++        int wlFd = -1;
++        {
++            std::lock_guard<std::mutex> lock(mWaylandMutex);
++            if (!mWlDisplay) {
++                connectWaylandLocked();
++            }
++            dpy = mWlDisplay;
++            if (dpy) {
++                wl_display_dispatch_pending(dpy);
++                wl_display_flush(dpy);
++                wlFd = wl_display_get_fd(dpy);
++            }
++        }
++
++        if (!dpy || wlFd < 0) {
++            usleep(250 * 1000);
++            continue;
++        }
++
++        struct pollfd pfd {};
++        pfd.fd = wlFd;
++        pfd.events = POLLIN;
++        int rc = poll(&pfd, 1, 50);
++        if (mStopping.load()) break;
++
++        if (rc < 0) {
++            if (errno == EINTR) continue;
++        } else if (rc > 0) {
++            std::lock_guard<std::mutex> lock(mWaylandMutex);
++            if (!mWlDisplay) continue;
++            if ((pfd.revents & (POLLERR | POLLHUP)) ||
++                wl_display_dispatch(mWlDisplay) < 0) {
++                ALOGE("Wayland display disconnected (err=%d); reconnecting",
++                      wl_display_get_error(mWlDisplay));
++                disconnectWaylandLocked();
++                usleep(250 * 1000);
++            }
++        }
++    }
++}
++
++// --- 120Hz VSYNC thread ---
++
++void BlancHwc2Device::vsyncThreadLoop() {
++    setpriority(PRIO_PROCESS, 0, HAL_PRIORITY_URGENT_DISPLAY);
++
++    int64_t nextTickNs = monotonicTimeNs() + kRefreshPeriodNs;
++
++    while (!mStopping.load()) {
++        bool anyEnabled = false;
++        std::array<bool, kNumDisplays> enabled{};
++        {
++            std::unique_lock<std::mutex> lock(mVsyncMutex);
++            mVsyncCv.wait(lock, [&]() {
++                if (mStopping.load()) return true;
++                return mDisplays[0].vsyncEnabled || mDisplays[1].vsyncEnabled;
++            });
++            if (mStopping.load()) break;
++            for (size_t i = 0; i < kNumDisplays; i++) {
++                enabled[i] = mDisplays[i].vsyncEnabled;
++                anyEnabled |= enabled[i];
++            }
++        }
++        if (!anyEnabled) continue;
++
++        int64_t nowNs = monotonicTimeNs();
++        if (nextTickNs < nowNs) {
++            nextTickNs = nowNs + kRefreshPeriodNs;
++        }
++        struct timespec ts {};
++        ts.tv_sec = nextTickNs / 1000000000LL;
++        ts.tv_nsec = nextTickNs % 1000000000LL;
++        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
++        if (mStopping.load()) break;
++
++        int64_t firedNs = monotonicTimeNs();
++        nextTickNs += kRefreshPeriodNs;
++
++        HWC2_PFN_VSYNC_2_4 vsync24Fn = nullptr;
++        hwc2_callback_data_t vsync24Data = nullptr;
++        HWC2_PFN_VSYNC vsyncFn = nullptr;
++        hwc2_callback_data_t vsyncData = nullptr;
++        {
++            std::lock_guard<std::mutex> lock(mCallbackMutex);
++            vsync24Fn = mVsync24Fn;
++            vsync24Data = mVsync24Data;
++            vsyncFn = mVsyncFn;
++            vsyncData = mVsyncData;
++        }
++
++        for (size_t i = 0; i < kNumDisplays; i++) {
++            if (!enabled[i]) continue;
++            if (vsync24Fn) {
++                vsync24Fn(vsync24Data, static_cast<hwc2_display_t>(i), firedNs, kRefreshPeriodNs);
++            } else if (vsyncFn) {
++                vsyncFn(vsyncData, static_cast<hwc2_display_t>(i), firedNs);
++            }
++        }
++    }
++}
++
++// --- Persistent display_control / power / brightness IPC ---
++
++void BlancHwc2Device::closeControlLocked() {
++    if (mControlFd >= 0) {
++        close(mControlFd);
++        mControlFd = -1;
++    }
++}
++
++static bool writeAll(int fd, const char* data, size_t len) {
++    size_t sent = 0;
++    while (sent < len) {
++        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
++        if (n <= 0) {
++            if (n < 0 && errno == EINTR) continue;
++            return false;
++        }
++        sent += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++static bool readLine(int fd, char* buf, size_t cap) {
++    size_t pos = 0;
++    while (pos + 1 < cap) {
++        char c = 0;
++        ssize_t n = recv(fd, &c, 1, 0);
++        if (n <= 0) {
++            if (n < 0 && errno == EINTR) continue;
++            return false;
++        }
++        if (c == '\n') break;
++        buf[pos++] = c;
++    }
++    buf[pos] = '\0';
++    return true;
++}
++
++bool BlancHwc2Device::ensureControlConnectedLocked() {
++    if (mControlFd >= 0) {
++        struct pollfd pfd {};
++        pfd.fd = mControlFd;
++        pfd.events = 0;
++        if (poll(&pfd, 1, 0) >= 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
++            ALOGW("Control socket closed by peer; reconnecting");
++            closeControlLocked();
++        } else {
++            return true;
++        }
++    }
++
++    auto tryConnect = [](const char* path) -> int {
++        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++        if (fd < 0) return -1;
++        struct timeval tv { .tv_sec = 1, .tv_usec = 500000 };
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++        struct sockaddr_un addr {};
++        addr.sun_family = AF_UNIX;
++        strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
++        if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++            close(fd);
++            return -1;
++        }
++        return fd;
++    };
++
++    int fd = tryConnect(kSysSockPath);
++    bool isSys = true;
++    if (fd < 0) {
++        const char* xdg = getenv("XDG_RUNTIME_DIR");
++        std::string wmPath = xdg ? (std::string(xdg) + "/robot-wm.sock")
++                                 : "/run/user/1000/robot-wm.sock";
++        fd = tryConnect(wmPath.c_str());
++        isSys = false;
++    }
++    if (fd < 0) {
++        return false;
++    }
++
++    mControlFd = fd;
++    mControlIsSysSock = isSys;
++
++    char claim[128];
++    if (isSys) {
++        snprintf(claim, sizeof(claim),
++                 "{\"id\":%u,\"cmd\":\"display_control_set\",\"mode\":\"android\"}\n",
++                 mControlSeq++);
++    } else {
++        snprintf(claim, sizeof(claim), "display_control android\n");
++    }
++    char reply[256] = {};
++    if (!writeAll(mControlFd, claim, strlen(claim)) || !readLine(mControlFd, reply, sizeof(reply))) {
++        ALOGW("Failed to claim display_control android (isSys=%d)", isSys ? 1 : 0);
++        closeControlLocked();
++        return false;
++    }
++
++    ALOGI("Claimed display_control=android via %s: %s",
++          isSys ? kSysSockPath : "robot-wm.sock", reply);
++    return true;
++}
++
++bool BlancHwc2Device::sendControlCommandLocked(const std::string& sysJson,
++                                               const std::string& wmPlain) {
++    for (int attempt = 0; attempt < 2; attempt++) {
++        if (!ensureControlConnectedLocked()) {
++            return false;
++        }
++        const std::string& payload = mControlIsSysSock ? sysJson : wmPlain;
++        char reply[256] = {};
++        if (writeAll(mControlFd, payload.data(), payload.size()) &&
++            readLine(mControlFd, reply, sizeof(reply))) {
++            return true;
++        }
++        ALOGW("Control socket write/read failed (attempt %d), reconnecting", attempt + 1);
++        closeControlLocked();
++    }
++    return false;
++}
++
++void BlancHwc2Device::sendPowerMode(size_t displayIdx, int32_t mode) {
++    const char* modeStr = powerModeToStr(mode);
++    std::lock_guard<std::mutex> lock(mControlMutex);
++    char sysBuf[160];
++    snprintf(sysBuf, sizeof(sysBuf),
++             "{\"id\":%u,\"cmd\":\"display_power_set\",\"display\":%zu,\"mode\":\"%s\"}\n",
++             mControlSeq++, displayIdx, modeStr);
++    char wmBuf[64];
++    snprintf(wmBuf, sizeof(wmBuf), "display_power %zu %s\n", displayIdx, modeStr);
++    if (!sendControlCommandLocked(sysBuf, wmBuf)) {
++        ALOGW("Failed to deliver display_power(%zu, %s)", displayIdx, modeStr);
++    }
++}
++
++void BlancHwc2Device::sendBrightness(size_t displayIdx, float brightness) {
++    std::lock_guard<std::mutex> lock(mControlMutex);
++    char sysBuf[160];
++    snprintf(sysBuf, sizeof(sysBuf),
++             "{\"id\":%u,\"cmd\":\"display_brightness_set\",\"display\":%zu,\"brightness\":%.4f}\n",
++             mControlSeq++, displayIdx, brightness);
++    char wmBuf[64];
++    snprintf(wmBuf, sizeof(wmBuf), "display_brightness %zu %.4f\n", displayIdx, brightness);
++    if (!sendControlCommandLocked(sysBuf, wmBuf)) {
++        ALOGW("Failed to deliver display_brightness(%zu, %.4f)", displayIdx, brightness);
++    }
++}
++
++void BlancHwc2Device::controlWatchdogLoop() {
++    while (!mStopping.load()) {
++        // Wait until Wayland surfaces exist before claiming android display_control
++        bool surfacesReady = false;
++        {
++            std::lock_guard<std::mutex> wlLock(mWaylandMutex);
++            surfacesReady = (mDisplays[0].surface != nullptr && mDisplays[1].surface != nullptr);
++        }
++
++        if (surfacesReady) {
++            bool needSync = false;
++            {
++                std::lock_guard<std::mutex> ctrlLock(mControlMutex);
++                bool wasDisconnected = (mControlFd < 0);
++                if (ensureControlConnectedLocked() && wasDisconnected) {
++                    needSync = true;
++                }
++            }
++            if (needSync) {
++                // Re-apply active display power state after reconnect
++                std::array<std::pair<bool, int32_t>, kNumDisplays> states{};
++                {
++                    std::lock_guard<std::mutex> stLock(mStateMutex);
++                    for (size_t i = 0; i < kNumDisplays; i++) {
++                        states[i] = {mDisplays[i].powerModeSent, mDisplays[i].powerMode};
++                    }
++                }
++                // Send OFF first, then ON/DOZE to stay clean on reconnect
++                for (size_t i = 0; i < kNumDisplays; i++) {
++                    if (states[i].first && states[i].second == HWC2_POWER_MODE_OFF) {
++                        sendPowerMode(i, states[i].second);
++                    }
++                }
++                for (size_t i = 0; i < kNumDisplays; i++) {
++                    if (states[i].first && states[i].second != HWC2_POWER_MODE_OFF) {
++                        sendPowerMode(i, states[i].second);
++                    }
++                }
++            }
++        }
++
++        for (int i = 0; i < 10 && !mStopping.load(); i++) {
++            usleep(100 * 1000);
++        }
++    }
++}
++
++// --- Dual Touch + Keyboard + Pointer Input FIFOs ---
++
++void BlancHwc2Device::createInputPipes() {
++    for (size_t i = 0; i < kNumDisplays; i++) {
++        ensureFifoNode(mDisplays[i].spec.touchPipePath);
++    }
++    ensureFifoNode(kKeyboardPipePath);
++    ensureFifoNode(kPointerPipePath);
++}
++
++int BlancHwc2Device::ensureTouchPipeLocked(size_t displayIdx) {
++    auto& dpy = mDisplays[displayIdx];
++    if (dpy.touchPipeFd >= 0) return dpy.touchPipeFd;
++    dpy.touchPipeFd = open(dpy.spec.touchPipePath, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
++    return dpy.touchPipeFd;
++}
++
++int BlancHwc2Device::ensureAuxPipeLocked(int& fd, const char* path) {
++    if (fd >= 0) return fd;
++    fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
++    return fd;
++}
++
++void BlancHwc2Device::writeTouchDownLocked(size_t displayIdx, int slot, int x, int y,
++                                           uint32_t timeMs) {
++    int fd = ensureTouchPipeLocked(displayIdx);
++    if (fd < 0) return;
++
++    struct timespec rt = wlTouchTimespec(timeMs);
++    struct input_event ev[6];
++    fillInputEvent(ev[0], rt, EV_ABS, ABS_MT_SLOT, slot);
++    fillInputEvent(ev[1], rt, EV_ABS, ABS_MT_TRACKING_ID, slot);
++    fillInputEvent(ev[2], rt, EV_ABS, ABS_MT_POSITION_X, x);
++    fillInputEvent(ev[3], rt, EV_ABS, ABS_MT_POSITION_Y, y);
++    fillInputEvent(ev[4], rt, EV_ABS, ABS_MT_PRESSURE, 50);
++    fillInputEvent(ev[5], rt, EV_SYN, SYN_REPORT, 0);
++
++    ssize_t n = write(fd, ev, sizeof(ev));
++    if (n < 0 && (errno == EPIPE || errno == EBADF)) {
++        close(fd);
++        mDisplays[displayIdx].touchPipeFd = -1;
++    }
++}
++
++void BlancHwc2Device::writeTouchUpLocked(size_t displayIdx, int slot, uint32_t timeMs) {
++    int fd = ensureTouchPipeLocked(displayIdx);
++    if (fd < 0) return;
++
++    struct timespec rt = wlTouchTimespec(timeMs);
++    struct input_event ev[3];
++    fillInputEvent(ev[0], rt, EV_ABS, ABS_MT_SLOT, slot);
++    fillInputEvent(ev[1], rt, EV_ABS, ABS_MT_TRACKING_ID, -1);
++    fillInputEvent(ev[2], rt, EV_SYN, SYN_REPORT, 0);
++
++    ssize_t n = write(fd, ev, sizeof(ev));
++    if (n < 0 && (errno == EPIPE || errno == EBADF)) {
++        close(fd);
++        mDisplays[displayIdx].touchPipeFd = -1;
++    }
++}
++
++void BlancHwc2Device::onTouchDown(uint32_t timeMs, struct wl_surface* surface, int32_t id,
++                                  wl_fixed_t xw, wl_fixed_t yw) {
++    if (!surface) return;
++    size_t displayIdx = kNumDisplays;
++    for (size_t i = 0; i < kNumDisplays; i++) {
++        if (mDisplays[i].surface == surface) {
++            displayIdx = i;
++            break;
++        }
++    }
++    if (displayIdx >= kNumDisplays) return;
++
++    int x = std::clamp<int>(wl_fixed_to_int(xw), 0, mDisplays[displayIdx].spec.width);
++    int y = std::clamp<int>(wl_fixed_to_int(yw), 0, mDisplays[displayIdx].spec.height);
++
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    auto& slots = mDisplays[displayIdx].slotTouchIds;
++    int slot = -1;
++    for (int s = 0; s < kMaxTouchSlots; s++) {
++        if (slots[s] == -1) {
++            slot = s;
++            slots[s] = id;
++            break;
++        }
++    }
++    if (slot < 0) return;
++
++    mActiveTouches[id] = {displayIdx, slot};
++    writeTouchDownLocked(displayIdx, slot, x, y, timeMs);
++}
++
++void BlancHwc2Device::onTouchMotion(uint32_t timeMs, int32_t id, wl_fixed_t xw, wl_fixed_t yw) {
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    auto it = mActiveTouches.find(id);
++    if (it == mActiveTouches.end()) return;
++    size_t displayIdx = it->second.first;
++    int slot = it->second.second;
++    int x = std::clamp<int>(wl_fixed_to_int(xw), 0, mDisplays[displayIdx].spec.width);
++    int y = std::clamp<int>(wl_fixed_to_int(yw), 0, mDisplays[displayIdx].spec.height);
++    writeTouchDownLocked(displayIdx, slot, x, y, timeMs);
++}
++
++void BlancHwc2Device::onTouchUp(uint32_t timeMs, int32_t id) {
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    auto it = mActiveTouches.find(id);
++    if (it == mActiveTouches.end()) return;
++    size_t displayIdx = it->second.first;
++    int slot = it->second.second;
++    mActiveTouches.erase(it);
++    if (slot >= 0 && slot < kMaxTouchSlots) {
++        mDisplays[displayIdx].slotTouchIds[slot] = -1;
++    }
++    writeTouchUpLocked(displayIdx, slot, timeMs);
++}
++
++void BlancHwc2Device::onTouchCancel() {
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    uint32_t nowMs = static_cast<uint32_t>(monotonicTimeNs() / 1000000LL);
++    for (const auto& [id, pair] : mActiveTouches) {
++        (void)id;
++        size_t displayIdx = pair.first;
++        int slot = pair.second;
++        if (slot >= 0 && slot < kMaxTouchSlots) {
++            mDisplays[displayIdx].slotTouchIds[slot] = -1;
++            writeTouchUpLocked(displayIdx, slot, nowMs);
++        }
++    }
++    mActiveTouches.clear();
++}
++
++void BlancHwc2Device::onKeyboardKey(uint32_t key, uint32_t state) {
++    // KEY_POWER is delivered by RobotBridgeSyncService via sys.sock HW_KEY (power_key_mode=bridge);
++    // drop it here to prevent double power-button toggles.
++    if (key == KEY_POWER) return;
++
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    int fd = ensureAuxPipeLocked(mKeyboardPipeFd, kKeyboardPipePath);
++    if (fd < 0) return;
++
++    struct timespec rt {};
++    clock_gettime(CLOCK_MONOTONIC, &rt);
++    struct input_event ev[2];
++    fillInputEvent(ev[0], rt, EV_KEY, static_cast<uint16_t>(key), static_cast<int32_t>(state));
++    fillInputEvent(ev[1], rt, EV_SYN, SYN_REPORT, 0);
++
++    ssize_t n = write(fd, ev, sizeof(ev));
++    if (n < 0 && (errno == EPIPE || errno == EBADF)) {
++        close(fd);
++        mKeyboardPipeFd = -1;
++        return;
++    }
++    if (state) {
++        mKeysDown.insert(key);
++    } else {
++        mKeysDown.erase(key);
++    }
++}
++
++void BlancHwc2Device::onKeyboardLeave() {
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    if (mKeysDown.empty()) return;
++    int fd = ensureAuxPipeLocked(mKeyboardPipeFd, kKeyboardPipePath);
++    if (fd < 0) {
++        mKeysDown.clear();
++        return;
++    }
++    struct timespec rt {};
++    clock_gettime(CLOCK_MONOTONIC, &rt);
++    for (uint32_t key : mKeysDown) {
++        struct input_event ev[2];
++        fillInputEvent(ev[0], rt, EV_KEY, static_cast<uint16_t>(key), 0);
++        fillInputEvent(ev[1], rt, EV_SYN, SYN_REPORT, 0);
++        (void)write(fd, ev, sizeof(ev));
++    }
++    mKeysDown.clear();
++}
++
++void BlancHwc2Device::onPointerEnter(struct wl_surface* surface, wl_fixed_t xw, wl_fixed_t yw) {
++    for (size_t i = 0; i < kNumDisplays; i++) {
++        if (mDisplays[i].surface == surface) {
++            mPointerDisplayIdx = i;
++            break;
++        }
++    }
++    onPointerMotion(xw, yw);
++}
++
++void BlancHwc2Device::onPointerMotion(wl_fixed_t xw, wl_fixed_t yw) {
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    int fd = ensureAuxPipeLocked(mPointerPipeFd, kPointerPipePath);
++    if (fd < 0) return;
++
++    const auto& spec = mDisplays[mPointerDisplayIdx].spec;
++    int x = std::clamp<int>(wl_fixed_to_int(xw), 0, spec.width);
++    int y = std::clamp<int>(wl_fixed_to_int(yw), 0, spec.height);
++
++    struct timespec rt {};
++    clock_gettime(CLOCK_MONOTONIC, &rt);
++    struct input_event ev[3];
++    fillInputEvent(ev[0], rt, EV_ABS, ABS_X, x);
++    fillInputEvent(ev[1], rt, EV_ABS, ABS_Y, y);
++    fillInputEvent(ev[2], rt, EV_SYN, SYN_REPORT, 0);
++
++    ssize_t n = write(fd, ev, sizeof(ev));
++    if (n < 0 && (errno == EPIPE || errno == EBADF)) {
++        close(fd);
++        mPointerPipeFd = -1;
++    }
++}
++
++void BlancHwc2Device::onPointerButton(uint32_t button, uint32_t state) {
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    int fd = ensureAuxPipeLocked(mPointerPipeFd, kPointerPipePath);
++    if (fd < 0) return;
++
++    struct timespec rt {};
++    clock_gettime(CLOCK_MONOTONIC, &rt);
++    struct input_event ev[2];
++    fillInputEvent(ev[0], rt, EV_KEY, static_cast<uint16_t>(button), static_cast<int32_t>(state));
++    fillInputEvent(ev[1], rt, EV_SYN, SYN_REPORT, 0);
++    (void)write(fd, ev, sizeof(ev));
++}
++
++void BlancHwc2Device::onPointerAxis(uint32_t axis, wl_fixed_t value) {
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    int fd = ensureAuxPipeLocked(mPointerPipeFd, kPointerPipePath);
++    if (fd < 0) return;
++
++    int32_t v = static_cast<int32_t>(-wl_fixed_to_double(value) / 10.0);
++    if (v == 0) return;
++
++    struct timespec rt {};
++    clock_gettime(CLOCK_MONOTONIC, &rt);
++    struct input_event ev[2];
++    uint16_t code = (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) ? REL_HWHEEL : REL_WHEEL;
++    fillInputEvent(ev[0], rt, EV_REL, code, v);
++    fillInputEvent(ev[1], rt, EV_SYN, SYN_REPORT, 0);
++    (void)write(fd, ev, sizeof(ev));
++}
++
++}  // namespace android::blanc
++
++// --- HAL Module Registration ---
++
++static int blancHwcOpen(const hw_module_t* module, const char* name, hw_device_t** device) {
++    if (strcmp(name, HWC_HARDWARE_COMPOSER) != 0) {
++        return -EINVAL;
++    }
++    auto* dev = new android::blanc::BlancHwc2Device();
++    dev->hwc2Device()->common.module = const_cast<hw_module_t*>(module);
++    if (!dev->initialize()) {
++        delete dev;
++        return -ENODEV;
++    }
++    *device = &dev->hwc2Device()->common;
++    return 0;
++}
++
++static struct hw_module_methods_t gBlancHwcMethods = {
++    .open = blancHwcOpen,
++};
++
++extern "C" hw_module_t HAL_MODULE_INFO_SYM = {
++    .tag = HARDWARE_MODULE_TAG,
++    .module_api_version = HWC_MODULE_API_VERSION_0_1,
++    .hal_api_version = HARDWARE_HAL_API_VERSION,
++    .id = HWC_HARDWARE_MODULE_ID,
++    .name = "Motorola Razr Fold (blanc) Dual-Display HWC2.4 HAL",
++    .author = "Robot Shell",
++    .methods = &gBlancHwcMethods,
++    .dso = nullptr,
++    .reserved = {},
++};
+diff --git a/hwcomposer_blanc/BlancHwc2.h b/hwcomposer_blanc/BlancHwc2.h
+new file mode 100644
+index 0000000..c7383f3
+--- /dev/null
++++ b/hwcomposer_blanc/BlancHwc2.h
+@@ -0,0 +1,319 @@
++// Copyright (C) 2026 Robot Shell / Motorola Razr Fold (blanc)
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <hardware/hardware.h>
++#include <hardware/hwcomposer2.h>
++
++#include <array>
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <list>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include <wayland-client.h>
++
++struct xdg_wm_base;
++struct xdg_surface;
++struct xdg_toplevel;
++struct zwp_linux_dmabuf_v1;
++
++namespace android::blanc {
++
++// Canonical physical display mapping (matches DUAL_DISPLAY_DESIGN.md v1.1):
++//   Display 0 (port 0): DSI-2 inner 8.09", 2232x2484@120Hz, app_id="waydroid.display.0"
++//   Display 1 (port 1): DSI-1 outer 6.67", 1080x2520@120Hz, app_id="waydroid.display.1"
++constexpr size_t kNumDisplays = 2;
++constexpr int32_t kRefreshPeriodNs = 8333333;  // 120 Hz
++constexpr int32_t kDisplayDpiMilli = 420000;   // 420 dpi (HWC2 uses dpi * 1000)
++constexpr int kMaxTouchSlots = 10;
++
++enum class GrallocKind {
++    CROS,
++    GBM,
++    SHM,
++};
++
++struct BlancDisplaySpec {
++    hwc2_display_t id;
++    uint8_t port;
++    int32_t width;
++    int32_t height;
++    uint16_t widthMm;
++    uint16_t heightMm;
++    uint16_t edidProductId;
++    uint32_t edidSerial;
++    const char* name;
++    const char* title;
++    const char* appId;
++    const char* touchPipePath;
++};
++
++struct CachedBuffer {
++    buffer_handle_t handle = nullptr;
++    uint32_t grallocId = 0;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    struct wl_buffer* wlBuffer = nullptr;
++    bool isShm = false;
++    void* shmData = nullptr;
++    size_t shmSize = 0;
++    bool busy = false;
++    bool pendingDestroy = false;
++    class BlancHwc2Device* owner = nullptr;
++    size_t displayIdx = 0;
++};
++
++struct LayerState {
++    hwc2_layer_t id = 0;
++    int32_t compositionType = HWC2_COMPOSITION_CLIENT;
++    int32_t blendMode = HWC2_BLEND_MODE_NONE;
++    float planeAlpha = 1.0f;
++    uint32_t zOrder = 0;
++    int32_t transform = 0;
++    int32_t dataspace = HAL_DATASPACE_UNKNOWN;
++    hwc_rect_t displayFrame = {};
++    hwc_frect_t sourceCrop = {};
++};
++
++struct DisplayState {
++    BlancDisplaySpec spec = {};
++    std::array<uint8_t, 128> edid = {};
++
++    // Wayland surface objects (guarded by mWaylandMutex)
++    struct wl_surface* surface = nullptr;
++    struct xdg_surface* xdgSurface = nullptr;
++    struct xdg_toplevel* xdgToplevel = nullptr;
++    bool configured = false;
++
++    // Buffer cache (guarded by mWaylandMutex)
++    std::list<std::unique_ptr<CachedBuffer>> buffers;
++
++    // HWC2 state (guarded by mStateMutex)
++    int32_t powerMode = HWC2_POWER_MODE_OFF;
++    bool powerModeSent = false;
++    float lastBrightness = -1.0f;
++    bool vsyncEnabled = false;
++    bool validated = false;
++
++    buffer_handle_t clientTarget = nullptr;
++    int clientTargetAcquireFence = -1;
++    int32_t clientTargetDataspace = HAL_DATASPACE_UNKNOWN;
++
++    std::unordered_map<hwc2_layer_t, LayerState> layers;
++    std::vector<hwc2_layer_t> changedLayers;
++
++    // Dedicated touch FIFO state (guarded by mInputMutex)
++    int touchPipeFd = -1;
++    std::array<int32_t, kMaxTouchSlots> slotTouchIds = {};
++};
++
++class BlancHwc2Device {
++  public:
++    BlancHwc2Device();
++    ~BlancHwc2Device();
++
++    bool initialize();
++    void shutdown();
++
++    hwc2_device_t* hwc2Device() { return &mDevice; }
++    static BlancHwc2Device* from(hwc2_device_t* dev) {
++        return reinterpret_cast<BlancHwc2Device*>(dev);
++    }
++
++    // HWC2 core callbacks
++    void getCapabilities(uint32_t* outCount, int32_t* outCapabilities);
++    hwc2_function_pointer_t getFunction(int32_t descriptor);
++
++    // HWC2 device/display/layer methods
++    int32_t registerCallback(int32_t descriptor, hwc2_callback_data_t callbackData,
++                             hwc2_function_pointer_t pointer);
++    void dump(uint32_t* outSize, char* outBuffer);
++
++    int32_t createLayer(hwc2_display_t display, hwc2_layer_t* outLayer);
++    int32_t destroyLayer(hwc2_display_t display, hwc2_layer_t layer);
++    int32_t getActiveConfig(hwc2_display_t display, hwc2_config_t* outConfig);
++    int32_t getChangedCompositionTypes(hwc2_display_t display, uint32_t* outNumElements,
++                                       hwc2_layer_t* outLayers, int32_t* outTypes);
++    int32_t getClientTargetSupport(hwc2_display_t display, uint32_t width, uint32_t height,
++                                   int32_t format, int32_t dataspace);
++    int32_t getColorModes(hwc2_display_t display, uint32_t* outNumModes, int32_t* outModes);
++    int32_t getRenderIntents(hwc2_display_t display, int32_t mode, uint32_t* outNumIntents,
++                             int32_t* outIntents);
++    int32_t getDisplayAttribute(hwc2_display_t display, hwc2_config_t config, int32_t attribute,
++                                int32_t* outValue);
++    int32_t getDisplayConfigs(hwc2_display_t display, uint32_t* outNumConfigs,
++                              hwc2_config_t* outConfigs);
++    int32_t getDisplayName(hwc2_display_t display, uint32_t* outSize, char* outName);
++    int32_t getDisplayRequests(hwc2_display_t display, int32_t* outDisplayRequests,
++                               uint32_t* outNumElements, hwc2_layer_t* outLayers,
++                               int32_t* outLayerRequests);
++    int32_t getDisplayType(hwc2_display_t display, int32_t* outType);
++    int32_t getDisplayConnectionType(hwc2_display_t display, uint32_t* outType);
++    int32_t getDisplayIdentificationData(hwc2_display_t display, uint8_t* outPort,
++                                         uint32_t* outDataSize, uint8_t* outData);
++    int32_t getDozeSupport(hwc2_display_t display, int32_t* outSupport);
++    int32_t getHdrCapabilities(hwc2_display_t display, uint32_t* outNumTypes, int32_t* outTypes,
++                               float* outMaxLuminance, float* outMaxAverageLuminance,
++                               float* outMinLuminance);
++    int32_t getDisplayCapabilities(hwc2_display_t display, uint32_t* outNumCapabilities,
++                                   uint32_t* outCapabilities);
++    int32_t getDisplayBrightnessSupport(hwc2_display_t display, bool* outSupport);
++    int32_t setDisplayBrightness(hwc2_display_t display, float brightness);
++    int32_t getDisplayVsyncPeriod(hwc2_display_t display, hwc2_vsync_period_t* outVsyncPeriod);
++    int32_t setActiveConfigWithConstraints(hwc2_display_t display, hwc2_config_t config,
++                                           hwc_vsync_period_change_constraints_t* constraints,
++                                           hwc_vsync_period_change_timeline_t* outTimeline);
++    int32_t getClientTargetProperty(hwc2_display_t display,
++                                    hwc_client_target_property_t* outProperty);
++    int32_t getReleaseFences(hwc2_display_t display, uint32_t* outNumElements,
++                             hwc2_layer_t* outLayers, int32_t* outFences);
++    int32_t presentDisplay(hwc2_display_t display, int32_t* outPresentFence);
++    int32_t setActiveConfig(hwc2_display_t display, hwc2_config_t config);
++    int32_t setClientTarget(hwc2_display_t display, buffer_handle_t target, int32_t acquireFence,
++                            int32_t dataspace, hwc_region_t damage);
++    int32_t setColorMode(hwc2_display_t display, int32_t mode);
++    int32_t setColorModeWithRenderIntent(hwc2_display_t display, int32_t mode, int32_t intent);
++    int32_t setPowerMode(hwc2_display_t display, int32_t mode);
++    int32_t setVsyncEnabled(hwc2_display_t display, int32_t enabled);
++    int32_t validateDisplay(hwc2_display_t display, uint32_t* outNumTypes,
++                            uint32_t* outNumRequests);
++    int32_t acceptDisplayChanges(hwc2_display_t display);
++    int32_t setLayerCompositionType(hwc2_display_t display, hwc2_layer_t layer, int32_t type);
++    int32_t setLayerBuffer(hwc2_display_t display, hwc2_layer_t layer, buffer_handle_t buffer,
++                           int32_t acquireFence);
++    int32_t setLayerBlendMode(hwc2_display_t display, hwc2_layer_t layer, int32_t mode);
++    int32_t setLayerDataspace(hwc2_display_t display, hwc2_layer_t layer, int32_t dataspace);
++    int32_t setLayerDisplayFrame(hwc2_display_t display, hwc2_layer_t layer, hwc_rect_t frame);
++    int32_t setLayerPlaneAlpha(hwc2_display_t display, hwc2_layer_t layer, float alpha);
++    int32_t setLayerSourceCrop(hwc2_display_t display, hwc2_layer_t layer, hwc_frect_t crop);
++    int32_t setLayerTransform(hwc2_display_t display, hwc2_layer_t layer, int32_t transform);
++    int32_t setLayerZOrder(hwc2_display_t display, hwc2_layer_t layer, uint32_t z);
++
++    // Wayland callbacks (invoked on Wayland thread under mWaylandMutex)
++    void onRegistryGlobal(struct wl_registry* registry, uint32_t id, const char* interface,
++                          uint32_t version);
++    void onDmabufFormat(uint32_t format);
++    void onDmabufModifier(uint32_t format, uint64_t modifier);
++    void onSeatCapabilities(uint32_t caps);
++    void onXdgSurfaceConfigure(size_t displayIdx, struct xdg_surface* xdgSurface, uint32_t serial);
++    void onBufferRelease(CachedBuffer* buf);
++
++    // Input callbacks (invoked on Wayland thread)
++    void onTouchDown(uint32_t timeMs, struct wl_surface* surface, int32_t id, wl_fixed_t xw,
++                     wl_fixed_t yw);
++    void onTouchUp(uint32_t timeMs, int32_t id);
++    void onTouchMotion(uint32_t timeMs, int32_t id, wl_fixed_t xw, wl_fixed_t yw);
++    void onTouchCancel();
++    void onKeyboardKey(uint32_t key, uint32_t state);
++    void onKeyboardLeave();
++    void onPointerEnter(struct wl_surface* surface, wl_fixed_t xw, wl_fixed_t yw);
++    void onPointerMotion(wl_fixed_t xw, wl_fixed_t yw);
++    void onPointerButton(uint32_t button, uint32_t state);
++    void onPointerAxis(uint32_t axis, wl_fixed_t value);
++
++  private:
++    bool isValidDisplay(hwc2_display_t display) const { return display < kNumDisplays; }
++    void initDisplaySpecs();
++
++    // Wayland lifecycle
++    bool connectWaylandLocked();
++    void disconnectWaylandLocked();
++    void createDisplaySurfacesLocked();
++    void destroyBufferLocked(CachedBuffer* buf);
++    CachedBuffer* getOrCreateBufferLocked(size_t displayIdx, buffer_handle_t handle);
++    void waylandThreadLoop();
++
++    // VSYNC loop
++    void vsyncThreadLoop();
++
++    // Persistent control socket (/run/robot-bridge/sys.sock -> robot-wm.sock fallback)
++    void controlWatchdogLoop();
++    bool ensureControlConnectedLocked();
++    void closeControlLocked();
++    bool sendControlCommandLocked(const std::string& sysJson, const std::string& wmPlain);
++    void sendPowerMode(size_t displayIdx, int32_t mode);
++    void sendBrightness(size_t displayIdx, float brightness);
++
++    // Input FIFOs
++    void createInputPipes();
++    int ensureTouchPipeLocked(size_t displayIdx);
++    int ensureAuxPipeLocked(int& fd, const char* path);
++    void writeTouchDownLocked(size_t displayIdx, int slot, int x, int y, uint32_t timeMs);
++    void writeTouchUpLocked(size_t displayIdx, int slot, uint32_t timeMs);
++
++    // Must remain first member so BlancHwc2Device* == hwc2_device_t*
++    hwc2_device_t mDevice = {};
++
++    std::atomic<bool> mStopping{false};
++    GrallocKind mGrallocKind = GrallocKind::CROS;
++
++    std::array<DisplayState, kNumDisplays> mDisplays;
++    std::atomic<hwc2_layer_t> mNextLayerId{1};
++
++    // HWC2 state mutex
++    std::mutex mStateMutex;
++
++    // Callback mutex & function pointers
++    std::mutex mCallbackMutex;
++    hwc2_callback_data_t mHotplugData = nullptr;
++    HWC2_PFN_HOTPLUG mHotplugFn = nullptr;
++    hwc2_callback_data_t mRefreshData = nullptr;
++    HWC2_PFN_REFRESH mRefreshFn = nullptr;
++    hwc2_callback_data_t mVsyncData = nullptr;
++    HWC2_PFN_VSYNC mVsyncFn = nullptr;
++    hwc2_callback_data_t mVsync24Data = nullptr;
++    HWC2_PFN_VSYNC_2_4 mVsync24Fn = nullptr;
++    hwc2_callback_data_t mVsyncPeriodTimingData = nullptr;
++    HWC2_PFN_VSYNC_PERIOD_TIMING_CHANGED mVsyncPeriodTimingFn = nullptr;
++    hwc2_callback_data_t mSeamlessPossibleData = nullptr;
++    HWC2_PFN_SEAMLESS_POSSIBLE mSeamlessPossibleFn = nullptr;
++
++    // VSYNC thread
++    std::mutex mVsyncMutex;
++    std::condition_variable mVsyncCv;
++    std::thread mVsyncThread;
++
++    // Wayland state
++    std::mutex mWaylandMutex;
++    struct wl_display* mWlDisplay = nullptr;
++    struct wl_registry* mWlRegistry = nullptr;
++    struct wl_compositor* mWlCompositor = nullptr;
++    struct wl_shm* mWlShm = nullptr;
++    struct wl_seat* mWlSeat = nullptr;
++    struct wl_touch* mWlTouch = nullptr;
++    struct wl_keyboard* mWlKeyboard = nullptr;
++    struct wl_pointer* mWlPointer = nullptr;
++    struct xdg_wm_base* mXdgWmBase = nullptr;
++    struct zwp_linux_dmabuf_v1* mDmabuf = nullptr;
++    std::unordered_set<uint32_t> mDmabufFormats;
++    std::unordered_map<uint32_t, std::vector<uint64_t>> mDmabufModifiers;
++    std::thread mWaylandThread;
++
++    // Control socket state
++    std::mutex mControlMutex;
++    int mControlFd = -1;
++    bool mControlIsSysSock = true;
++    uint32_t mControlSeq = 1;
++    std::thread mControlThread;
++
++    // Input state
++    std::mutex mInputMutex;
++    int mKeyboardPipeFd = -1;
++    int mPointerPipeFd = -1;
++    std::unordered_map<int32_t, std::pair<size_t, int>> mActiveTouches;  // wl_id -> (displayIdx, slot)
++    std::unordered_set<uint32_t> mKeysDown;
++    size_t mPointerDisplayIdx = 0;
++};
++
++void registerWaydroidCompatServices();
++
++}  // namespace android::blanc
+diff --git a/hwcomposer_blanc/BlancWaydroidStubs.cpp b/hwcomposer_blanc/BlancWaydroidStubs.cpp
+new file mode 100644
+index 0000000..65ec5a3
+--- /dev/null
++++ b/hwcomposer_blanc/BlancWaydroidStubs.cpp
+@@ -0,0 +1,117 @@
++// Copyright (C) 2026 Robot Shell / Motorola Razr Fold (blanc)
++// SPDX-License-Identifier: Apache-2.0
++//
++// Lightweight Waydroid HIDL compatibility stubs registered by hwcomposer.blanc
++// so SurfaceFlinger (HidlComposerHal::getService) and Android WM/DecorView
++// never block waiting for vendor.waydroid.{display,window,clipboard} services.
++
++#include "BlancHwc2.h"
++
++#include <android/hardware/graphics/composer/2.1/IComposer.h>
++#include <hidl/HidlTransportSupport.h>
++#include <log/log.h>
++#include <mutex>
++#include <string>
++#include <vendor/waydroid/clipboard/1.0/IWaydroidClipboard.h>
++#include <vendor/waydroid/display/1.3/IWaydroidDisplay.h>
++#include <vendor/waydroid/window/1.3/IWaydroidWindow.h>
++
++namespace android::blanc {
++namespace {
++
++using ::android::hardware::hidl_handle;
++using ::android::hardware::hidl_string;
++using ::android::hardware::hidl_vec;
++using ::android::hardware::Return;
++using ::android::hardware::Void;
++using ::android::hardware::graphics::composer::V2_1::Error;
++
++class BlancWaydroidDisplayStub : public ::vendor::waydroid::display::V1_3::IWaydroidDisplay {
++  public:
++    Return<Error> setLayerName(uint32_t, const hidl_string&) override { return Error::NONE; }
++    Return<Error> setLayerHandleInfo(uint32_t, uint32_t, uint32_t) override { return Error::NONE; }
++    Return<Error> setTargetLayerHandleInfo(uint32_t, uint32_t) override { return Error::NONE; }
++    Return<Error> setLayerSize(uint32_t, uint32_t, uint32_t) override { return Error::NONE; }
++    Return<Error> setTargetLayerSize(uint32_t, uint32_t) override { return Error::NONE; }
++    Return<Error> setMouseMetadata(uint32_t, int32_t, float, float) override { return Error::NONE; }
++    Return<void> postTaskBuffer(uint32_t, uint32_t, const hidl_handle&, uint32_t, uint32_t,
++                                uint32_t, int32_t, const hidl_handle&,
++                                postTaskBuffer_cb _hidl_cb) override {
++        _hidl_cb(Error::UNSUPPORTED, {});
++        return Void();
++    }
++    Return<void> postTaskScene(uint32_t, uint32_t, uint32_t,
++                               const hidl_vec<TaskLayer>&, const hidl_vec<uint64_t>&,
++                               postTaskScene_cb _hidl_cb) override {
++        _hidl_cb(Error::UNSUPPORTED, {});
++        return Void();
++    }
++    Return<void> updateTaskGroups(const hidl_vec<uint32_t>&, const hidl_vec<uint32_t>&) override {
++        return Void();
++    }
++    Return<void> updateTaskList(const hidl_vec<uint32_t>&, updateTaskList_cb _hidl_cb) override {
++        _hidl_cb(Error::NONE, {});
++        return Void();
++    }
++};
++
++class BlancWaydroidWindowStub : public ::vendor::waydroid::window::V1_3::IWaydroidWindow {
++  public:
++    Return<bool> minimize(const hidl_string&) override { return false; }
++    Return<void> setPointerCapture(const hidl_string&, bool) override { return Void(); }
++    Return<void> setIdleInhibit(const hidl_string&, bool) override { return Void(); }
++    Return<void> taskCreated(uint32_t, const hidl_string&, const hidl_string&) override {
++        return Void();
++    }
++    Return<void> taskRemoved(uint32_t) override { return Void(); }
++    Return<void> taskFocusChanged(uint32_t, bool) override { return Void(); }
++    Return<void> taskListSnapshot(uint32_t, const hidl_vec<TaskInfo>&) override { return Void(); }
++};
++
++class BlancWaydroidClipboardStub : public ::vendor::waydroid::clipboard::V1_0::IWaydroidClipboard {
++  public:
++    Return<void> sendClipboardData(const hidl_string& value) override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mClip = value;
++        return Void();
++    }
++    Return<void> getClipboardData(getClipboardData_cb _hidl_cb) override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        _hidl_cb(mClip);
++        return Void();
++    }
++    Return<bool> setClip(const hidl_vec<Format>&) override { return false; }
++    Return<bool> setDrag(const hidl_vec<Format>&) override { return false; }
++    Return<void> getClip(getClip_cb _hidl_cb) override {
++        _hidl_cb(false, {});
++        return Void();
++    }
++
++  private:
++    std::mutex mMutex;
++    std::string mClip;
++};
++
++}  // namespace
++
++void registerWaydroidCompatServices() {
++    static std::once_flag once;
++    std::call_once(once, []() {
++        static sp<BlancWaydroidDisplayStub> sDisplay = new BlancWaydroidDisplayStub();
++        static sp<BlancWaydroidWindowStub> sWindow = new BlancWaydroidWindowStub();
++        static sp<BlancWaydroidClipboardStub> sClipboard = new BlancWaydroidClipboardStub();
++
++        if (sDisplay->registerAsService() != android::OK) {
++            ALOGW("Failed to register IWaydroidDisplay compat stub");
++        }
++        if (sWindow->registerAsService() != android::OK) {
++            ALOGW("Failed to register IWaydroidWindow compat stub");
++        }
++        if (sClipboard->registerAsService() != android::OK) {
++            ALOGW("Failed to register IWaydroidClipboard compat stub");
++        }
++        ALOGI("Registered Waydroid HIDL compatibility stubs for hwcomposer.blanc");
++    });
++}
++
++}  // namespace android::blanc

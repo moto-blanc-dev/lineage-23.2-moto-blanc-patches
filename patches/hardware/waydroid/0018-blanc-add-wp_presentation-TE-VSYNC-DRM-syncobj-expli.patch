@@ -1,0 +1,1822 @@
+From a39f855ba49b173a433f7958f16d31c2353b284a Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 04:41:33 +0800
+Subject: [PATCH 18/20] blanc: add wp_presentation TE VSYNC, DRM syncobj
+ explicit sync, and real present fences in hwcomposer.blanc
+
+---
+ hwcomposer_blanc/Android.bp                   |   1 +
+ hwcomposer_blanc/BlancHwc2.cpp                | 786 ++++++++++++++++--
+ hwcomposer_blanc/BlancHwc2.h                  |  76 +-
+ .../linux-drm-syncobj-v1-client-protocol.h    | 519 ++++++++++++
+ .../linux-drm-syncobj-v1-protocol.c           |  94 +++
+ 5 files changed, 1422 insertions(+), 54 deletions(-)
+ create mode 100644 hwcomposer_blanc/linux-drm-syncobj-v1-client-protocol.h
+ create mode 100644 hwcomposer_blanc/linux-drm-syncobj-v1-protocol.c
+
+diff --git a/hwcomposer_blanc/Android.bp b/hwcomposer_blanc/Android.bp
+index 5516ec1..7b1441e 100644
+--- a/hwcomposer_blanc/Android.bp
++++ b/hwcomposer_blanc/Android.bp
+@@ -32,6 +32,7 @@ cc_library_shared {
+     srcs: [
+         "BlancHwc2.cpp",
+         "BlancWaydroidStubs.cpp",
++        "linux-drm-syncobj-v1-protocol.c",
+     ],
+     header_libs: [
+         "libsystem_headers",
+diff --git a/hwcomposer_blanc/BlancHwc2.cpp b/hwcomposer_blanc/BlancHwc2.cpp
+index d56310e..99af05f 100644
+--- a/hwcomposer_blanc/BlancHwc2.cpp
++++ b/hwcomposer_blanc/BlancHwc2.cpp
+@@ -15,9 +15,11 @@
+ #include <cstring>
+ #include <ctime>
+ #include <fcntl.h>
++#include <linux/dma-buf.h>
+ #include <linux/input.h>
+ #include <linux/memfd.h>
+ #include <poll.h>
++#include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/resource.h>
+ #include <sys/socket.h>
+@@ -28,6 +30,7 @@
+ #include <unistd.h>
+ 
+ #include <cutils/properties.h>
++#include <drm/drm.h>
+ #include <drm_fourcc.h>
+ #include <gralloc_handle.h>
+ #include <cros_gralloc/cros_gralloc_handle.h>
+@@ -36,8 +39,11 @@
+ #include <ui/GraphicBufferMapper.h>
+ #include <ui/Rect.h>
+ #include <utils/Timers.h>
++#include <xf86drm.h>
+ 
+ #include "linux-dmabuf-unstable-v1-client-protocol.h"
++#include "linux-drm-syncobj-v1-client-protocol.h"
++#include "presentation-time-client-protocol.h"
+ #include "xdg-shell-client-protocol.h"
+ 
+ namespace android::blanc {
+@@ -311,6 +317,38 @@ const struct wl_buffer_listener kBufferListener = {
+     .release = wlBufferRelease,
+ };
+ 
++void presentationClockId(void* data, struct wp_presentation*, uint32_t clkId) {
++    static_cast<BlancHwc2Device*>(data)->onPresentationClockId(clkId);
++}
++
++const struct wp_presentation_listener kPresentationListener = {
++    .clock_id = presentationClockId,
++};
++
++void presentationFeedbackSyncOutput(void*, struct wp_presentation_feedback*, struct wl_output*) {}
++
++void presentationFeedbackPresented(void* data, struct wp_presentation_feedback*, uint32_t tvSecHi,
++                                   uint32_t tvSecLo, uint32_t tvNsec, uint32_t refresh,
++                                   uint32_t, uint32_t, uint32_t flags) {
++    auto* ctx = static_cast<PresentationFeedbackCtx*>(data);
++    if (ctx && ctx->dev) {
++        ctx->dev->onPresentationPresented(ctx, tvSecHi, tvSecLo, tvNsec, refresh, flags);
++    }
++}
++
++void presentationFeedbackDiscarded(void* data, struct wp_presentation_feedback*) {
++    auto* ctx = static_cast<PresentationFeedbackCtx*>(data);
++    if (ctx && ctx->dev) {
++        ctx->dev->onPresentationDiscarded(ctx);
++    }
++}
++
++const struct wp_presentation_feedback_listener kPresentationFeedbackListener = {
++    .sync_output = presentationFeedbackSyncOutput,
++    .presented = presentationFeedbackPresented,
++    .discarded = presentationFeedbackDiscarded,
++};
++
+ void seatCapabilities(void* data, struct wl_seat*, uint32_t caps) {
+     static_cast<BlancHwc2Device*>(data)->onSeatCapabilities(caps);
+ }
+@@ -637,6 +675,16 @@ int hookClose(hw_device_t* dev) {
+ 
+ }  // namespace
+ 
++// --- SyncobjHolder ---
++
++SyncobjHolder::~SyncobjHolder() {
++    if (drmFd >= 0 && handle != 0) {
++        struct drm_syncobj_destroy args {};
++        args.handle = handle;
++        (void)drmIoctl(drmFd, DRM_IOCTL_SYNCOBJ_DESTROY, &args);
++    }
++}
++
+ // --- BlancHwc2Device implementation ---
+ 
+ BlancHwc2Device::BlancHwc2Device() {
+@@ -691,6 +739,7 @@ bool BlancHwc2Device::initialize() {
+     property_set("waydroid.display_height", std::to_string(kDisplaySpecs[0].height).c_str());
+ 
+     createInputPipes();
++    initDrmSyncobj();
+     registerWaydroidCompatServices();
+ 
+     {
+@@ -724,6 +773,7 @@ void BlancHwc2Device::shutdown() {
+     if (mStopping.exchange(true)) return;
+ 
+     mVsyncCv.notify_all();
++    mReleaseCv.notify_all();
+     if (mVsyncThread.joinable()) mVsyncThread.join();
+     if (mWaylandThread.joinable()) mWaylandThread.join();
+     if (mControlThread.joinable()) mControlThread.join();
+@@ -732,6 +782,7 @@ void BlancHwc2Device::shutdown() {
+         std::lock_guard<std::mutex> lock(mWaylandMutex);
+         disconnectWaylandLocked();
+     }
++    closeDrmSyncobj();
+     {
+         std::lock_guard<std::mutex> lock(mControlMutex);
+         closeControlLocked();
+@@ -940,17 +991,26 @@ int32_t BlancHwc2Device::registerCallback(int32_t descriptor, hwc2_callback_data
+ }
+ 
+ void BlancHwc2Device::dump(uint32_t* outSize, char* outBuffer) {
+-    std::string out = "hwcomposer.blanc (HWC2.4 dual INTERNAL physical displays)\n";
++    char header[256];
++    snprintf(header, sizeof(header),
++             "hwcomposer.blanc (HWC2.4 dual INTERNAL physical displays, drmSyncobj=%d explicitSync=%d)\n",
++             mDrmSyncobjSupported ? 1 : 0,
++             mExplicitSyncActive.load(std::memory_order_acquire) ? 1 : 0);
++    std::string out = header;
+     {
+         std::lock_guard<std::mutex> lock(mStateMutex);
++        const int64_t nowNs = monotonicTimeNs();
+         for (size_t i = 0; i < kNumDisplays; i++) {
+             const auto& d = mDisplays[i];
+-            char line[256];
++            const int64_t anchor = d.lastPresentAnchorNs.load(std::memory_order_acquire);
++            const long long ageMs = (anchor > 0) ? ((nowNs - anchor) / 1000000LL) : -1LL;
++            char line[320];
+             snprintf(line, sizeof(line),
+-                     "  display %zu (port=%u %s): %dx%d@120Hz power=%s brightness=%.3f vsync=%d layers=%zu\n",
++                     "  display %zu (port=%u %s): %dx%d@120Hz power=%s brightness=%.3f vsync=%d "
++                     "layers=%zu presented=%" PRIu64 " teAgeMs=%lld\n",
+                      i, d.spec.port, d.spec.appId, d.spec.width, d.spec.height,
+                      powerModeToStr(d.powerMode), d.lastBrightness, d.vsyncEnabled ? 1 : 0,
+-                     d.layers.size());
++                     d.layers.size(), d.presentedCount.load(std::memory_order_relaxed), ageMs);
+             out += line;
+         }
+     }
+@@ -1327,6 +1387,9 @@ int32_t BlancHwc2Device::setPowerMode(hwc2_display_t display, int32_t mode) {
+     }
+ 
+     if (mode == HWC2_POWER_MODE_OFF) {
++        mDisplays[display].lastPresentAnchorNs.store(0, std::memory_order_release);
++        mDisplays[display].resetHistoryOnWake.store(true, std::memory_order_release);
++        mReleaseCv.notify_all();
+         cancelDisplayTouches(static_cast<size_t>(display));
+     }
+ 
+@@ -1472,6 +1535,220 @@ int32_t BlancHwc2Device::setLayerZOrder(hwc2_display_t display, hwc2_layer_t lay
+     return HWC2_ERROR_NONE;
+ }
+ 
++void BlancHwc2Device::initDrmSyncobj() {
++    char prop[PROPERTY_VALUE_MAX] = {};
++    const char* devPath = "/dev/dri/renderD128";
++    if (property_get("gralloc.gbm.device", prop, "/dev/dri/renderD128") > 0 && prop[0] != '\0') {
++        devPath = prop;
++    }
++
++    int fd = open(devPath, O_RDWR | O_CLOEXEC);
++    if (fd < 0) {
++        ALOGW("Could not open DRM render node %s for explicit syncobj: %s",
++              devPath, strerror(errno));
++        return;
++    }
++
++    uint64_t hasSyncobj = 0;
++    uint64_t hasTimeline = 0;
++    if (drmGetCap(fd, DRM_CAP_SYNCOBJ, &hasSyncobj) != 0 || !hasSyncobj ||
++        drmGetCap(fd, DRM_CAP_SYNCOBJ_TIMELINE, &hasTimeline) != 0 || !hasTimeline) {
++        ALOGW("DRM node %s lacks timeline syncobj support (syncobj=%" PRIu64 " timeline=%" PRIu64 ")",
++              devPath, hasSyncobj, hasTimeline);
++        close(fd);
++        return;
++    }
++
++    struct drm_syncobj_create createArgs {};
++    createArgs.flags = DRM_SYNCOBJ_CREATE_SIGNALED;
++    if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &createArgs) == 0 && createArgs.handle != 0) {
++        mSignaledSyncobj = createArgs.handle;
++    }
++
++    mDrmFd = fd;
++    mDrmSyncobjSupported = true;
++    ALOGI("Initialized DRM timeline syncobj on %s (signaledHandle=%u)", devPath, mSignaledSyncobj);
++}
++
++void BlancHwc2Device::closeDrmSyncobj() {
++    {
++        std::lock_guard<std::mutex> lock(mSyncFileExportMutex);
++        if (mDrmFd >= 0 && mSignaledSyncobj != 0) {
++            struct drm_syncobj_destroy args {};
++            args.handle = mSignaledSyncobj;
++            (void)drmIoctl(mDrmFd, DRM_IOCTL_SYNCOBJ_DESTROY, &args);
++            mSignaledSyncobj = 0;
++        }
++    }
++    if (mDrmFd >= 0) {
++        close(mDrmFd);
++        mDrmFd = -1;
++    }
++    mDrmSyncobjSupported = false;
++}
++
++std::shared_ptr<SyncobjHolder> BlancHwc2Device::createSyncobj() {
++    if (!mDrmSyncobjSupported || mDrmFd < 0) return nullptr;
++    struct drm_syncobj_create args {};
++    args.flags = 0;
++    if (drmIoctl(mDrmFd, DRM_IOCTL_SYNCOBJ_CREATE, &args) != 0 || args.handle == 0) {
++        ALOGW("DRM_IOCTL_SYNCOBJ_CREATE failed: %s", strerror(errno));
++        return nullptr;
++    }
++    return std::make_shared<SyncobjHolder>(mDrmFd, args.handle);
++}
++
++struct wp_linux_drm_syncobj_timeline_v1* BlancHwc2Device::importSyncobjTimelineLocked(
++    uint32_t handle) {
++    if (!mSyncobjManager || !mDrmSyncobjSupported || mDrmFd < 0 || handle == 0) {
++        return nullptr;
++    }
++    struct drm_syncobj_handle exp {};
++    exp.handle = handle;
++    exp.flags = 0;
++    exp.fd = -1;
++    if (drmIoctl(mDrmFd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exp) != 0 || exp.fd < 0) {
++        ALOGW("DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD(handle=%u) failed: %s", handle, strerror(errno));
++        return nullptr;
++    }
++    struct wp_linux_drm_syncobj_timeline_v1* timeline =
++        wp_linux_drm_syncobj_manager_v1_import_timeline(mSyncobjManager, exp.fd);
++    close(exp.fd);
++    return timeline;
++}
++
++bool BlancHwc2Device::importSyncFileToTimeline(uint32_t handle, uint64_t point, int syncFileFd) {
++    if (!mDrmSyncobjSupported || mDrmFd < 0 || handle == 0 || syncFileFd < 0) return false;
++    struct drm_syncobj_handle imp {};
++    imp.handle = handle;
++    imp.flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE |
++                DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE;
++    imp.fd = syncFileFd;
++    imp.point = point;
++    if (drmIoctl(mDrmFd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &imp) != 0) {
++        ALOGW("DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE(import sync_file fd=%d pt=%" PRIu64 ") failed: %s",
++              syncFileFd, point, strerror(errno));
++        return false;
++    }
++    return true;
++}
++
++bool BlancHwc2Device::signalTimelinePoint(uint32_t handle, uint64_t point) {
++    if (!mDrmSyncobjSupported || mDrmFd < 0 || handle == 0) return false;
++    struct drm_syncobj_timeline_array sig {};
++    sig.handles = reinterpret_cast<uint64_t>(&handle);
++    sig.points = reinterpret_cast<uint64_t>(&point);
++    sig.count_handles = 1;
++    sig.flags = 0;
++    if (drmIoctl(mDrmFd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &sig) != 0) {
++        ALOGW("DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL(handle=%u pt=%" PRIu64 ") failed: %s",
++              handle, point, strerror(errno));
++        return false;
++    }
++    return true;
++}
++
++int BlancHwc2Device::waitTimelinePoint(uint32_t handle, uint64_t point, int64_t timeoutNs) {
++    if (!mDrmSyncobjSupported || mDrmFd < 0 || handle == 0) return -EINVAL;
++    struct drm_syncobj_timeline_wait wait {};
++    wait.handles = reinterpret_cast<uint64_t>(&handle);
++    wait.points = reinterpret_cast<uint64_t>(&point);
++    wait.timeout_nsec = (timeoutNs > 0) ? (monotonicTimeNs() + timeoutNs) : 0;
++    wait.count_handles = 1;
++    wait.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
++
++    int rc;
++    do {
++        rc = ioctl(mDrmFd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait);
++    } while (rc < 0 && errno == EINTR);
++    return (rc == 0) ? 0 : -errno;
++}
++
++int BlancHwc2Device::exportCurrentTimeSyncFile() {
++    std::lock_guard<std::mutex> lock(mSyncFileExportMutex);
++    if (!mDrmSyncobjSupported || mDrmFd < 0 || mSignaledSyncobj == 0) {
++        return -1;
++    }
++    // DRM_IOCTL_SYNCOBJ_SIGNAL allocates a fresh private stub dma_fence stamped with ktime_get(),
++    // giving SurfaceFlinger a real monotonic signal timestamp (>= compositeTime).
++    struct drm_syncobj_array sig {};
++    sig.handles = reinterpret_cast<uint64_t>(&mSignaledSyncobj);
++    sig.count_handles = 1;
++    if (drmIoctl(mDrmFd, DRM_IOCTL_SYNCOBJ_SIGNAL, &sig) != 0) {
++        return -1;
++    }
++    struct drm_syncobj_handle exp {};
++    exp.handle = mSignaledSyncobj;
++    exp.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE;
++    exp.fd = -1;
++    if (drmIoctl(mDrmFd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exp) != 0) {
++        return -1;
++    }
++    return exp.fd;
++}
++
++int BlancHwc2Device::exportDmabufSyncFile(buffer_handle_t handle) {
++    if (!handle) return -1;
++    int dmabufFd = -1;
++    if (mGrallocKind == GrallocKind::CROS) {
++        const auto* ch = reinterpret_cast<const cros_gralloc_handle*>(handle);
++        dmabufFd = ch->fds[0];
++    } else if (mGrallocKind == GrallocKind::GBM) {
++        const auto* gh = reinterpret_cast<const gralloc_handle_t*>(handle);
++        dmabufFd = gh->prime_fd;
++    }
++    if (dmabufFd < 0) return -1;
++    struct dma_buf_export_sync_file exp {};
++    exp.flags = DMA_BUF_SYNC_RW;
++    exp.fd = -1;
++    if (ioctl(dmabufFd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &exp) != 0) {
++        return -1;
++    }
++    return exp.fd;
++}
++
++void BlancHwc2Device::waitForBufferRelease(size_t displayIdx, uint64_t wlGen,
++                                           const std::shared_ptr<SyncobjHolder>& releaseSyncobj,
++                                           uint64_t releasePoint, bool useExplicitSync,
++                                           uint64_t releaseSeqSnapshot) {
++    // Bounded backpressure (max 50ms in 10ms slices) prevents RenderEngine from overwriting a
++    // still-scanned-out buffer while guaranteeing zero deadlock on display OFF, fold switch, or
++    // compositor stall.
++    constexpr int kMaxSlices = 5;
++    constexpr int64_t kSliceNs = 10000000LL;  // 10 ms
++
++    if (useExplicitSync && releaseSyncobj && releasePoint > 0) {
++        for (int slice = 0; slice < kMaxSlices; slice++) {
++            if (mStopping.load(std::memory_order_acquire) ||
++                mDisplays[displayIdx].displayOff.load(std::memory_order_acquire) ||
++                mWaylandGen.load(std::memory_order_acquire) != wlGen) {
++                return;
++            }
++            int rc = waitTimelinePoint(releaseSyncobj->handle, releasePoint, kSliceNs);
++            if (rc == 0) {
++                return;
++            }
++            if (rc != -ETIME) {
++                return;
++            }
++        }
++        return;
++    }
++
++    if (!useExplicitSync) {
++        std::unique_lock<std::mutex> lock(mReleaseMutex);
++        for (int slice = 0; slice < kMaxSlices; slice++) {
++            if (mReleaseSeq[displayIdx] != releaseSeqSnapshot ||
++                mStopping.load(std::memory_order_acquire) ||
++                mDisplays[displayIdx].displayOff.load(std::memory_order_acquire) ||
++                mWaylandGen.load(std::memory_order_acquire) != wlGen) {
++                return;
++            }
++            mReleaseCv.wait_for(lock, std::chrono::milliseconds(10));
++        }
++    }
++}
++
+ int32_t BlancHwc2Device::presentDisplay(hwc2_display_t display, int32_t* outPresentFence) {
+     if (!isValidDisplay(display)) return HWC2_ERROR_BAD_DISPLAY;
+     if (outPresentFence) *outPresentFence = -1;
+@@ -1494,54 +1771,242 @@ int32_t BlancHwc2Device::presentDisplay(hwc2_display_t display, int32_t* outPres
+         powerModeSent = dpy.powerModeSent;
+     }
+ 
+-    if (acquireFence >= 0) {
+-        sync_wait(acquireFence, 3000);
+-        close(acquireFence);
+-    }
++    auto closeAcquire = [&]() {
++        if (acquireFence >= 0) {
++            close(acquireFence);
++            acquireFence = -1;
++        }
++    };
+ 
+     if (!target || (powerModeSent && powerMode == HWC2_POWER_MODE_OFF)) {
++        closeAcquire();
+         return HWC2_ERROR_NONE;
+     }
+ 
+-    std::lock_guard<std::mutex> wlLock(mWaylandMutex);
+-    if (!mWlDisplay) {
+-        return HWC2_ERROR_NONE;
+-    }
+-    auto& dpy = mDisplays[display];
+-    if (!dpy.surface) {
+-        createDisplaySurfacesLocked();
+-    }
+-    if (!dpy.surface) {
+-        return HWC2_ERROR_NONE;
++    // Build a real kernel sync_file outPresentFence before acquireFence is consumed:
++    // - When acquireFence >= 0, dup the real Adreno RenderEngine GPU completion fence (valid
++    //   monotonic signal time >= compositeTime, enables SF GPU backpressure, eliminates
++    //   "trackPendingFrame: Invalid present fence").
++    // - When acquireFence < 0, export a fresh ktime_get()-stamped sync_file (or dmabuf sync_file).
++    int presentFenceFd = -1;
++    if (outPresentFence) {
++        if (acquireFence >= 0) {
++            presentFenceFd = fcntl(acquireFence, F_DUPFD_CLOEXEC, 0);
++        }
++        if (presentFenceFd < 0) {
++            presentFenceFd = exportCurrentTimeSyncFile();
++        }
++        if (presentFenceFd < 0) {
++            presentFenceFd = exportDmabufSyncFile(target);
++        }
+     }
+ 
+-    CachedBuffer* buf = getOrCreateBufferLocked(static_cast<size_t>(display), target);
+-    if (!buf || !buf->wlBuffer) {
+-        return HWC2_ERROR_NONE;
++    // If explicit syncobj is not active, perform the fallback CPU acquire wait OUTSIDE
++    // mWaylandMutex so we never stall Wayland event/touch dispatch.
++    if (!mExplicitSyncActive.load(std::memory_order_acquire) && acquireFence >= 0) {
++        sync_wait(acquireFence, 3000);
++        closeAcquire();
+     }
+ 
+-    if (buf->isShm && buf->shmData) {
+-        void* data = nullptr;
+-        android::Rect bounds(buf->width, buf->height);
+-        if (android::GraphicBufferMapper::get().lock(target, GRALLOC_USAGE_SW_READ_OFTEN, bounds,
+-                                                     &data) == 0 &&
+-            data) {
+-            const uint32_t* src = static_cast<const uint32_t*>(data);
+-            uint32_t* dst = static_cast<uint32_t*>(buf->shmData);
+-            const size_t total = static_cast<size_t>(buf->width) * buf->height;
+-            for (size_t i = 0; i < total; i++) {
+-                uint32_t c = src[i];
+-                dst[i] = (c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) | ((c & 0x000000FFu) << 16);
++    bool needWaitRelease = false;
++    bool waitUseSyncobj = false;
++    std::shared_ptr<SyncobjHolder> waitSyncobj;
++    uint64_t waitPoint = 0;
++    uint64_t wlGen = 0;
++    uint64_t releaseSeqSnapshot = 0;
++
++    {
++        std::lock_guard<std::mutex> wlLock(mWaylandMutex);
++        if (!mWlDisplay) {
++            closeAcquire();
++            if (outPresentFence) *outPresentFence = presentFenceFd;
++            else if (presentFenceFd >= 0) close(presentFenceFd);
++            return HWC2_ERROR_NONE;
++        }
++        auto& dpy = mDisplays[display];
++        if (!dpy.surface) {
++            createDisplaySurfacesLocked();
++        }
++        if (!dpy.surface) {
++            closeAcquire();
++            if (outPresentFence) *outPresentFence = presentFenceFd;
++            else if (presentFenceFd >= 0) close(presentFenceFd);
++            return HWC2_ERROR_NONE;
++        }
++
++        CachedBuffer* buf = getOrCreateBufferLocked(static_cast<size_t>(display), target);
++        if (!buf || !buf->wlBuffer) {
++            closeAcquire();
++            if (outPresentFence) *outPresentFence = presentFenceFd;
++            else if (presentFenceFd >= 0) close(presentFenceFd);
++            return HWC2_ERROR_NONE;
++        }
++
++        // Guard protocol invariant: never attach an SHM buffer or a buffer missing its release
++        // timeline to a surface that has a wp_linux_drm_syncobj_surface_v1 attached.
++        if (dpy.syncSurface && (buf->isShm || !buf->releaseTimeline || !buf->releaseSyncobj ||
++                                !dpy.acquireTimeline || !dpy.acquireSyncobj)) {
++            ALOGW("Disabling explicit syncobj on display %" PRIu64 " (shm=%d rel=%d)",
++                  display, buf->isShm ? 1 : 0, buf->releaseTimeline ? 1 : 0);
++            wp_linux_drm_syncobj_surface_v1_destroy(dpy.syncSurface);
++            dpy.syncSurface = nullptr;
++            mExplicitSyncActive.store(
++                mDisplays[0].syncSurface != nullptr || mDisplays[1].syncSurface != nullptr,
++                std::memory_order_release);
++        }
++
++        if (buf->isShm && buf->shmData) {
++            if (acquireFence >= 0) {
++                sync_wait(acquireFence, 3000);
++                closeAcquire();
++            }
++            void* data = nullptr;
++            android::Rect bounds(buf->width, buf->height);
++            if (android::GraphicBufferMapper::get().lock(target, GRALLOC_USAGE_SW_READ_OFTEN,
++                                                         bounds, &data) == 0 &&
++                data) {
++                const uint32_t* src = static_cast<const uint32_t*>(data);
++                uint32_t* dst = static_cast<uint32_t*>(buf->shmData);
++                const size_t total = static_cast<size_t>(buf->width) * buf->height;
++                for (size_t i = 0; i < total; i++) {
++                    uint32_t c = src[i];
++                    dst[i] = (c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) |
++                             ((c & 0x000000FFu) << 16);
++                }
++                android::GraphicBufferMapper::get().unlock(target);
++            }
++        }
++
++        const auto damageSurface = [&]() {
++            if (wl_surface_get_version(dpy.surface) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
++                wl_surface_damage_buffer(dpy.surface, 0, 0, static_cast<int32_t>(buf->width),
++                                         static_cast<int32_t>(buf->height));
++            } else {
++                wl_surface_damage(dpy.surface, 0, 0, dpy.spec.width, dpy.spec.height);
++            }
++        };
++
++        if (dpy.syncSurface) {
++            uint64_t acqPt = ++dpy.acquirePoint;
++            bool acqOk = false;
++            if (acquireFence >= 0) {
++                acqOk = importSyncFileToTimeline(dpy.acquireSyncobj->handle, acqPt, acquireFence);
++                if (!acqOk) {
++                    sync_wait(acquireFence, 1000);
++                    acqOk = signalTimelinePoint(dpy.acquireSyncobj->handle, acqPt);
++                }
++            } else {
++                acqOk = signalTimelinePoint(dpy.acquireSyncobj->handle, acqPt);
++            }
++            closeAcquire();
++
++            if (acqOk) {
++                uint64_t relPt = ++buf->releasePoint;
++                buf->hasReleasePoint = true;
++                buf->busy = true;
++
++                wl_surface_attach(dpy.surface, buf->wlBuffer, 0, 0);
++                damageSurface();
++                wp_linux_drm_syncobj_surface_v1_set_acquire_point(
++                    dpy.syncSurface, dpy.acquireTimeline, static_cast<uint32_t>(acqPt >> 32),
++                    static_cast<uint32_t>(acqPt & 0xFFFFFFFFu));
++                wp_linux_drm_syncobj_surface_v1_set_release_point(
++                    dpy.syncSurface, buf->releaseTimeline, static_cast<uint32_t>(relPt >> 32),
++                    static_cast<uint32_t>(relPt & 0xFFFFFFFFu));
++            } else {
++                wp_linux_drm_syncobj_surface_v1_destroy(dpy.syncSurface);
++                dpy.syncSurface = nullptr;
++                mExplicitSyncActive.store(
++                    mDisplays[0].syncSurface != nullptr || mDisplays[1].syncSurface != nullptr,
++                    std::memory_order_release);
++                buf->busy = true;
++                wl_surface_attach(dpy.surface, buf->wlBuffer, 0, 0);
++                damageSurface();
++            }
++        } else {
++            if (acquireFence >= 0) {
++                sync_wait(acquireFence, 3000);
++                closeAcquire();
++            }
++            buf->busy = true;
++            wl_surface_attach(dpy.surface, buf->wlBuffer, 0, 0);
++            damageSurface();
++        }
++
++        // Request wp_presentation feedback to phase-lock VSYNC to real DRM/DPU TE timestamps.
++        if (mPresentation) {
++            struct wp_presentation_feedback* fb =
++                wp_presentation_feedback(mPresentation, dpy.surface);
++            if (fb) {
++                auto ctx = std::make_unique<PresentationFeedbackCtx>();
++                ctx->dev = this;
++                ctx->displayIdx = static_cast<size_t>(display);
++                ctx->generation = mWaylandGen.load(std::memory_order_relaxed);
++                ctx->feedback = fb;
++                wp_presentation_feedback_add_listener(fb, &kPresentationFeedbackListener,
++                                                      ctx.get());
++                dpy.pendingFeedbacks.push_back(std::move(ctx));
++                while (dpy.pendingFeedbacks.size() > 16) {
++                    auto& oldest = dpy.pendingFeedbacks.front();
++                    if (oldest->feedback) {
++                        wp_presentation_feedback_destroy(oldest->feedback);
++                        oldest->feedback = nullptr;
++                    }
++                    dpy.pendingFeedbacks.pop_front();
++                }
+             }
+-            android::GraphicBufferMapper::get().unlock(target);
+         }
++
++        wl_surface_commit(dpy.surface);
++        wl_display_flush(mWlDisplay);
++
++        // Clear pre-sleep ring history on first frame after waking from OFF so we never
++        // wait on a pre-sleep buffer release that the host already discarded during DPMS OFF.
++        if (dpy.resetHistoryOnWake.exchange(false, std::memory_order_acq_rel)) {
++            dpy.lastCommittedBuf = nullptr;
++            dpy.prevCommittedBuf = nullptr;
++        }
++
++        // Track 3-buffer FIFO ring history and backpressure ONLY if B_{N-2} (the buffer
++        // RenderEngine is about to dequeue on frame N+1) has not yet been released by
++        // robot-wm/DPU. In steady-state 120Hz this poll returns immediately (<5us).
++        CachedBuffer* toCheck = dpy.prevCommittedBuf;
++        if (dpy.lastCommittedBuf != buf) {
++            dpy.prevCommittedBuf = dpy.lastCommittedBuf;
++            dpy.lastCommittedBuf = buf;
++        }
++        if (toCheck && toCheck != buf && toCheck != dpy.lastCommittedBuf) {
++            if (dpy.syncSurface && toCheck->hasReleasePoint && toCheck->releaseSyncobj) {
++                if (waitTimelinePoint(toCheck->releaseSyncobj->handle, toCheck->releasePoint, 0) !=
++                    0) {
++                    needWaitRelease = true;
++                    waitUseSyncobj = true;
++                    waitSyncobj = toCheck->releaseSyncobj;
++                    waitPoint = toCheck->releasePoint;
++                    wlGen = mWaylandGen.load(std::memory_order_relaxed);
++                } else {
++                    toCheck->busy = false;
++                }
++            } else if (!dpy.syncSurface && toCheck->busy) {
++                needWaitRelease = true;
++                waitUseSyncobj = false;
++                wlGen = mWaylandGen.load(std::memory_order_relaxed);
++                std::lock_guard<std::mutex> relLock(mReleaseMutex);
++                releaseSeqSnapshot = mReleaseSeq[display];
++            }
++        }
++    }
++
++    if (needWaitRelease) {
++        waitForBufferRelease(static_cast<size_t>(display), wlGen, waitSyncobj, waitPoint,
++                             waitUseSyncobj, releaseSeqSnapshot);
+     }
+ 
+-    buf->busy = true;
+-    wl_surface_attach(dpy.surface, buf->wlBuffer, 0, 0);
+-    wl_surface_damage(dpy.surface, 0, 0, dpy.spec.width, dpy.spec.height);
+-    wl_surface_commit(dpy.surface);
+-    wl_display_flush(mWlDisplay);
++    if (outPresentFence) {
++        *outPresentFence = presentFenceFd;
++    } else if (presentFenceFd >= 0) {
++        close(presentFenceFd);
++    }
+     return HWC2_ERROR_NONE;
+ }
+ 
+@@ -1568,6 +2033,14 @@ void BlancHwc2Device::onRegistryGlobal(struct wl_registry* registry, uint32_t id
+         mWlSeat = static_cast<struct wl_seat*>(
+             wl_registry_bind(registry, id, &wl_seat_interface, std::min<uint32_t>(version, 5)));
+         wl_seat_add_listener(mWlSeat, &kSeatListener, this);
++    } else if (strcmp(interface, wp_presentation_interface.name) == 0) {
++        mPresentation = static_cast<struct wp_presentation*>(
++            wl_registry_bind(registry, id, &wp_presentation_interface,
++                             std::min<uint32_t>(version, 1)));
++        wp_presentation_add_listener(mPresentation, &kPresentationListener, this);
++    } else if (strcmp(interface, wp_linux_drm_syncobj_manager_v1_interface.name) == 0) {
++        mSyncobjManager = static_cast<struct wp_linux_drm_syncobj_manager_v1*>(
++            wl_registry_bind(registry, id, &wp_linux_drm_syncobj_manager_v1_interface, 1));
+     }
+ }
+ 
+@@ -1617,6 +2090,11 @@ void BlancHwc2Device::onXdgSurfaceConfigure(size_t displayIdx, struct xdg_surfac
+ 
+ void BlancHwc2Device::onBufferRelease(CachedBuffer* buf) {
+     buf->busy = false;
++    if (buf->displayIdx < kNumDisplays) {
++        std::lock_guard<std::mutex> lock(mReleaseMutex);
++        mReleaseSeq[buf->displayIdx]++;
++        mReleaseCv.notify_all();
++    }
+     if (!buf->pendingDestroy || buf->displayIdx >= kNumDisplays) {
+         return;
+     }
+@@ -1630,6 +2108,59 @@ void BlancHwc2Device::onBufferRelease(CachedBuffer* buf) {
+     }
+ }
+ 
++void BlancHwc2Device::onPresentationClockId(uint32_t clkId) {
++    mPresentationClockId.store(clkId, std::memory_order_release);
++}
++
++void BlancHwc2Device::onPresentationPresented(PresentationFeedbackCtx* ctx, uint32_t tvSecHi,
++                                              uint32_t tvSecLo, uint32_t tvNsec,
++                                              uint32_t refreshNs, uint32_t flags) {
++    (void)flags;
++    if (!ctx || ctx->displayIdx >= kNumDisplays) return;
++    auto& dpy = mDisplays[ctx->displayIdx];
++
++    if (mPresentationClockId.load(std::memory_order_acquire) == CLOCK_MONOTONIC) {
++        const uint64_t sec =
++            (static_cast<uint64_t>(tvSecHi) << 32) | static_cast<uint64_t>(tvSecLo);
++        const int64_t presentedNs =
++            static_cast<int64_t>(sec) * 1000000000LL + static_cast<int64_t>(tvNsec);
++        if (presentedNs > 0) {
++            dpy.lastPresentAnchorNs.store(presentedNs, std::memory_order_release);
++            if (refreshNs >= 4000000u && refreshNs <= 33333333u) {
++                dpy.lastPresentRefreshNs.store(static_cast<int64_t>(refreshNs),
++                                               std::memory_order_release);
++            }
++            dpy.presentedCount.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++
++    if (ctx->feedback) {
++        wp_presentation_feedback_destroy(ctx->feedback);
++        ctx->feedback = nullptr;
++    }
++    for (auto it = dpy.pendingFeedbacks.begin(); it != dpy.pendingFeedbacks.end(); ++it) {
++        if (it->get() == ctx) {
++            dpy.pendingFeedbacks.erase(it);
++            break;
++        }
++    }
++}
++
++void BlancHwc2Device::onPresentationDiscarded(PresentationFeedbackCtx* ctx) {
++    if (!ctx || ctx->displayIdx >= kNumDisplays) return;
++    auto& dpy = mDisplays[ctx->displayIdx];
++    if (ctx->feedback) {
++        wp_presentation_feedback_destroy(ctx->feedback);
++        ctx->feedback = nullptr;
++    }
++    for (auto it = dpy.pendingFeedbacks.begin(); it != dpy.pendingFeedbacks.end(); ++it) {
++        if (it->get() == ctx) {
++            dpy.pendingFeedbacks.erase(it);
++            break;
++        }
++    }
++}
++
+ bool BlancHwc2Device::connectWaylandLocked() {
+     if (mWlDisplay) return true;
+ 
+@@ -1644,12 +2175,17 @@ bool BlancHwc2Device::connectWaylandLocked() {
+     wl_display_roundtrip(mWlDisplay);
+     wl_display_roundtrip(mWlDisplay);
+ 
++    mWaylandGen.fetch_add(1, std::memory_order_release);
+     createDisplaySurfacesLocked();
+     // Third roundtrip receives initial xdg_surface.configure for both pinned surfaces
+     wl_display_roundtrip(mWlDisplay);
+ 
+-    ALOGI("Connected to host Wayland display (dmabuf=%s, formats=%zu, dpy0_cfg=%d, dpy1_cfg=%d)",
++    ALOGI("Connected to host Wayland display (dmabuf=%s, formats=%zu, presentation=%s, "
++          "syncobj=%s, explicitSync=%s, dpy0_cfg=%d, dpy1_cfg=%d)",
+           mDmabuf ? "yes" : "no", mDmabufFormats.size(),
++          mPresentation ? "yes" : "no",
++          mSyncobjManager ? "yes" : "no",
++          mExplicitSyncActive.load(std::memory_order_acquire) ? "yes" : "no",
+           mDisplays[0].configured ? 1 : 0, mDisplays[1].configured ? 1 : 0);
+     return true;
+ }
+@@ -1657,6 +2193,10 @@ bool BlancHwc2Device::connectWaylandLocked() {
+ void BlancHwc2Device::createDisplaySurfacesLocked() {
+     if (!mWlCompositor || !mXdgWmBase) return;
+ 
++    const bool canExplicitSync =
++        (mSyncobjManager != nullptr && mDrmSyncobjSupported && mDmabuf != nullptr &&
++         mGrallocKind != GrallocKind::SHM);
++
+     for (size_t i = 0; i < kNumDisplays; i++) {
+         auto& dpy = mDisplays[i];
+         if (dpy.surface) continue;
+@@ -1666,6 +2206,24 @@ void BlancHwc2Device::createDisplaySurfacesLocked() {
+             ALOGE("Failed to create wl_surface for display %zu", i);
+             continue;
+         }
++        if (canExplicitSync) {
++            auto acqSyncobj = createSyncobj();
++            struct wp_linux_drm_syncobj_timeline_v1* acqTimeline =
++                acqSyncobj ? importSyncobjTimelineLocked(acqSyncobj->handle) : nullptr;
++            struct wp_linux_drm_syncobj_surface_v1* syncSurf =
++                acqTimeline ? wp_linux_drm_syncobj_manager_v1_get_surface(mSyncobjManager,
++                                                                          dpy.surface)
++                            : nullptr;
++            if (syncSurf && acqTimeline && acqSyncobj) {
++                dpy.acquireSyncobj = std::move(acqSyncobj);
++                dpy.acquireTimeline = acqTimeline;
++                dpy.acquirePoint = 0;
++                dpy.syncSurface = syncSurf;
++            } else {
++                if (syncSurf) wp_linux_drm_syncobj_surface_v1_destroy(syncSurf);
++                if (acqTimeline) wp_linux_drm_syncobj_timeline_v1_destroy(acqTimeline);
++            }
++        }
+         dpy.xdgSurface = xdg_wm_base_get_xdg_surface(mXdgWmBase, dpy.surface);
+         xdg_surface_add_listener(dpy.xdgSurface, &kXdgSurfaceListener, &gXdgCtx[i]);
+ 
+@@ -1678,6 +2236,9 @@ void BlancHwc2Device::createDisplaySurfacesLocked() {
+         // Initial empty commit triggers xdg_surface.configure from robot-wm
+         wl_surface_commit(dpy.surface);
+     }
++    mExplicitSyncActive.store(
++        mDisplays[0].syncSurface != nullptr || mDisplays[1].syncSurface != nullptr,
++        std::memory_order_release);
+     if (mWlDisplay) {
+         wl_display_flush(mWlDisplay);
+     }
+@@ -1685,6 +2246,17 @@ void BlancHwc2Device::createDisplaySurfacesLocked() {
+ 
+ void BlancHwc2Device::destroyBufferLocked(CachedBuffer* buf) {
+     if (!buf) return;
++    if (buf->displayIdx < kNumDisplays) {
++        auto& dpy = mDisplays[buf->displayIdx];
++        if (dpy.lastCommittedBuf == buf) dpy.lastCommittedBuf = nullptr;
++        if (dpy.prevCommittedBuf == buf) dpy.prevCommittedBuf = nullptr;
++    }
++    if (buf->releaseTimeline) {
++        wp_linux_drm_syncobj_timeline_v1_destroy(buf->releaseTimeline);
++        buf->releaseTimeline = nullptr;
++    }
++    buf->releaseSyncobj.reset();
++    buf->hasReleasePoint = false;
+     if (buf->wlBuffer) {
+         wl_buffer_destroy(buf->wlBuffer);
+         buf->wlBuffer = nullptr;
+@@ -1696,13 +2268,36 @@ void BlancHwc2Device::destroyBufferLocked(CachedBuffer* buf) {
+ }
+ 
+ void BlancHwc2Device::disconnectWaylandLocked() {
++    mWaylandGen.fetch_add(1, std::memory_order_release);
++    mExplicitSyncActive.store(false, std::memory_order_release);
++    mReleaseCv.notify_all();
+     cancelAllTouches();
+     for (size_t i = 0; i < kNumDisplays; i++) {
+         auto& dpy = mDisplays[i];
++        dpy.lastCommittedBuf = nullptr;
++        dpy.prevCommittedBuf = nullptr;
++        dpy.lastPresentAnchorNs.store(0, std::memory_order_release);
++        for (auto& fb : dpy.pendingFeedbacks) {
++            if (fb && fb->feedback) {
++                wp_presentation_feedback_destroy(fb->feedback);
++                fb->feedback = nullptr;
++            }
++        }
++        dpy.pendingFeedbacks.clear();
+         for (auto& b : dpy.buffers) {
+             destroyBufferLocked(b.get());
+         }
+         dpy.buffers.clear();
++        if (dpy.syncSurface) {
++            wp_linux_drm_syncobj_surface_v1_destroy(dpy.syncSurface);
++            dpy.syncSurface = nullptr;
++        }
++        if (dpy.acquireTimeline) {
++            wp_linux_drm_syncobj_timeline_v1_destroy(dpy.acquireTimeline);
++            dpy.acquireTimeline = nullptr;
++        }
++        dpy.acquireSyncobj.reset();
++        dpy.acquirePoint = 0;
+         if (dpy.xdgToplevel) {
+             xdg_toplevel_destroy(dpy.xdgToplevel);
+             dpy.xdgToplevel = nullptr;
+@@ -1722,6 +2317,11 @@ void BlancHwc2Device::disconnectWaylandLocked() {
+     if (mWlKeyboard) { wl_keyboard_destroy(mWlKeyboard); mWlKeyboard = nullptr; }
+     if (mWlPointer) { wl_pointer_destroy(mWlPointer); mWlPointer = nullptr; }
+     if (mWlSeat) { wl_seat_destroy(mWlSeat); mWlSeat = nullptr; }
++    if (mPresentation) { wp_presentation_destroy(mPresentation); mPresentation = nullptr; }
++    if (mSyncobjManager) {
++        wp_linux_drm_syncobj_manager_v1_destroy(mSyncobjManager);
++        mSyncobjManager = nullptr;
++    }
+     if (mDmabuf) { zwp_linux_dmabuf_v1_destroy(mDmabuf); mDmabuf = nullptr; }
+     if (mXdgWmBase) { xdg_wm_base_destroy(mXdgWmBase); mXdgWmBase = nullptr; }
+     if (mWlShm) { wl_shm_destroy(mWlShm); mWlShm = nullptr; }
+@@ -1853,18 +2453,42 @@ CachedBuffer* BlancHwc2Device::getOrCreateBufferLocked(size_t displayIdx, buffer
+         return nullptr;
+     }
+ 
++    // Per linux-drm-syncobj-v1 spec: allocate a dedicated release timeline per buffer so
++    // out-of-order compositor releases cannot prematurely signal another buffer's release point.
++    if (dpy.syncSurface && !entry->isShm) {
++        auto relSyncobj = createSyncobj();
++        struct wp_linux_drm_syncobj_timeline_v1* relTimeline =
++            relSyncobj ? importSyncobjTimelineLocked(relSyncobj->handle) : nullptr;
++        if (relSyncobj && relTimeline) {
++            entry->releaseSyncobj = std::move(relSyncobj);
++            entry->releaseTimeline = relTimeline;
++            entry->releasePoint = 0;
++            entry->hasReleasePoint = false;
++        } else {
++            if (relTimeline) wp_linux_drm_syncobj_timeline_v1_destroy(relTimeline);
++        }
++    }
++
+     CachedBuffer* raw = entry.get();
+     wl_buffer_add_listener(entry->wlBuffer, &kBufferListener, raw);
+     dpy.buffers.push_front(std::move(entry));
+ 
+-    // Bound cache size cleanly without destroying in-flight buffers
++    // Bound cache size cleanly without destroying in-flight buffers.
++    // Under explicit syncobj, wl_buffer.release delivery is undefined per spec, so poll the
++    // buffer's release timeline point before treating it as busy.
+     while (dpy.buffers.size() > kMaxCachedBuffersPerDisplay) {
+         auto last = std::prev(dpy.buffers.end());
+-        if (!(*last)->busy) {
+-            destroyBufferLocked(last->get());
++        CachedBuffer* victim = last->get();
++        if (victim->hasReleasePoint && victim->releaseSyncobj &&
++            waitTimelinePoint(victim->releaseSyncobj->handle, victim->releasePoint, 0) == 0) {
++            victim->busy = false;
++            victim->hasReleasePoint = false;
++        }
++        if (!victim->busy) {
++            destroyBufferLocked(victim);
+             dpy.buffers.erase(last);
+         } else {
+-            (*last)->pendingDestroy = true;
++            victim->pendingDestroy = true;
+             break;
+         }
+     }
+@@ -1918,12 +2542,42 @@ void BlancHwc2Device::waylandThreadLoop() {
+     }
+ }
+ 
+-// --- 120Hz VSYNC thread ---
++// --- 120Hz TE-phase-locked VSYNC thread (wp_presentation anchored) ---
+ 
+ void BlancHwc2Device::vsyncThreadLoop() {
+     setpriority(PRIO_PROCESS, 0, HAL_PRIORITY_URGENT_DISPLAY);
+ 
+-    int64_t nextTickNs = monotonicTimeNs() + kRefreshPeriodNs;
++    constexpr int64_t kAnchorFreshMaxNs = 5000000000LL;  // 5 seconds
++    constexpr int64_t kCoalesceWindowNs = 250000LL;      // 0.25 ms
++    std::array<int64_t, kNumDisplays> lastFiredNs = {0, 0};
++
++    auto computeNextTick = [](int64_t nowNs, int64_t lastFired, int64_t anchor,
++                              int64_t period) -> int64_t {
++        int64_t candidate;
++        if (anchor > 0 && std::llabs(nowNs - anchor) < kAnchorFreshMaxNs) {
++            // Phase-lock to real DRM/DPU TE presentation timestamp from wp_presentation.
++            if (nowNs >= anchor) {
++                int64_t k = (nowNs - anchor) / period + 1;
++                candidate = anchor + k * period;
++            } else {
++                int64_t k = (anchor - nowNs) / period;
++                candidate = anchor - k * period;
++                if (candidate <= nowNs) candidate += period;
++            }
++        } else {
++            // Smooth free-running fallback when display is off or before first presentation.
++            candidate = (lastFired > 0) ? (lastFired + period) : (nowNs + period);
++            if (candidate <= nowNs) {
++                int64_t k = (nowNs - candidate) / period + 1;
++                candidate += k * period;
++            }
++        }
++        // Prevent double-firing (< 0.5 * period) during initial lock-in or fold switch.
++        if (lastFired > 0 && candidate < lastFired + period / 2) {
++            candidate += period;
++        }
++        return candidate;
++    };
+ 
+     while (!mStopping.load()) {
+         bool anyEnabled = false;
+@@ -1942,18 +2596,34 @@ void BlancHwc2Device::vsyncThreadLoop() {
+         }
+         if (!anyEnabled) continue;
+ 
+-        int64_t nowNs = monotonicTimeNs();
+-        if (nextTickNs < nowNs) {
+-            nextTickNs = nowNs + kRefreshPeriodNs;
++        const int64_t nowBeforeSleep = monotonicTimeNs();
++        std::array<int64_t, kNumDisplays> targetNs = {0, 0};
++        int64_t earliestNs = INT64_MAX;
++        for (size_t i = 0; i < kNumDisplays; i++) {
++            if (!enabled[i]) continue;
++            int64_t anchor = mDisplays[i].lastPresentAnchorNs.load(std::memory_order_acquire);
++            targetNs[i] = computeNextTick(nowBeforeSleep, lastFiredNs[i], anchor, kRefreshPeriodNs);
++            if (targetNs[i] < earliestNs) {
++                earliestNs = targetNs[i];
++            }
+         }
++        if (earliestNs == INT64_MAX) continue;
++
+         struct timespec ts {};
+-        ts.tv_sec = nextTickNs / 1000000000LL;
+-        ts.tv_nsec = nextTickNs % 1000000000LL;
++        ts.tv_sec = earliestNs / 1000000000LL;
++        ts.tv_nsec = earliestNs % 1000000000LL;
+         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+         if (mStopping.load()) break;
+ 
+-        int64_t firedNs = monotonicTimeNs();
+-        nextTickNs += kRefreshPeriodNs;
++        // Re-check vsyncEnabled after sleep so we never deliver a stray VSYNC after disable.
++        {
++            std::lock_guard<std::mutex> lock(mVsyncMutex);
++            for (size_t i = 0; i < kNumDisplays; i++) {
++                enabled[i] = enabled[i] && mDisplays[i].vsyncEnabled;
++            }
++        }
++
++        const int64_t nowAfterSleep = monotonicTimeNs();
+ 
+         HWC2_PFN_VSYNC_2_4 vsync24Fn = nullptr;
+         hwc2_callback_data_t vsync24Data = nullptr;
+@@ -1969,6 +2639,16 @@ void BlancHwc2Device::vsyncThreadLoop() {
+ 
+         for (size_t i = 0; i < kNumDisplays; i++) {
+             if (!enabled[i]) continue;
++            if (targetNs[i] > nowAfterSleep + kCoalesceWindowNs) continue;
++
++            // Clamp <= nowAfterSleep (exact TE phase without scheduler wake-up jitter) and
++            // guarantee strict monotonicity.
++            int64_t firedNs = std::min(targetNs[i], nowAfterSleep);
++            if (lastFiredNs[i] > 0 && firedNs <= lastFiredNs[i]) {
++                firedNs = lastFiredNs[i] + 1;
++            }
++            lastFiredNs[i] = firedNs;
++
+             if (vsync24Fn) {
+                 vsync24Fn(vsync24Data, static_cast<hwc2_display_t>(i), firedNs, kRefreshPeriodNs);
+             } else if (vsyncFn) {
+diff --git a/hwcomposer_blanc/BlancHwc2.h b/hwcomposer_blanc/BlancHwc2.h
+index 46dd959..a5fd750 100644
+--- a/hwcomposer_blanc/BlancHwc2.h
++++ b/hwcomposer_blanc/BlancHwc2.h
+@@ -26,6 +26,11 @@ struct xdg_wm_base;
+ struct xdg_surface;
+ struct xdg_toplevel;
+ struct zwp_linux_dmabuf_v1;
++struct wp_presentation;
++struct wp_presentation_feedback;
++struct wp_linux_drm_syncobj_manager_v1;
++struct wp_linux_drm_syncobj_surface_v1;
++struct wp_linux_drm_syncobj_timeline_v1;
+ 
+ namespace android::blanc {
+ 
+@@ -58,6 +63,23 @@ struct BlancDisplaySpec {
+     const char* touchPipePath;
+ };
+ 
++struct SyncobjHolder {
++    int drmFd = -1;
++    uint32_t handle = 0;
++
++    SyncobjHolder(int fd, uint32_t h) : drmFd(fd), handle(h) {}
++    ~SyncobjHolder();
++    SyncobjHolder(const SyncobjHolder&) = delete;
++    SyncobjHolder& operator=(const SyncobjHolder&) = delete;
++};
++
++struct PresentationFeedbackCtx {
++    class BlancHwc2Device* dev = nullptr;
++    size_t displayIdx = 0;
++    uint64_t generation = 0;
++    struct wp_presentation_feedback* feedback = nullptr;
++};
++
+ struct CachedBuffer {
+     buffer_handle_t handle = nullptr;
+     uint32_t grallocId = 0;
+@@ -69,6 +91,10 @@ struct CachedBuffer {
+     size_t shmSize = 0;
+     bool busy = false;
+     bool pendingDestroy = false;
++    std::shared_ptr<SyncobjHolder> releaseSyncobj;
++    struct wp_linux_drm_syncobj_timeline_v1* releaseTimeline = nullptr;
++    uint64_t releasePoint = 0;
++    bool hasReleasePoint = false;
+     class BlancHwc2Device* owner = nullptr;
+     size_t displayIdx = 0;
+ };
+@@ -93,10 +119,23 @@ struct DisplayState {
+     struct wl_surface* surface = nullptr;
+     struct xdg_surface* xdgSurface = nullptr;
+     struct xdg_toplevel* xdgToplevel = nullptr;
++    struct wp_linux_drm_syncobj_surface_v1* syncSurface = nullptr;
++    std::shared_ptr<SyncobjHolder> acquireSyncobj;
++    struct wp_linux_drm_syncobj_timeline_v1* acquireTimeline = nullptr;
++    uint64_t acquirePoint = 0;
+     bool configured = false;
+ 
+-    // Buffer cache (guarded by mWaylandMutex)
++    // Buffer cache & in-flight ring history (guarded by mWaylandMutex)
+     std::list<std::unique_ptr<CachedBuffer>> buffers;
++    CachedBuffer* lastCommittedBuf = nullptr;
++    CachedBuffer* prevCommittedBuf = nullptr;
++    std::list<std::unique_ptr<PresentationFeedbackCtx>> pendingFeedbacks;
++
++    // Real DRM/DPU presentation timestamps from wp_presentation (lock-free for vsyncThreadLoop)
++    std::atomic<int64_t> lastPresentAnchorNs{0};
++    std::atomic<int64_t> lastPresentRefreshNs{kRefreshPeriodNs};
++    std::atomic<uint64_t> presentedCount{0};
++    std::atomic<bool> resetHistoryOnWake{false};
+ 
+     // HWC2 state (guarded by mStateMutex)
+     int32_t powerMode = HWC2_POWER_MODE_OFF;
+@@ -209,6 +248,10 @@ class BlancHwc2Device {
+     void onSeatCapabilities(uint32_t caps);
+     void onXdgSurfaceConfigure(size_t displayIdx, struct xdg_surface* xdgSurface, uint32_t serial);
+     void onBufferRelease(CachedBuffer* buf);
++    void onPresentationClockId(uint32_t clkId);
++    void onPresentationPresented(PresentationFeedbackCtx* ctx, uint32_t tvSecHi, uint32_t tvSecLo,
++                                 uint32_t tvNsec, uint32_t refreshNs, uint32_t flags);
++    void onPresentationDiscarded(PresentationFeedbackCtx* ctx);
+ 
+     // Input callbacks (invoked on Wayland thread)
+     void onTouchDown(uint32_t timeMs, struct wl_surface* surface, int32_t id, wl_fixed_t xw,
+@@ -227,6 +270,21 @@ class BlancHwc2Device {
+     bool isValidDisplay(hwc2_display_t display) const { return display < kNumDisplays; }
+     void initDisplaySpecs();
+ 
++    // DRM syncobj & sync_file helpers
++    void initDrmSyncobj();
++    void closeDrmSyncobj();
++    std::shared_ptr<SyncobjHolder> createSyncobj();
++    struct wp_linux_drm_syncobj_timeline_v1* importSyncobjTimelineLocked(uint32_t handle);
++    bool importSyncFileToTimeline(uint32_t handle, uint64_t point, int syncFileFd);
++    bool signalTimelinePoint(uint32_t handle, uint64_t point);
++    int waitTimelinePoint(uint32_t handle, uint64_t point, int64_t timeoutNs);
++    int exportCurrentTimeSyncFile();
++    int exportDmabufSyncFile(buffer_handle_t handle);
++    void waitForBufferRelease(size_t displayIdx, uint64_t wlGen,
++                              const std::shared_ptr<SyncobjHolder>& releaseSyncobj,
++                              uint64_t releasePoint, bool useExplicitSync,
++                              uint64_t releaseSeqSnapshot);
++
+     // Wayland lifecycle
+     bool connectWaylandLocked();
+     void disconnectWaylandLocked();
+@@ -292,6 +350,12 @@ class BlancHwc2Device {
+     std::condition_variable mVsyncCv;
+     std::thread mVsyncThread;
+ 
++    // DRM render node for explicit syncobj & signaled sync_file export
++    int mDrmFd = -1;
++    bool mDrmSyncobjSupported = false;
++    std::mutex mSyncFileExportMutex;
++    uint32_t mSignaledSyncobj = 0;
++
+     // Wayland state
+     std::mutex mWaylandMutex;
+     struct wl_display* mWlDisplay = nullptr;
+@@ -304,10 +368,20 @@ class BlancHwc2Device {
+     struct wl_pointer* mWlPointer = nullptr;
+     struct xdg_wm_base* mXdgWmBase = nullptr;
+     struct zwp_linux_dmabuf_v1* mDmabuf = nullptr;
++    struct wp_presentation* mPresentation = nullptr;
++    struct wp_linux_drm_syncobj_manager_v1* mSyncobjManager = nullptr;
++    std::atomic<uint32_t> mPresentationClockId{CLOCK_MONOTONIC};
++    std::atomic<uint64_t> mWaylandGen{0};
++    std::atomic<bool> mExplicitSyncActive{false};
+     std::unordered_set<uint32_t> mDmabufFormats;
+     std::unordered_map<uint32_t, std::vector<uint64_t>> mDmabufModifiers;
+     std::thread mWaylandThread;
+ 
++    // Leaf mutex for fallback wl_buffer.release waiting (never acquire mWaylandMutex under this)
++    std::mutex mReleaseMutex;
++    std::condition_variable mReleaseCv;
++    std::array<uint64_t, kNumDisplays> mReleaseSeq{};
++
+     // Control socket state
+     std::mutex mControlMutex;
+     int mControlFd = -1;
+diff --git a/hwcomposer_blanc/linux-drm-syncobj-v1-client-protocol.h b/hwcomposer_blanc/linux-drm-syncobj-v1-client-protocol.h
+new file mode 100644
+index 0000000..13eccfa
+--- /dev/null
++++ b/hwcomposer_blanc/linux-drm-syncobj-v1-client-protocol.h
+@@ -0,0 +1,519 @@
++/* Generated by wayland-scanner 1.26.0 */
++
++#ifndef LINUX_DRM_SYNCOBJ_V1_CLIENT_PROTOCOL_H
++#define LINUX_DRM_SYNCOBJ_V1_CLIENT_PROTOCOL_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include "wayland-client.h"
++
++#ifdef  __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @page page_linux_drm_syncobj_v1 The linux_drm_syncobj_v1 protocol
++ * protocol for providing explicit synchronization
++ *
++ * @section page_desc_linux_drm_syncobj_v1 Description
++ *
++ * This protocol allows clients to request explicit synchronization for
++ * buffers. It is tied to the Linux DRM synchronization object framework.
++ *
++ * Synchronization refers to co-ordination of pipelined operations performed
++ * on buffers. Most GPU clients will schedule an asynchronous operation to
++ * render to the buffer, then immediately send the buffer to the compositor
++ * to be attached to a surface.
++ *
++ * With implicit synchronization, ensuring that the rendering operation is
++ * complete before the compositor displays the buffer is an implementation
++ * detail handled by either the kernel or userspace graphics driver.
++ *
++ * By contrast, with explicit synchronization, DRM synchronization object
++ * timeline points mark when the asynchronous operations are complete. When
++ * submitting a buffer, the client provides a timeline point which will be
++ * waited on before the compositor accesses the buffer, and another timeline
++ * point that the compositor will signal when it no longer needs to access the
++ * buffer contents for the purposes of the surface commit.
++ *
++ * Linux DRM synchronization objects are documented at:
++ * https://dri.freedesktop.org/docs/drm/gpu/drm-mm.html#drm-sync-objects
++ *
++ * Warning! The protocol described in this file is currently in the testing
++ * phase. Backward compatible changes may be added together with the
++ * corresponding interface version bump. Backward incompatible changes can
++ * only be done by creating a new major version of the extension.
++ *
++ * @section page_ifaces_linux_drm_syncobj_v1 Interfaces
++ * - @subpage page_iface_wp_linux_drm_syncobj_manager_v1 - global for providing explicit synchronization
++ * - @subpage page_iface_wp_linux_drm_syncobj_timeline_v1 - synchronization object timeline
++ * - @subpage page_iface_wp_linux_drm_syncobj_surface_v1 - per-surface explicit synchronization
++ * @section page_copyright_linux_drm_syncobj_v1 Copyright
++ * <pre>
++ *
++ * Copyright 2016 The Chromium Authors.
++ * Copyright 2017 Intel Corporation
++ * Copyright 2018 Collabora, Ltd
++ * Copyright 2021 Simon Ser
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ * </pre>
++ */
++struct wl_surface;
++struct wp_linux_drm_syncobj_manager_v1;
++struct wp_linux_drm_syncobj_surface_v1;
++struct wp_linux_drm_syncobj_timeline_v1;
++
++#ifndef WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_INTERFACE
++#define WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_INTERFACE
++/**
++ * @page page_iface_wp_linux_drm_syncobj_manager_v1 wp_linux_drm_syncobj_manager_v1
++ * @section page_iface_wp_linux_drm_syncobj_manager_v1_desc Description
++ *
++ * This global is a factory interface, allowing clients to request
++ * explicit synchronization for buffers on a per-surface basis.
++ *
++ * See wp_linux_drm_syncobj_surface_v1 for more information.
++ * @section page_iface_wp_linux_drm_syncobj_manager_v1_api API
++ * See @ref iface_wp_linux_drm_syncobj_manager_v1.
++ */
++/**
++ * @defgroup iface_wp_linux_drm_syncobj_manager_v1 The wp_linux_drm_syncobj_manager_v1 interface
++ *
++ * This global is a factory interface, allowing clients to request
++ * explicit synchronization for buffers on a per-surface basis.
++ *
++ * See wp_linux_drm_syncobj_surface_v1 for more information.
++ */
++extern const struct wl_interface wp_linux_drm_syncobj_manager_v1_interface;
++#endif
++#ifndef WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_INTERFACE
++#define WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_INTERFACE
++/**
++ * @page page_iface_wp_linux_drm_syncobj_timeline_v1 wp_linux_drm_syncobj_timeline_v1
++ * @section page_iface_wp_linux_drm_syncobj_timeline_v1_desc Description
++ *
++ * This object represents an explicit synchronization object timeline
++ * imported by the client to the compositor.
++ * @section page_iface_wp_linux_drm_syncobj_timeline_v1_api API
++ * See @ref iface_wp_linux_drm_syncobj_timeline_v1.
++ */
++/**
++ * @defgroup iface_wp_linux_drm_syncobj_timeline_v1 The wp_linux_drm_syncobj_timeline_v1 interface
++ *
++ * This object represents an explicit synchronization object timeline
++ * imported by the client to the compositor.
++ */
++extern const struct wl_interface wp_linux_drm_syncobj_timeline_v1_interface;
++#endif
++#ifndef WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_INTERFACE
++#define WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_INTERFACE
++/**
++ * @page page_iface_wp_linux_drm_syncobj_surface_v1 wp_linux_drm_syncobj_surface_v1
++ * @section page_iface_wp_linux_drm_syncobj_surface_v1_desc Description
++ *
++ * This object is an add-on interface for wl_surface to enable explicit
++ * synchronization.
++ *
++ * Each surface can be associated with only one object of this interface at
++ * any time.
++ *
++ * Explicit synchronization is guaranteed to be supported for buffers
++ * created with any version of the linux-dmabuf protocol. Compositors are
++ * free to support explicit synchronization for additional buffer types.
++ * If at surface commit time the attached buffer does not support explicit
++ * synchronization, an unsupported_buffer error is raised.
++ *
++ * As long as the wp_linux_drm_syncobj_surface_v1 object is alive, the
++ * compositor may ignore implicit synchronization for buffers attached and
++ * committed to the wl_surface. The delivery of wl_buffer.release events
++ * for buffers attached to the surface becomes undefined.
++ *
++ * Clients must set both acquire and release points if and only if a
++ * non-null buffer is attached in the same surface commit. See the
++ * no_buffer, no_acquire_point and no_release_point protocol errors.
++ *
++ * If at surface commit time the acquire and release DRM syncobj timelines
++ * are identical, the acquire point value must be strictly less than the
++ * release point value, or else the conflicting_points protocol error is
++ * raised.
++ * @section page_iface_wp_linux_drm_syncobj_surface_v1_api API
++ * See @ref iface_wp_linux_drm_syncobj_surface_v1.
++ */
++/**
++ * @defgroup iface_wp_linux_drm_syncobj_surface_v1 The wp_linux_drm_syncobj_surface_v1 interface
++ *
++ * This object is an add-on interface for wl_surface to enable explicit
++ * synchronization.
++ *
++ * Each surface can be associated with only one object of this interface at
++ * any time.
++ *
++ * Explicit synchronization is guaranteed to be supported for buffers
++ * created with any version of the linux-dmabuf protocol. Compositors are
++ * free to support explicit synchronization for additional buffer types.
++ * If at surface commit time the attached buffer does not support explicit
++ * synchronization, an unsupported_buffer error is raised.
++ *
++ * As long as the wp_linux_drm_syncobj_surface_v1 object is alive, the
++ * compositor may ignore implicit synchronization for buffers attached and
++ * committed to the wl_surface. The delivery of wl_buffer.release events
++ * for buffers attached to the surface becomes undefined.
++ *
++ * Clients must set both acquire and release points if and only if a
++ * non-null buffer is attached in the same surface commit. See the
++ * no_buffer, no_acquire_point and no_release_point protocol errors.
++ *
++ * If at surface commit time the acquire and release DRM syncobj timelines
++ * are identical, the acquire point value must be strictly less than the
++ * release point value, or else the conflicting_points protocol error is
++ * raised.
++ */
++extern const struct wl_interface wp_linux_drm_syncobj_surface_v1_interface;
++#endif
++
++#ifndef WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_ENUM
++#define WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_ENUM
++enum wp_linux_drm_syncobj_manager_v1_error {
++	/**
++	 * the surface already has a synchronization object associated
++	 */
++	WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_SURFACE_EXISTS = 0,
++	/**
++	 * the timeline object could not be imported
++	 */
++	WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_INVALID_TIMELINE = 1,
++};
++#endif /* WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_ENUM */
++
++#define WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_DESTROY 0
++#define WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_GET_SURFACE 1
++#define WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE 2
++
++
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_manager_v1
++ */
++#define WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_DESTROY_SINCE_VERSION 1
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_manager_v1
++ */
++#define WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_GET_SURFACE_SINCE_VERSION 1
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_manager_v1
++ */
++#define WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE_SINCE_VERSION 1
++
++/** @ingroup iface_wp_linux_drm_syncobj_manager_v1 */
++static inline void
++wp_linux_drm_syncobj_manager_v1_set_user_data(struct wp_linux_drm_syncobj_manager_v1 *wp_linux_drm_syncobj_manager_v1, void *user_data)
++{
++	wl_proxy_set_user_data((struct wl_proxy *) wp_linux_drm_syncobj_manager_v1, user_data);
++}
++
++/** @ingroup iface_wp_linux_drm_syncobj_manager_v1 */
++static inline void *
++wp_linux_drm_syncobj_manager_v1_get_user_data(struct wp_linux_drm_syncobj_manager_v1 *wp_linux_drm_syncobj_manager_v1)
++{
++	return wl_proxy_get_user_data((struct wl_proxy *) wp_linux_drm_syncobj_manager_v1);
++}
++
++static inline uint32_t
++wp_linux_drm_syncobj_manager_v1_get_version(struct wp_linux_drm_syncobj_manager_v1 *wp_linux_drm_syncobj_manager_v1)
++{
++	return wl_proxy_get_version((struct wl_proxy *) wp_linux_drm_syncobj_manager_v1);
++}
++
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_manager_v1
++ *
++ * Destroy this explicit synchronization factory object. Other objects
++ * shall not be affected by this request.
++ */
++static inline void
++wp_linux_drm_syncobj_manager_v1_destroy(struct wp_linux_drm_syncobj_manager_v1 *wp_linux_drm_syncobj_manager_v1)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) wp_linux_drm_syncobj_manager_v1,
++			 WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_DESTROY, NULL, wl_proxy_get_version((struct wl_proxy *) wp_linux_drm_syncobj_manager_v1), WL_MARSHAL_FLAG_DESTROY);
++}
++
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_manager_v1
++ *
++ * Instantiate an interface extension for the given wl_surface to provide
++ * explicit synchronization.
++ *
++ * If the given wl_surface already has an explicit synchronization object
++ * associated, the surface_exists protocol error is raised.
++ *
++ * Graphics APIs, like EGL or Vulkan, that manage the buffer queue and
++ * commits of a wl_surface themselves, are likely to be using this
++ * extension internally. If a client is using such an API for a
++ * wl_surface, it should not directly use this extension on that surface,
++ * to avoid raising a surface_exists protocol error.
++ */
++static inline struct wp_linux_drm_syncobj_surface_v1 *
++wp_linux_drm_syncobj_manager_v1_get_surface(struct wp_linux_drm_syncobj_manager_v1 *wp_linux_drm_syncobj_manager_v1, struct wl_surface *surface)
++{
++	struct wl_proxy *id;
++
++	id = wl_proxy_marshal_flags((struct wl_proxy *) wp_linux_drm_syncobj_manager_v1,
++			 WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_GET_SURFACE, &wp_linux_drm_syncobj_surface_v1_interface, wl_proxy_get_version((struct wl_proxy *) wp_linux_drm_syncobj_manager_v1), 0, NULL, surface);
++
++	return (struct wp_linux_drm_syncobj_surface_v1 *) id;
++}
++
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_manager_v1
++ *
++ * Import a DRM synchronization object timeline.
++ *
++ * If the FD cannot be imported, the invalid_timeline error is raised.
++ */
++static inline struct wp_linux_drm_syncobj_timeline_v1 *
++wp_linux_drm_syncobj_manager_v1_import_timeline(struct wp_linux_drm_syncobj_manager_v1 *wp_linux_drm_syncobj_manager_v1, int32_t fd)
++{
++	struct wl_proxy *id;
++
++	id = wl_proxy_marshal_flags((struct wl_proxy *) wp_linux_drm_syncobj_manager_v1,
++			 WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE, &wp_linux_drm_syncobj_timeline_v1_interface, wl_proxy_get_version((struct wl_proxy *) wp_linux_drm_syncobj_manager_v1), 0, NULL, fd);
++
++	return (struct wp_linux_drm_syncobj_timeline_v1 *) id;
++}
++
++#define WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_DESTROY 0
++
++
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_timeline_v1
++ */
++#define WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_DESTROY_SINCE_VERSION 1
++
++/** @ingroup iface_wp_linux_drm_syncobj_timeline_v1 */
++static inline void
++wp_linux_drm_syncobj_timeline_v1_set_user_data(struct wp_linux_drm_syncobj_timeline_v1 *wp_linux_drm_syncobj_timeline_v1, void *user_data)
++{
++	wl_proxy_set_user_data((struct wl_proxy *) wp_linux_drm_syncobj_timeline_v1, user_data);
++}
++
++/** @ingroup iface_wp_linux_drm_syncobj_timeline_v1 */
++static inline void *
++wp_linux_drm_syncobj_timeline_v1_get_user_data(struct wp_linux_drm_syncobj_timeline_v1 *wp_linux_drm_syncobj_timeline_v1)
++{
++	return wl_proxy_get_user_data((struct wl_proxy *) wp_linux_drm_syncobj_timeline_v1);
++}
++
++static inline uint32_t
++wp_linux_drm_syncobj_timeline_v1_get_version(struct wp_linux_drm_syncobj_timeline_v1 *wp_linux_drm_syncobj_timeline_v1)
++{
++	return wl_proxy_get_version((struct wl_proxy *) wp_linux_drm_syncobj_timeline_v1);
++}
++
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_timeline_v1
++ *
++ * Destroy the synchronization object timeline. Other objects are not
++ * affected by this request, in particular timeline points set by
++ * set_acquire_point and set_release_point are not unset.
++ */
++static inline void
++wp_linux_drm_syncobj_timeline_v1_destroy(struct wp_linux_drm_syncobj_timeline_v1 *wp_linux_drm_syncobj_timeline_v1)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) wp_linux_drm_syncobj_timeline_v1,
++			 WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_DESTROY, NULL, wl_proxy_get_version((struct wl_proxy *) wp_linux_drm_syncobj_timeline_v1), WL_MARSHAL_FLAG_DESTROY);
++}
++
++#ifndef WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_ENUM
++#define WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_ENUM
++enum wp_linux_drm_syncobj_surface_v1_error {
++	/**
++	 * the associated wl_surface was destroyed
++	 */
++	WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_SURFACE = 1,
++	/**
++	 * the buffer does not support explicit synchronization
++	 */
++	WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_UNSUPPORTED_BUFFER = 2,
++	/**
++	 * no buffer was attached
++	 */
++	WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_BUFFER = 3,
++	/**
++	 * no acquire timeline point was set
++	 */
++	WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_ACQUIRE_POINT = 4,
++	/**
++	 * no release timeline point was set
++	 */
++	WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_NO_RELEASE_POINT = 5,
++	/**
++	 * acquire and release timeline points are in conflict
++	 */
++	WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_CONFLICTING_POINTS = 6,
++};
++#endif /* WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_ERROR_ENUM */
++
++#define WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_DESTROY 0
++#define WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_ACQUIRE_POINT 1
++#define WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_RELEASE_POINT 2
++
++
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_surface_v1
++ */
++#define WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_DESTROY_SINCE_VERSION 1
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_surface_v1
++ */
++#define WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_ACQUIRE_POINT_SINCE_VERSION 1
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_surface_v1
++ */
++#define WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_RELEASE_POINT_SINCE_VERSION 1
++
++/** @ingroup iface_wp_linux_drm_syncobj_surface_v1 */
++static inline void
++wp_linux_drm_syncobj_surface_v1_set_user_data(struct wp_linux_drm_syncobj_surface_v1 *wp_linux_drm_syncobj_surface_v1, void *user_data)
++{
++	wl_proxy_set_user_data((struct wl_proxy *) wp_linux_drm_syncobj_surface_v1, user_data);
++}
++
++/** @ingroup iface_wp_linux_drm_syncobj_surface_v1 */
++static inline void *
++wp_linux_drm_syncobj_surface_v1_get_user_data(struct wp_linux_drm_syncobj_surface_v1 *wp_linux_drm_syncobj_surface_v1)
++{
++	return wl_proxy_get_user_data((struct wl_proxy *) wp_linux_drm_syncobj_surface_v1);
++}
++
++static inline uint32_t
++wp_linux_drm_syncobj_surface_v1_get_version(struct wp_linux_drm_syncobj_surface_v1 *wp_linux_drm_syncobj_surface_v1)
++{
++	return wl_proxy_get_version((struct wl_proxy *) wp_linux_drm_syncobj_surface_v1);
++}
++
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_surface_v1
++ *
++ * Destroy this surface synchronization object.
++ *
++ * Any timeline point set by this object with set_acquire_point or
++ * set_release_point since the last commit may be discarded by the
++ * compositor. Any timeline point set by this object before the last
++ * commit will not be affected.
++ */
++static inline void
++wp_linux_drm_syncobj_surface_v1_destroy(struct wp_linux_drm_syncobj_surface_v1 *wp_linux_drm_syncobj_surface_v1)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) wp_linux_drm_syncobj_surface_v1,
++			 WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_DESTROY, NULL, wl_proxy_get_version((struct wl_proxy *) wp_linux_drm_syncobj_surface_v1), WL_MARSHAL_FLAG_DESTROY);
++}
++
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_surface_v1
++ *
++ * Set the timeline point that must be signalled before the compositor may
++ * sample from the buffer attached with wl_surface.attach.
++ *
++ * The 64-bit unsigned value combined from point_hi and point_lo is the
++ * point value.
++ *
++ * The acquire point is double-buffered state, and will be applied on the
++ * next wl_surface.commit request for the associated surface. Thus, it
++ * applies only to the buffer that is attached to the surface at commit
++ * time.
++ *
++ * If an acquire point has already been attached during the same commit
++ * cycle, the new point replaces the old one.
++ *
++ * If the associated wl_surface was destroyed, a no_surface error is
++ * raised.
++ *
++ * If at surface commit time there is a pending acquire timeline point set
++ * but no pending buffer attached, a no_buffer error is raised. If at
++ * surface commit time there is a pending buffer attached but no pending
++ * acquire timeline point set, the no_acquire_point protocol error is
++ * raised.
++ */
++static inline void
++wp_linux_drm_syncobj_surface_v1_set_acquire_point(struct wp_linux_drm_syncobj_surface_v1 *wp_linux_drm_syncobj_surface_v1, struct wp_linux_drm_syncobj_timeline_v1 *timeline, uint32_t point_hi, uint32_t point_lo)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) wp_linux_drm_syncobj_surface_v1,
++			 WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_ACQUIRE_POINT, NULL, wl_proxy_get_version((struct wl_proxy *) wp_linux_drm_syncobj_surface_v1), 0, timeline, point_hi, point_lo);
++}
++
++/**
++ * @ingroup iface_wp_linux_drm_syncobj_surface_v1
++ *
++ * Set the timeline point that must be signalled by the compositor when it
++ * has finished its usage of the buffer attached with wl_surface.attach
++ * for the relevant commit.
++ *
++ * Once the timeline point is signaled, and assuming the associated buffer
++ * is not pending release from other wl_surface.commit requests, no
++ * additional explicit or implicit synchronization with the compositor is
++ * required to safely re-use the buffer.
++ *
++ * Note that clients cannot rely on the release point being always
++ * signaled after the acquire point: compositors may release buffers
++ * without ever reading from them. In addition, the compositor may use
++ * different presentation paths for different commits, which may have
++ * different release behavior. As a result, the compositor may signal the
++ * release points in a different order than the client committed them.
++ *
++ * Because signaling a timeline point also signals every previous point,
++ * it is generally not safe to use the same timeline object for the
++ * release points of multiple buffers. The out-of-order signaling
++ * described above may lead to a release point being signaled before the
++ * compositor has finished reading. To avoid this, it is strongly
++ * recommended that each buffer should use a separate timeline for its
++ * release points.
++ *
++ * The 64-bit unsigned value combined from point_hi and point_lo is the
++ * point value.
++ *
++ * The release point is double-buffered state, and will be applied on the
++ * next wl_surface.commit request for the associated surface. Thus, it
++ * applies only to the buffer that is attached to the surface at commit
++ * time.
++ *
++ * If a release point has already been attached during the same commit
++ * cycle, the new point replaces the old one.
++ *
++ * If the associated wl_surface was destroyed, a no_surface error is
++ * raised.
++ *
++ * If at surface commit time there is a pending release timeline point set
++ * but no pending buffer attached, a no_buffer error is raised. If at
++ * surface commit time there is a pending buffer attached but no pending
++ * release timeline point set, the no_release_point protocol error is
++ * raised.
++ */
++static inline void
++wp_linux_drm_syncobj_surface_v1_set_release_point(struct wp_linux_drm_syncobj_surface_v1 *wp_linux_drm_syncobj_surface_v1, struct wp_linux_drm_syncobj_timeline_v1 *timeline, uint32_t point_hi, uint32_t point_lo)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) wp_linux_drm_syncobj_surface_v1,
++			 WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_RELEASE_POINT, NULL, wl_proxy_get_version((struct wl_proxy *) wp_linux_drm_syncobj_surface_v1), 0, timeline, point_hi, point_lo);
++}
++
++#ifdef  __cplusplus
++}
++#endif
++
++#endif
+diff --git a/hwcomposer_blanc/linux-drm-syncobj-v1-protocol.c b/hwcomposer_blanc/linux-drm-syncobj-v1-protocol.c
+new file mode 100644
+index 0000000..f3c2923
+--- /dev/null
++++ b/hwcomposer_blanc/linux-drm-syncobj-v1-protocol.c
+@@ -0,0 +1,94 @@
++/* Generated by wayland-scanner 1.26.0 */
++
++/*
++ * Copyright 2016 The Chromium Authors.
++ * Copyright 2017 Intel Corporation
++ * Copyright 2018 Collabora, Ltd
++ * Copyright 2021 Simon Ser
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ */
++
++#include <stdbool.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include "wayland-util.h"
++
++#ifndef __has_attribute
++# define __has_attribute(x) 0  /* Compatibility with non-clang compilers. */
++#endif
++
++#if (__has_attribute(visibility) || defined(__GNUC__) && __GNUC__ >= 4)
++#define WL_PRIVATE __attribute__ ((visibility("hidden")))
++#else
++#define WL_PRIVATE
++#endif
++
++extern const struct wl_interface wl_surface_interface;
++extern const struct wl_interface wp_linux_drm_syncobj_surface_v1_interface;
++extern const struct wl_interface wp_linux_drm_syncobj_timeline_v1_interface;
++
++static const struct wl_interface *linux_drm_syncobj_v1_types[] = {
++	&wp_linux_drm_syncobj_surface_v1_interface,
++	&wl_surface_interface,
++	&wp_linux_drm_syncobj_timeline_v1_interface,
++	NULL,
++	&wp_linux_drm_syncobj_timeline_v1_interface,
++	NULL,
++	NULL,
++	&wp_linux_drm_syncobj_timeline_v1_interface,
++	NULL,
++	NULL,
++};
++
++static const struct wl_message wp_linux_drm_syncobj_manager_v1_requests[] = {
++	{ "destroy", "", linux_drm_syncobj_v1_types + 0 },
++	{ "get_surface", "no", linux_drm_syncobj_v1_types + 0 },
++	{ "import_timeline", "nh", linux_drm_syncobj_v1_types + 2 },
++};
++
++WL_PRIVATE const struct wl_interface wp_linux_drm_syncobj_manager_v1_interface = {
++	"wp_linux_drm_syncobj_manager_v1", 1,
++	3, wp_linux_drm_syncobj_manager_v1_requests,
++	0, NULL,
++};
++
++static const struct wl_message wp_linux_drm_syncobj_timeline_v1_requests[] = {
++	{ "destroy", "", linux_drm_syncobj_v1_types + 0 },
++};
++
++WL_PRIVATE const struct wl_interface wp_linux_drm_syncobj_timeline_v1_interface = {
++	"wp_linux_drm_syncobj_timeline_v1", 1,
++	1, wp_linux_drm_syncobj_timeline_v1_requests,
++	0, NULL,
++};
++
++static const struct wl_message wp_linux_drm_syncobj_surface_v1_requests[] = {
++	{ "destroy", "", linux_drm_syncobj_v1_types + 0 },
++	{ "set_acquire_point", "ouu", linux_drm_syncobj_v1_types + 4 },
++	{ "set_release_point", "ouu", linux_drm_syncobj_v1_types + 7 },
++};
++
++WL_PRIVATE const struct wl_interface wp_linux_drm_syncobj_surface_v1_interface = {
++	"wp_linux_drm_syncobj_surface_v1", 1,
++	3, wp_linux_drm_syncobj_surface_v1_requests,
++	0, NULL,
++};
++

@@ -1,0 +1,115 @@
+From 5355f12cd7d2359b512250013033bf94325c21c7 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:50:18 +0800
+Subject: [PATCH 4/6] blanc: always emit sticky WIFI_STATE_CHANGED broadcast
+ and immediately notify WifiStateChangedListener
+
+Change-Id: I385dd3b9cf76c24d4b0cfb8511706efff7545884
+---
+ .../android/server/wifi/BlancWifiBridge.java  | 38 +++++++++++++++++--
+ 1 file changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/service/java/com/android/server/wifi/BlancWifiBridge.java b/service/java/com/android/server/wifi/BlancWifiBridge.java
+index 6493698..3749a54 100644
+--- a/service/java/com/android/server/wifi/BlancWifiBridge.java
++++ b/service/java/com/android/server/wifi/BlancWifiBridge.java
+@@ -90,6 +90,7 @@ final class BlancWifiBridge {
+ 
+     private final Object mLock = new Object();
+     private boolean mHasState = false;
++    private boolean mInitialWifiStateBroadcastSent = false;
+     private boolean mEnabled = true;
+     private boolean mConnected = false;
+     private String mSsid = "";
+@@ -175,6 +176,13 @@ final class BlancWifiBridge {
+ 
+     void addWifiStateChangedListener(@NonNull IWifiStateChangedListener listener) {
+         mWifiStateListeners.register(listener);
++        mExecutor.execute(() -> {
++            ensureInitialState();
++            try {
++                listener.onWifiStateChanged();
++            } catch (RemoteException ignored) {
++            }
++        });
+     }
+ 
+     void removeWifiStateChangedListener(@NonNull IWifiStateChangedListener listener) {
+@@ -198,6 +206,7 @@ final class BlancWifiBridge {
+                     : WifiManager.WIFI_STATE_DISABLED;
+             mEnabled = enable;
+             mHasState = true;
++            mInitialWifiStateBroadcastSent = true;
+             if (!enable) {
+                 mConnected = false;
+                 mSsid = "";
+@@ -487,6 +496,13 @@ final class BlancWifiBridge {
+ 
+     private void subscriberLoop() {
+         refreshStateFromHost(true);
++        if (!isInitialBroadcastSent()) {
++            // Retry sticky broadcast briefly in case ActivityManagerService was not yet ready
++            for (int i = 0; i < 10 && !isInitialBroadcastSent(); i++) {
++                SystemClock.sleep(500);
++                refreshStateFromHost(true);
++            }
++        }
+         if (refreshApListFromHost(false)) {
+             broadcastConfiguredNetworksChanged();
+             broadcastScanResults(true);
+@@ -586,12 +602,14 @@ final class BlancWifiBridge {
+ 
+             boolean firstInit = !mHasState;
+             mHasState = true;
++            boolean needInitialBroadcast = notify && !mInitialWifiStateBroadcastSent;
+             prevState = oldEnabled ? WifiManager.WIFI_STATE_ENABLED
+                     : WifiManager.WIFI_STATE_DISABLED;
+             newState = mEnabled ? WifiManager.WIFI_STATE_ENABLED
+                     : WifiManager.WIFI_STATE_DISABLED;
+-            enabledChanged = firstInit || (oldEnabled != mEnabled);
+-            connChanged = firstInit || (oldConnected != mConnected) || !oldSsid.equals(mSsid);
++            enabledChanged = firstInit || needInitialBroadcast || (oldEnabled != mEnabled);
++            connChanged = firstInit || needInitialBroadcast
++                    || (oldConnected != mConnected) || !oldSsid.equals(mSsid);
+             rssiChanged = Math.abs(oldRssi - mRssiDbm) >= 3;
+             newRssi = mRssiDbm;
+             nowEnabled = mEnabled;
+@@ -599,7 +617,11 @@ final class BlancWifiBridge {
+ 
+         if (!notify) return;
+         if (enabledChanged) {
+-            notifyWifiStateChanged(prevState, newState);
++            if (notifyWifiStateChanged(prevState, newState)) {
++                synchronized (mLock) {
++                    mInitialWifiStateBroadcastSent = true;
++                }
++            }
+             if (nowEnabled) {
+                 mExecutor.execute(() -> {
+                     if (refreshApListFromHost(false)) {
+@@ -729,7 +751,13 @@ final class BlancWifiBridge {
+         return id;
+     }
+ 
+-    private void notifyWifiStateChanged(int prevState, int newState) {
++    private boolean isInitialBroadcastSent() {
++        synchronized (mLock) {
++            return mInitialWifiStateBroadcastSent;
++        }
++    }
++
++    private boolean notifyWifiStateChanged(int prevState, int newState) {
+         long ident = Binder.clearCallingIdentity();
+         try {
+             int count = mWifiStateListeners.beginBroadcast();
+@@ -746,8 +774,10 @@ final class BlancWifiBridge {
+             intent.putExtra(WifiManager.EXTRA_WIFI_STATE, newState);
+             intent.putExtra(WifiManager.EXTRA_PREVIOUS_WIFI_STATE, prevState);
+             mContext.sendStickyBroadcastAsUser(intent, UserHandle.ALL);
++            return true;
+         } catch (Exception e) {
+             Log.w(TAG, "notifyWifiStateChanged failed: " + e.getMessage());
++            return false;
+         } finally {
+             Binder.restoreCallingIdentity(ident);
+         }

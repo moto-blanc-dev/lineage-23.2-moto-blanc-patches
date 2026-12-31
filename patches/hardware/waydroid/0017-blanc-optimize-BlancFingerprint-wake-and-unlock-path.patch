@@ -1,0 +1,138 @@
+From 3b2cdb1a844cc641c9d3dce9c869d11605243015 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 04:36:09 +0800
+Subject: [PATCH 17/20] blanc: optimize BlancFingerprint wake-and-unlock path
+ and bind real display uniqueIds
+
+---
+ fingerprint/BlancFingerprint.cpp | 57 ++++++++++++++++++++++++--------
+ 1 file changed, 44 insertions(+), 13 deletions(-)
+
+diff --git a/fingerprint/BlancFingerprint.cpp b/fingerprint/BlancFingerprint.cpp
+index ccf96e0..b94349d 100644
+--- a/fingerprint/BlancFingerprint.cpp
++++ b/fingerprint/BlancFingerprint.cpp
+@@ -681,12 +681,22 @@ class BlancSession : public BnSession {
+         stopLockoutTimer();
+         {
+             std::lock_guard<std::mutex> lock(mStateLock);
+-            mFailedAttempts = 0;
+-            mTimedLockoutUntilBootMs = 0;
++            bool dirty = false;
++            if (mFailedAttempts != 0) {
++                mFailedAttempts = 0;
++                dirty = true;
++            }
++            if (mTimedLockoutUntilBootMs != 0) {
++                mTimedLockoutUntilBootMs = 0;
++                dirty = true;
++            }
+             if (mUserSecureId == 0 && hat.userId != 0) {
+                 mUserSecureId = hat.userId;
++                dirty = true;
++            }
++            if (dirty) {
++                saveStateLocked();
+             }
+-            saveStateLocked();
+         }
+         mCb->onLockoutCleared();
+         return ndk::ScopedAStatus::ok();
+@@ -1078,12 +1088,15 @@ class BlancSession : public BnSession {
+                         if (!evFinger.empty() && evFinger != "any") {
+                             matchedId = fingerNameToId(evFinger);
+                         }
++                        // Fast path: reuse enrolled IDs queried at authenticate() start so
++                        // lockscreen wake-and-unlock never blocks on an extra auth.sock/D-Bus RPC.
++                        if (matchedId <= 0 && !list.ids.empty()) {
++                            matchedId = list.ids[0];
++                        }
+                         if (matchedId <= 0) {
+                             auto curList = queryFpList();
+                             if (!curList.ids.empty()) {
+                                 matchedId = curList.ids[0];
+-                            } else if (!list.ids.empty()) {
+-                                matchedId = list.ids[0];
+                             }
+                         }
+                         if (matchedId <= 0) {
+@@ -1093,20 +1106,26 @@ class BlancSession : public BnSession {
+                             break;
+                         }
+ 
+-                        stopLockoutTimer();
+                         int64_t authId = 0;
+                         int64_t userSid = 0;
++                        bool stateDirty = false;
+                         {
+                             std::lock_guard<std::mutex> lock(mStateLock);
+-                            mFailedAttempts = 0;
+-                            mTimedLockoutUntilBootMs = 0;
++                            if (mFailedAttempts != 0) {
++                                mFailedAttempts = 0;
++                                stateDirty = true;
++                            }
++                            if (mTimedLockoutUntilBootMs != 0) {
++                                mTimedLockoutUntilBootMs = 0;
++                                stateDirty = true;
++                            }
+                             if (mAuthId == 0) {
+                                 mAuthId = generateRandomNonZero64();
++                                stateDirty = true;
+                             }
+                             authId = mAuthId;
+                             userSid = (mUserSecureId != 0) ? mUserSecureId
+                                                            : static_cast<int64_t>(mUserId);
+-                            saveStateLocked();
+                         }
+ 
+                         keymaster::HardwareAuthToken hat {};
+@@ -1118,10 +1137,18 @@ class BlancSession : public BnSession {
+                         hat.mac.assign(32, 0);
+ 
+                         opCtrl->finished.store(true);
++                        // Dispatch Binder auth callbacks BEFORE any lockout timer join or disk
++                        // fsync so BiometricUnlockController wakes the panel immediately.
+                         if (!mClosed.load()) {
+                             mCb->onAcquired(AcquiredInfo::GOOD, 0);
+                             mCb->onAuthenticationSucceeded(matchedId, hat);
+                         }
++
++                        stopLockoutTimer();
++                        if (stateDirty) {
++                            std::lock_guard<std::mutex> lock(mStateLock);
++                            saveStateLocked();
++                        }
+                         done = true;
+                         break;
+                     } else if (state == "verify_no_match") {
+@@ -1473,21 +1500,25 @@ class BlancFingerprint : public BnFingerprint {
+                 {"fingerprintSensor", "goodix/blanc/1.0", "1.0", "00000001", ""},
+                 {"matchingAlgorithm", "", "", "", "fprintd"}};
+         common::CommonProps cp = {kSensorId, common::SensorStrength::STRONG, kMaxEnrollments, comp};
+-        // Side-mounted power button fingerprint on right edge of Motorola Razr Fold (blanc)
+-        // Provide locations for both inner unfolded (local:0, 2232x2484) and outer folded (local:1, 1080x2520).
++        // Side-mounted power button fingerprint on right edge of Motorola Razr Fold (blanc).
++        // PhysicalDisplayId::fromEdid() values are deterministic from BlancHwc2's static EDIDs:
++        //   - inner port 0 (model 0x4035f4887ee82f -> local:4626873059274927872, 2232x2484)
++        //   - outer port 1 (model 0x4035f4bfc7b499 -> local:4626873296719485185, 1080x2520)
++        // Include an empty-display fallback entry for generic/default lookups.
+         SensorLocation innerLoc {};
+-        innerLoc.display = "local:0";
++        innerLoc.display = "local:4626873059274927872";
+         innerLoc.sensorLocationX = 2232;
+         innerLoc.sensorLocationY = 1160;
+         innerLoc.sensorRadius = 80;
+ 
+         SensorLocation outerLoc {};
+-        outerLoc.display = "local:1";
++        outerLoc.display = "local:4626873296719485185";
+         outerLoc.sensorLocationX = 1080;
+         outerLoc.sensorLocationY = 1180;
+         outerLoc.sensorRadius = 80;
+ 
+         SensorLocation fallbackLoc {};
++        fallbackLoc.display = "";
+         fallbackLoc.sensorLocationX = 1080;
+         fallbackLoc.sensorLocationY = 1180;
+         fallbackLoc.sensorRadius = 80;

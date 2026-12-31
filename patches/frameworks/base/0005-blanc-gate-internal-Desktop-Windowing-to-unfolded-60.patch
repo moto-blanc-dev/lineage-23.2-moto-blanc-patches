@@ -1,0 +1,324 @@
+From 85e401ed801c743de2f30865d505c45d1f4e4a0b Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 20:02:47 +0800
+Subject: [PATCH 05/10] blanc: gate internal Desktop Windowing to unfolded
+ >=600dp display and exit cleanly on fold
+
+Change-Id: I43ac5d08229eba648e6c6e4c418262a74a857fc9
+---
+ .../shared/desktopmode/DesktopModeStatus.java |  4 +-
+ .../shared/desktopmode/DesktopStateImpl.kt    |  5 +-
+ .../shared/desktopmode/ProjectedModeState.kt  |  6 ++-
+ .../desktopmode/DesktopDisplayEventHandler.kt | 24 ++++++++++
+ .../desktopmode/DesktopTasksController.kt     | 46 +++++++++++++++++++
+ .../DesktopModeWindowDecorViewModel.java      | 42 +++++++++++++++++
+ .../AppHandleAndHeaderVisibilityHelper.kt     | 44 ++++++++++++++++--
+ 7 files changed, 164 insertions(+), 7 deletions(-)
+
+diff --git a/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/DesktopModeStatus.java b/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/DesktopModeStatus.java
+index 084a5b4ca..b0ea55846 100644
+--- a/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/DesktopModeStatus.java
++++ b/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/DesktopModeStatus.java
+@@ -160,7 +160,9 @@ public class DesktopModeStatus {
+             return true;
+         }
+         if (display.getType() == Display.TYPE_INTERNAL) {
+-            return canInternalDisplayHostDesktops(context);
++            return canInternalDisplayHostDesktops(context)
++                    && display.getMinSizeDimensionDp()
++                            >= WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP;
+         }
+ 
+         // TODO (b/395014779): Change this to use WM API
+diff --git a/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/DesktopStateImpl.kt b/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/DesktopStateImpl.kt
+index f6cb581c8..204628d64 100644
+--- a/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/DesktopStateImpl.kt
++++ b/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/DesktopStateImpl.kt
+@@ -119,7 +119,10 @@ class DesktopStateImpl(context: Context) : DesktopState {
+     override fun isDesktopModeSupportedOnDisplay(display: Display): Boolean {
+         if (!canEnterDesktopMode) return false
+         if (!enforceDeviceRestrictions) return true
+-        if (display.type == Display.TYPE_INTERNAL) return canInternalDisplayHostDesktops
++        if (display.type == Display.TYPE_INTERNAL) {
++            return canInternalDisplayHostDesktops &&
++                display.minSizeDimensionDp >= WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP
++        }
+         if (!DesktopExperienceFlags.ENABLE_DISPLAY_CONTENT_MODE_MANAGEMENT.isTrue) return false
+         return windowManager?.isEligibleForDesktopMode(display.displayId) ?: false
+     }
+diff --git a/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/ProjectedModeState.kt b/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/ProjectedModeState.kt
+index a4b0ad921..fd0a85241 100644
+--- a/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/ProjectedModeState.kt
++++ b/libs/WindowManager/Shell/shared/src/com/android/wm/shell/shared/desktopmode/ProjectedModeState.kt
+@@ -44,7 +44,11 @@ class ProjectedModeState(context: Context, val desktopState: DesktopState) {
+ 
+             override fun onDisplayAdded(displayId: Int) {}
+ 
+-            override fun onDisplayConfigurationChanged(displayId: Int, newConfig: Configuration?) {}
++            override fun onDisplayConfigurationChanged(displayId: Int, newConfig: Configuration?) {
++                if (displayId == Display.DEFAULT_DISPLAY) {
++                    isProjectedMode = getProjectedMode()
++                }
++            }
+ 
+             override fun onDisplayRemoved(displayId: Int) {}
+ 
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopDisplayEventHandler.kt b/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopDisplayEventHandler.kt
+index 93de777b5..547bc475c 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopDisplayEventHandler.kt
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopDisplayEventHandler.kt
+@@ -24,9 +24,11 @@ import android.os.IBinder
+ import android.os.Trace
+ import android.os.UserHandle
+ import android.os.UserManager
++import android.util.DisplayMetrics
+ import android.view.Display
+ import android.view.Display.DEFAULT_DISPLAY
+ import android.view.SurfaceControl
++import android.view.WindowManager
+ import android.view.WindowManager.TRANSIT_CHANGE
+ import android.window.DesktopExperienceFlags
+ import android.window.DesktopExperienceFlags.ENABLE_MULTIPLE_DESKTOPS_ACTIVATION_IN_DESKTOP_FIRST_DISPLAYS
+@@ -139,6 +141,25 @@ class DesktopDisplayEventHandler(
+         val oldDisplayLayout = oldDpiLayoutByDisplayId[displayId] ?: oldLayout
+         if (oldDisplayLayout == null || newDisplayLayout == null) return
+         newConfig?.let { displayConfigById.put(displayId, it) }
++        if (
++            displayId == DEFAULT_DISPLAY &&
++                displayResolutionChanged(oldDisplayLayout, newDisplayLayout) &&
++                newDisplayLayout.densityDpi() > 0
++        ) {
++            val newMinSizeDp =
++                minOf(newDisplayLayout.width(), newDisplayLayout.height()) *
++                    DisplayMetrics.DENSITY_DEFAULT.toFloat() / newDisplayLayout.densityDpi()
++            if (newMinSizeDp >= WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP) {
++                if (
++                    DesktopExperienceFlags.ENABLE_MULTIPLE_DESKTOPS_BACKEND.isTrue &&
++                        !keyguardManager.isKeyguardLocked
++                ) {
++                    createDefaultDesksIfNeeded(listOf(DEFAULT_DISPLAY), userId = null)
++                }
++            } else {
++                desktopTasksController.exitDesktopOnFold(DEFAULT_DISPLAY)
++            }
++        }
+         if (newDisplayLayout.densityDpi() == oldDisplayLayout.densityDpi()) {
+             return
+         }
+@@ -353,6 +374,9 @@ class DesktopDisplayEventHandler(
+                 defaultDeskDisplayIds.add(displayIdByUniqueId.value)
+             }
+         }
++        if (desktopState.isDesktopModeSupportedOnDisplay(DEFAULT_DISPLAY)) {
++            defaultDeskDisplayIds.add(DEFAULT_DISPLAY)
++        }
+         createDefaultDesksIfNeeded(defaultDeskDisplayIds, null)
+     }
+ 
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopTasksController.kt b/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopTasksController.kt
+index b6fd5fc45..120aea2ab 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopTasksController.kt
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopTasksController.kt
+@@ -2026,6 +2026,52 @@ class DesktopTasksController(
+         }
+     }
+ 
++    /**
++     * Exits desktop mode when a foldable internal display switches to its small outer screen
++     * (< 600dp), keeping the active desktop task fullscreen (matching split-screen fold behavior)
++     * or returning to Home when no expanded desktop task exists.
++     */
++    fun exitDesktopOnFold(displayId: Int, userId: Int = shellController.currentUserId) {
++        val repository = userRepositories.getProfile(userId)
++        val activeDeskId = repository.getActiveDeskId(displayId)
++        val topTask =
++            getFocusedDesktopTask(displayId = displayId, userId = userId)
++                ?: repository.getExpandedTasksOrdered(displayId).firstOrNull()?.let { taskId ->
++                    shellTaskOrganizer.getRunningTaskInfo(taskId)
++                }
++                ?: shellTaskOrganizer.getRunningTasks(displayId).firstOrNull { task ->
++                    task.isVisible && task.windowingMode == WINDOWING_MODE_FREEFORM
++                }
++        if (topTask != null) {
++            logV(
++                "exitDesktopOnFold displayId=%d moving topTask=%d to fullscreen",
++                displayId,
++                topTask.taskId,
++            )
++            moveDesktopTaskToFullscreen(topTask, displayId, DesktopModeTransitionSource.UNKNOWN)
++            return
++        }
++        if (activeDeskId != null) {
++            logV(
++                "exitDesktopOnFold displayId=%d deactivating empty activeDeskId=%d",
++                displayId,
++                activeDeskId,
++            )
++            val wct = WindowContainerTransaction()
++            val runOnTransitStart =
++                addDeskDeactivationChanges(
++                    wct = wct,
++                    deskId = activeDeskId,
++                    userId = userId,
++                    displayId = displayId,
++                    exitReason = ExitReason.RETURN_HOME_OR_OVERVIEW,
++                )
++            moveHomeTaskToTop(displayId, wct)
++            val transition = transitions.startTransition(TRANSIT_TO_FRONT, wct, /* handler= */ null)
++            runOnTransitStart?.invoke(transition)
++        }
++    }
++
+     private fun exitSplitIfApplicable(wct: WindowContainerTransaction, taskInfo: RunningTaskInfo) {
+         if (splitScreenController.isTaskInSplitScreen(taskInfo.taskId)) {
+             splitScreenController.prepareExitSplitScreen(
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecorViewModel.java b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecorViewModel.java
+index b3266530a..68e12a9b1 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecorViewModel.java
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecorViewModel.java
+@@ -63,6 +63,7 @@ import android.os.RemoteException;
+ import android.os.UserHandle;
+ import android.util.SparseArray;
+ import android.view.Choreographer;
++import android.view.Display;
+ import android.view.IWindowManager;
+ import android.view.InputChannel;
+ import android.view.InputEvent;
+@@ -572,10 +573,47 @@ public class DesktopModeWindowDecorViewModel implements WindowDecorViewModel,
+             return Unit.INSTANCE;
+         });
+         mLockTaskChangeListener.addListener(this);
++        mDisplayController.addDisplayWindowListener(
++                new DisplayController.OnDisplaysChangedListener() {
++                    @Override
++                    public void onDisplayConfigurationChanged(int displayId,
++                            Configuration newConfig) {
++                        onDisplayConfigChanged(displayId, newConfig);
++                    }
++                });
+         WaydroidMode.addChangeCallback(mContext,
+                 () -> mMainExecutor.execute(this::onWaydroidModeChanged));
+     }
+ 
++    /**
++     * Drops decorations on a foldable internal display when folding to the small outer screen
++     * (< 600dp), where desktop windowing and app handles are disallowed.
++     */
++    private void onDisplayConfigChanged(int displayId, @Nullable Configuration newConfig) {
++        final boolean foldedToSmallScreen =
++                displayId == Display.DEFAULT_DISPLAY
++                        && newConfig != null
++                        && newConfig.smallestScreenWidthDp
++                                != Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED
++                        && newConfig.smallestScreenWidthDp
++                                < WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP;
++        final List<RunningTaskInfo> stale = new ArrayList<>();
++        forAllWindowDecorations(decoration -> {
++            final RunningTaskInfo taskInfo = decoration.getTaskInfo();
++            if (taskInfo.displayId != displayId) {
++                return;
++            }
++            final RunningTaskInfo latest = mTaskOrganizer.getRunningTaskInfo(taskInfo.taskId);
++            final RunningTaskInfo checkInfo = latest != null ? latest : taskInfo;
++            if (foldedToSmallScreen || !shouldShowWindowDecor(checkInfo)) {
++                stale.add(taskInfo);
++            }
++        });
++        for (int i = 0; i < stale.size(); i++) {
++            destroyWindowDecoration(stale.get(i));
++        }
++    }
++
+     /**
+      * Drops decorations that the host's current mode disallows. The opposite direction is picked up
+      * by the next task change, as only the creation path consults the mode.
+@@ -629,6 +667,10 @@ public class DesktopModeWindowDecorViewModel implements WindowDecorViewModel,
+     public void onTaskInfoChanged(RunningTaskInfo taskInfo) {
+         final WindowDecorationWrapper decoration = mWindowDecorByTaskId.get(taskInfo.taskId);
+         if (decoration == null) return;
++        if (!shouldShowWindowDecor(taskInfo)) {
++            destroyWindowDecoration(taskInfo);
++            return;
++        }
+         final RunningTaskInfo oldTaskInfo = decoration.getTaskInfo();
+ 
+         if (taskInfo.displayId != oldTaskInfo.displayId
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/AppHandleAndHeaderVisibilityHelper.kt b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/AppHandleAndHeaderVisibilityHelper.kt
+index cc47bd158..1e649c87f 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/AppHandleAndHeaderVisibilityHelper.kt
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/AppHandleAndHeaderVisibilityHelper.kt
+@@ -19,6 +19,7 @@ package com.android.wm.shell.windowdecor.common
+ import android.app.ActivityManager
+ import android.app.WindowConfiguration
+ import android.app.WindowConfiguration.WINDOWING_MODE_FREEFORM
++import android.util.DisplayMetrics
+ import android.view.Display
+ import android.view.WindowManager
+ import android.window.DesktopExperienceFlags.ENABLE_PROJECTED_DISPLAY_DESKTOP_MODE
+@@ -60,7 +61,7 @@ class AppHandleAndHeaderVisibilityHelper(
+         if (!ENABLE_PROJECTED_DISPLAY_DESKTOP_MODE.isTrue) {
+             return allowedForTask(taskInfo, display)
+         }
+-        return allowedForTask(taskInfo, display) && allowedForDisplay(display)
++        return allowedForTask(taskInfo, display) && allowedForDisplay(display, taskInfo)
+     }
+ 
+     private fun allowedForTask(
+@@ -120,7 +121,24 @@ class AppHandleAndHeaderVisibilityHelper(
+             !taskInfo.isBubble()
+     }
+ 
+-    private fun allowedForDisplay(display: Display): Boolean {
++    private fun isInternalDisplayLargeScreen(
++        display: Display,
++        taskInfo: ActivityManager.RunningTaskInfo,
++    ): Boolean {
++        val maxBounds = taskInfo.configuration.windowConfiguration.maxBounds
++        val densityDpi = taskInfo.configuration.densityDpi
++        if (!maxBounds.isEmpty && densityDpi > 0) {
++            val minPx = minOf(maxBounds.width(), maxBounds.height())
++            val minDp = minPx * DisplayMetrics.DENSITY_DEFAULT.toFloat() / densityDpi
++            return minDp >= WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP
++        }
++        return display.minSizeDimensionDp >= WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP
++    }
++
++    private fun allowedForDisplay(
++        display: Display,
++        taskInfo: ActivityManager.RunningTaskInfo,
++    ): Boolean {
+         if (
+             display.type != Display.TYPE_INTERNAL &&
+                 !displayController.isDisplayInTopology(display.displayId)
+@@ -128,11 +146,29 @@ class AppHandleAndHeaderVisibilityHelper(
+             return false
+         }
+ 
+-        if (desktopState.isDesktopModeSupportedOnDisplay(display)) {
++        if (display.type == Display.TYPE_INTERNAL) {
++            if (!isInternalDisplayLargeScreen(display, taskInfo)) {
++                return false
++            }
++            if (desktopState.isDesktopModeSupportedOnDisplay(display)) {
++                return true
++            }
++            // During a foldable unfold transition, taskInfo maxBounds already reflects the
++            // unfolded inner display (>= 600dp) before DisplayManager updates DisplayInfo.
++            val canInternalHost =
++                displayController
++                    .getDisplayContext(display.displayId)
++                    ?.resources
++                    ?.getBoolean(com.android.internal.R.bool.config_canInternalDisplayHostDesktops)
++                    ?: false
++            if (desktopState.canEnterDesktopMode && canInternalHost) {
++                return true
++            }
++        } else if (desktopState.isDesktopModeSupportedOnDisplay(display)) {
+             return true
+         }
+         // If on default display and on Large Screen (unfolded), show app handle
+         return desktopState.overridesShowAppHandle &&
+-            display.minSizeDimensionDp >= WindowManager.LARGE_SCREEN_SMALLEST_SCREEN_WIDTH_DP
++            isInternalDisplayLargeScreen(display, taskInfo)
+     }
+ }

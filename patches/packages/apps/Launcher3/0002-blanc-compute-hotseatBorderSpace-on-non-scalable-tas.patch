@@ -1,0 +1,38 @@
+From 8808e531b0c7d5e43bb095161383c39c0df7a7bd Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 04:24:20 +0800
+Subject: [PATCH 2/3] blanc: compute hotseatBorderSpace on non-scalable taskbar
+ layouts
+
+On book-style foldables using non-scalable multi_display grids (e.g. 4_by_5),
+unfolded DeviceProfiles have isTaskbarPresent=true and mIsScalableGrid=false.
+recalculateHotseatWidthAndBorderSpace() previously returned early whenever
+!mIsScalableGrid, leaving hotseatBorderSpace=0 while getHotseatLayoutPadding()
+still sized the hotseat from getHotseatRequiredWidth() (iconSizePx * count),
+packing all 6 hotseat icons edge-to-edge with 0px spacing.
+
+Run recalculateHotseatWidthAndBorderSpace() whenever isTaskbarPresent is true
+(and not in vertical bar layout) so hotseat icons align with the workspace
+columns and retain proper spacing in both gesture and 3-button navigation.
+
+Change-Id: I63efacd3a60309b13ebd7b11582bc28c45dfe759
+---
+ src/com/android/launcher3/DeviceProfile.java | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/com/android/launcher3/DeviceProfile.java b/src/com/android/launcher3/DeviceProfile.java
+index ce25f40..5aeb87b 100644
+--- a/src/com/android/launcher3/DeviceProfile.java
++++ b/src/com/android/launcher3/DeviceProfile.java
+@@ -696,7 +696,10 @@ public class DeviceProfile {
+      * necessary.
+      */
+     public void recalculateHotseatWidthAndBorderSpace() {
+-        if (!mIsScalableGrid) return;
++        // Large-screen / unfolded taskbar layouts size the hotseat from getHotseatRequiredWidth(),
++        // which depends on hotseatBorderSpace even on non-scalable grids (otherwise icons pack
++        // edge-to-edge with 0px border spacing).
++        if (!mIsScalableGrid && (!isTaskbarPresent || isVerticalBarLayout())) return;
+ 
+         updateHotseatWidthAndBorderSpace(inv.numColumns);
+         int numWorkspaceColumns = getPanelCount() * inv.numColumns;

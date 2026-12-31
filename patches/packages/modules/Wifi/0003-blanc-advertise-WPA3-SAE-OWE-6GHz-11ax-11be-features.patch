@@ -1,0 +1,103 @@
+From a45aa0061398dd8e54424fe1d1640ddcc07d0bee Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:34:59 +0800
+Subject: [PATCH 3/6] blanc: advertise WPA3-SAE/OWE/6GHz/11ax/11be features and
+ hook queryPrivilegedConfiguredNetworks
+
+Change-Id: I9cb4c154cc33d6b408694476426645d81787b078
+---
+ .../android/server/wifi/WifiServiceImpl.java  | 39 ++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/service/java/com/android/server/wifi/WifiServiceImpl.java b/service/java/com/android/server/wifi/WifiServiceImpl.java
+index a6bfbb4..e125925 100644
+--- a/service/java/com/android/server/wifi/WifiServiceImpl.java
++++ b/service/java/com/android/server/wifi/WifiServiceImpl.java
+@@ -5315,7 +5315,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+                 }
+                 redactions &= ~NetworkCapabilities.REDACT_FOR_NETWORK_SETTINGS;
+             }
+-            if (uid == Process.SYSTEM_UID && mBlancWifiBridge.isActive()) {
++            if (mBlancWifiBridge.isActive()
++                    && (uid == Process.SYSTEM_UID
++                            || mWifiPermissionsUtil.checkNetworkSettingsPermission(uid))) {
+                 redactions &= ~NetworkCapabilities.REDACT_FOR_ACCESS_FINE_LOCATION;
+             }
+             try {
+@@ -5811,6 +5813,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+     }
+ 
+     private boolean is24GhzBandSupportedInternal() {
++        if (mBlancWifiBridge.isActive()) {
++            return true;
++        }
+         if (mResourceCache.getBoolean(R.bool.config_wifi24ghzSupport)) {
+             return true;
+         }
+@@ -5828,6 +5833,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+     }
+ 
+     private boolean is5GhzBandSupportedInternal() {
++        if (mBlancWifiBridge.isActive()) {
++            return true;
++        }
+         if (mResourceCache.getBoolean(R.bool.config_wifi5ghzSupport)) {
+             return true;
+         }
+@@ -5844,6 +5852,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+     }
+ 
+     private boolean is6GhzBandSupportedInternal() {
++        if (mBlancWifiBridge.isActive()) {
++            return true;
++        }
+         if (mResourceCache.getBoolean(R.bool.config_wifi6ghzSupport)) {
+             return true;
+         }
+@@ -5872,6 +5883,13 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+ 
+     @Override
+     public boolean isWifiStandardSupported(@WifiStandard int standard) {
++        if (mBlancWifiBridge.isActive()) {
++            return standard == ScanResult.WIFI_STANDARD_LEGACY
++                    || standard == ScanResult.WIFI_STANDARD_11N
++                    || standard == ScanResult.WIFI_STANDARD_11AC
++                    || standard == ScanResult.WIFI_STANDARD_11AX
++                    || standard == ScanResult.WIFI_STANDARD_11BE;
++        }
+         return mWifiThreadRunner.call(
+                 () -> mActiveModeWarden.getPrimaryClientModeManager().isWifiStandardSupported(
+                         standard), false, TAG + "#isWifiStandardSupported");
+@@ -6989,7 +7007,19 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+     }
+ 
+     private BitSet getSupportedFeaturesInternal() {
+-        return mActiveModeWarden.getSupportedFeatureSet();
++        BitSet features = (BitSet) mActiveModeWarden.getSupportedFeatureSet().clone();
++        if (mBlancWifiBridge.isActive()) {
++            features.set(WifiManager.WIFI_FEATURE_INFRA);
++            features.set(WifiManager.WIFI_FEATURE_WPA3_SAE);
++            features.set(WifiManager.WIFI_FEATURE_WPA3_SUITE_B);
++            features.set(WifiManager.WIFI_FEATURE_OWE);
++            features.set(WifiManager.WIFI_FEATURE_SAE_H2E);
++            features.set(WifiManager.WIFI_FEATURE_WPA_PERSONAL);
++            features.set(WifiManager.WIFI_FEATURE_WEP);
++            features.set(WifiManager.WIFI_FEATURE_CONNECTED_RAND_MAC);
++            features.set(WifiManager.WIFI_FEATURE_AP_RAND_MAC);
++        }
++        return features;
+     }
+ 
+     /**
+@@ -9840,6 +9870,11 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+                 false, TAG + " queryPrivilegedConfiguredNetworks");
+         mWifiThreadRunner.post(() -> {
+             try {
++                if (mBlancWifiBridge.isActive()) {
++                    listener.onResult(
++                            new ParceledListSlice<>(mBlancWifiBridge.getConfiguredNetworks()), "");
++                    return;
++                }
+                 List<WifiConfiguration> configs =
+                         mWifiConfigManager.getConfiguredNetworksWithPasswords();
+                 if (configs != null) {

@@ -1,0 +1,530 @@
+From 94f5c4683f0fb63008461a5ae08b1e4d9a093919 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 23:12:57 +0800
+Subject: [PATCH 13/20] blanc: harden SoftGateKeeper handle/cache/mutex and
+ BlancFingerprint HW_UNAVAILABLE handling
+
+---
+ fingerprint/BlancFingerprint.cpp    | 209 +++++++++++++++++++++++-----
+ gatekeeper/SoftGateKeeper.h         |  21 +--
+ gatekeeper/SoftGateKeeperDevice.cpp |   7 +-
+ gatekeeper/SoftGateKeeperDevice.h   |   2 +
+ 4 files changed, 190 insertions(+), 49 deletions(-)
+
+diff --git a/fingerprint/BlancFingerprint.cpp b/fingerprint/BlancFingerprint.cpp
+index b140e90..99159ef 100644
+--- a/fingerprint/BlancFingerprint.cpp
++++ b/fingerprint/BlancFingerprint.cpp
+@@ -22,10 +22,13 @@
+ #include <android/binder_process.h>
+ 
+ #include <atomic>
++#include <cerrno>
+ #include <chrono>
++#include <csignal>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <functional>
+ #include <mutex>
+ #include <poll.h>
+ #include <random>
+@@ -47,50 +50,87 @@ constexpr const char* kAuthSockPath = "/run/robot-bridge/auth.sock";
+ constexpr int32_t kSensorId = 1;
+ constexpr int32_t kMaxEnrollments = 5;
+ 
+-int connectAuthSock(int timeoutMs) {
++int connectAuthSock(int sndTimeoutMs, int rcvTimeoutMs) {
+     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+     if (fd < 0) return -1;
+-    if (timeoutMs > 0) {
+-        struct timeval tv { .tv_sec = timeoutMs / 1000, .tv_usec = (timeoutMs % 1000) * 1000 };
++    if (sndTimeoutMs > 0) {
++        struct timeval tv {
++            .tv_sec = sndTimeoutMs / 1000,
++            .tv_usec = (sndTimeoutMs % 1000) * 1000,
++        };
+         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    }
++    if (rcvTimeoutMs > 0) {
++        struct timeval tv {
++            .tv_sec = rcvTimeoutMs / 1000,
++            .tv_usec = (rcvTimeoutMs % 1000) * 1000,
++        };
+         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+     }
+     struct sockaddr_un addr {};
+     addr.sun_family = AF_UNIX;
+     strncpy(addr.sun_path, kAuthSockPath, sizeof(addr.sun_path) - 1);
+     if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+-        close(fd);
++        ::close(fd);
+         return -1;
+     }
+     return fd;
+ }
+ 
++bool sendAll(int fd, const char* data, size_t len) {
++    size_t off = 0;
++    while (off < len) {
++        ssize_t n = ::send(fd, data + off, len - off, MSG_NOSIGNAL);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (n == 0) return false;
++        off += static_cast<size_t>(n);
++    }
++    return true;
++}
++
+ std::string authRpc(const std::string& req) {
+-    int fd = connectAuthSock(1000);
++    int fd = connectAuthSock(1000, 1000);
+     if (fd < 0) return "";
+-    if (write(fd, req.data(), req.size()) != static_cast<ssize_t>(req.size())) {
+-        close(fd);
++    if (!sendAll(fd, req.data(), req.size())) {
++        ::close(fd);
+         return "";
+     }
+     std::string out;
+     char buf[1024];
+     ssize_t n;
+-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
++    while (true) {
++        n = ::read(fd, buf, sizeof(buf));
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            break;
++        }
++        if (n == 0) break;
+         out.append(buf, static_cast<size_t>(n));
+         if (out.find('\n') != std::string::npos) break;
+     }
+-    close(fd);
++    ::close(fd);
+     return out;
+ }
+ 
+-std::vector<int32_t> queryEnrolledIds() {
++struct FpListResult {
++    bool available = false;
+     std::vector<int32_t> ids;
++};
++
++FpListResult queryFpList() {
++    FpListResult res;
+     std::string resp = authRpc("{\"id\":1,\"cmd\":\"fp_list\"}\n");
++    if (resp.empty()) return res;
++    if (resp.find("\"ok\":true") == std::string::npos) return res;
++    res.available = (resp.find("\"available\":true") != std::string::npos);
+     size_t pos = resp.find("\"fingers\":[");
+-    if (pos == std::string::npos) return ids;
++    if (pos == std::string::npos) return res;
+     pos += strlen("\"fingers\":[");
+     size_t end = resp.find(']', pos);
+-    if (end == std::string::npos) return ids;
++    if (end == std::string::npos) return res;
+     std::string arr = resp.substr(pos, end - pos);
+     int32_t idx = 1;
+     size_t q = 0;
+@@ -98,11 +138,15 @@ std::vector<int32_t> queryEnrolledIds() {
+         size_t q2 = arr.find('"', q + 1);
+         if (q2 == std::string::npos) break;
+         if (q2 > q + 1) {
+-            ids.push_back(idx++);
++            res.ids.push_back(idx++);
+         }
+         q = q2 + 1;
+     }
+-    return ids;
++    return res;
++}
++
++std::vector<int32_t> queryEnrolledIds() {
++    return queryFpList().ids;
+ }
+ 
+ class BlancCancelSignal : public common::BnCancellationSignal {
+@@ -150,14 +194,19 @@ class BlancSession : public BnSession {
+                               std::shared_ptr<common::ICancellationSignal>* out) override {
+         stopActiveOp();
+         auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
++        auto finishedFlag = std::make_shared<std::atomic<bool>>(false);
+         {
+             std::lock_guard<std::mutex> lock(mOpLock);
+             mCancelFlag = cancelFlag;
+-            mOpThread = std::thread([this, cancelFlag]() { runEnroll(cancelFlag); });
++            mOpThread = std::thread([this, cancelFlag, finishedFlag]() {
++                runEnroll(cancelFlag, finishedFlag);
++            });
+         }
+-        *out = ndk::SharedRefBase::make<BlancCancelSignal>([this, cancelFlag]() {
++        *out = ndk::SharedRefBase::make<BlancCancelSignal>([cancelFlag, finishedFlag]() {
+             cancelFlag->store(true);
+-            (void)authRpc("{\"id\":10,\"cmd\":\"fp_enroll_stop\"}\n");
++            if (!finishedFlag->load()) {
++                (void)authRpc("{\"id\":10,\"cmd\":\"fp_enroll_stop\"}\n");
++            }
+         });
+         return ndk::ScopedAStatus::ok();
+     }
+@@ -166,16 +215,19 @@ class BlancSession : public BnSession {
+                                     std::shared_ptr<common::ICancellationSignal>* out) override {
+         stopActiveOp();
+         auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
++        auto finishedFlag = std::make_shared<std::atomic<bool>>(false);
+         {
+             std::lock_guard<std::mutex> lock(mOpLock);
+             mCancelFlag = cancelFlag;
+-            mOpThread = std::thread([this, operationId, cancelFlag]() {
+-                runAuthenticate(operationId, cancelFlag);
++            mOpThread = std::thread([this, operationId, cancelFlag, finishedFlag]() {
++                runAuthenticate(operationId, cancelFlag, finishedFlag);
+             });
+         }
+-        *out = ndk::SharedRefBase::make<BlancCancelSignal>([this, cancelFlag]() {
++        *out = ndk::SharedRefBase::make<BlancCancelSignal>([cancelFlag, finishedFlag]() {
+             cancelFlag->store(true);
+-            (void)authRpc("{\"id\":11,\"cmd\":\"fp_verify_stop\"}\n");
++            if (!finishedFlag->load()) {
++                (void)authRpc("{\"id\":11,\"cmd\":\"fp_verify_stop\"}\n");
++            }
+         });
+         return ndk::ScopedAStatus::ok();
+     }
+@@ -276,15 +328,31 @@ class BlancSession : public BnSession {
+         if (toJoin.joinable()) toJoin.join();
+     }
+ 
+-    void runAuthenticate(int64_t operationId, std::shared_ptr<std::atomic<bool>> cancelFlag) {
+-        int fd = connectAuthSock(0);
++    void runAuthenticate(int64_t operationId,
++                         std::shared_ptr<std::atomic<bool>> cancelFlag,
++                         std::shared_ptr<std::atomic<bool>> finishedFlag) {
++        if (cancelFlag->load()) {
++            finishedFlag->store(true);
++            mCb->onError(Error::CANCELED, 0);
++            return;
++        }
++        if (!queryFpList().available) {
++            LOG(WARNING) << "sensor " << mSensorId
++                         << ": fprintd reports available=false; returning ERROR_HW_UNAVAILABLE";
++            finishedFlag->store(true);
++            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            return;
++        }
++        int fd = connectAuthSock(1000, 0);
+         if (fd < 0) {
++            finishedFlag->store(true);
+             mCb->onError(Error::HW_UNAVAILABLE, 0);
+             return;
+         }
+         const char* req = "{\"id\":20,\"cmd\":\"fp_verify_start\",\"finger\":\"any\"}\n";
+-        if (write(fd, req, strlen(req)) != static_cast<ssize_t>(strlen(req))) {
++        if (!sendAll(fd, req, strlen(req))) {
+             ::close(fd);
++            finishedFlag->store(true);
+             mCb->onError(Error::HW_UNAVAILABLE, 0);
+             return;
+         }
+@@ -295,16 +363,27 @@ class BlancSession : public BnSession {
+         while (!done && !cancelFlag->load()) {
+             struct pollfd pfd { .fd = fd, .events = POLLIN, .revents = 0 };
+             int pr = ::poll(&pfd, 1, 200);
+-            if (pr < 0) break;
++            if (pr < 0) {
++                if (errno == EINTR) continue;
++                break;
++            }
+             if (pr == 0) continue;
+-            ssize_t n = read(fd, tmp, sizeof(tmp));
+-            if (n <= 0) break;
++            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
++                if (!(pfd.revents & POLLIN)) break;
++            }
++            ssize_t n = ::read(fd, tmp, sizeof(tmp));
++            if (n < 0) {
++                if (errno == EINTR) continue;
++                break;
++            }
++            if (n == 0) break;
+             buf.append(tmp, static_cast<size_t>(n));
+             size_t nl;
+             while ((nl = buf.find('\n')) != std::string::npos) {
+                 std::string line = buf.substr(0, nl);
+                 buf.erase(0, nl + 1);
+                 if (line.find("\"ok\":false") != std::string::npos) {
++                    finishedFlag->store(true);
+                     mCb->onError(Error::HW_UNAVAILABLE, 0);
+                     done = true;
+                     break;
+@@ -317,16 +396,20 @@ class BlancSession : public BnSession {
+                     hat.authenticatorType = keymaster::HardwareAuthenticatorType::FINGERPRINT;
+                     hat.timestamp.milliSeconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch()).count();
++                    hat.mac.assign(32, 0);
++                    finishedFlag->store(true);
+                     mCb->onAuthenticationSucceeded(1, hat);
+                     done = true;
+                     break;
+                 } else if (line.find("\"state\":\"verify_no_match\"") != std::string::npos) {
++                    finishedFlag->store(true);
+                     mCb->onAuthenticationFailed();
+                     done = true;
+                     break;
+                 } else if (line.find("\"state\":\"verify_retry\"") != std::string::npos) {
+                     mCb->onAcquired(AcquiredInfo::PARTIAL, 0);
+                 } else if (line.find("\"state\":\"error\"") != std::string::npos) {
++                    finishedFlag->store(true);
+                     mCb->onError(Error::UNABLE_TO_PROCESS, 0);
+                     done = true;
+                     break;
+@@ -334,20 +417,40 @@ class BlancSession : public BnSession {
+             }
+         }
+         ::close(fd);
+-        if (!done && cancelFlag->load()) {
+-            mCb->onError(Error::CANCELED, 0);
++        finishedFlag->store(true);
++        if (!done) {
++            if (cancelFlag->load()) {
++                mCb->onError(Error::CANCELED, 0);
++            } else {
++                mCb->onError(Error::HW_UNAVAILABLE, 0);
++            }
+         }
+     }
+ 
+-    void runEnroll(std::shared_ptr<std::atomic<bool>> cancelFlag) {
+-        int fd = connectAuthSock(0);
++    void runEnroll(std::shared_ptr<std::atomic<bool>> cancelFlag,
++                   std::shared_ptr<std::atomic<bool>> finishedFlag) {
++        if (cancelFlag->load()) {
++            finishedFlag->store(true);
++            mCb->onError(Error::CANCELED, 0);
++            return;
++        }
++        if (!queryFpList().available) {
++            LOG(WARNING) << "sensor " << mSensorId
++                         << ": fprintd reports available=false; returning ERROR_HW_UNAVAILABLE for enroll";
++            finishedFlag->store(true);
++            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            return;
++        }
++        int fd = connectAuthSock(1000, 0);
+         if (fd < 0) {
++            finishedFlag->store(true);
+             mCb->onError(Error::HW_UNAVAILABLE, 0);
+             return;
+         }
+         const char* req = "{\"id\":21,\"cmd\":\"fp_enroll_start\",\"finger\":\"right-index-finger\"}\n";
+-        if (write(fd, req, strlen(req)) != static_cast<ssize_t>(strlen(req))) {
++        if (!sendAll(fd, req, strlen(req))) {
+             ::close(fd);
++            finishedFlag->store(true);
+             mCb->onError(Error::HW_UNAVAILABLE, 0);
+             return;
+         }
+@@ -359,25 +462,43 @@ class BlancSession : public BnSession {
+         while (!done && !cancelFlag->load()) {
+             struct pollfd pfd { .fd = fd, .events = POLLIN, .revents = 0 };
+             int pr = ::poll(&pfd, 1, 200);
+-            if (pr < 0) break;
++            if (pr < 0) {
++                if (errno == EINTR) continue;
++                break;
++            }
+             if (pr == 0) continue;
+-            ssize_t n = read(fd, tmp, sizeof(tmp));
+-            if (n <= 0) break;
++            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
++                if (!(pfd.revents & POLLIN)) break;
++            }
++            ssize_t n = ::read(fd, tmp, sizeof(tmp));
++            if (n < 0) {
++                if (errno == EINTR) continue;
++                break;
++            }
++            if (n == 0) break;
+             buf.append(tmp, static_cast<size_t>(n));
+             size_t nl;
+             while ((nl = buf.find('\n')) != std::string::npos) {
+                 std::string line = buf.substr(0, nl);
+                 buf.erase(0, nl + 1);
+                 if (line.find("\"ok\":false") != std::string::npos) {
+-                    mCb->onError(Error::UNABLE_TO_PROCESS, 0);
++                    finishedFlag->store(true);
++                    mCb->onError(Error::HW_UNAVAILABLE, 0);
+                     done = true;
+                     break;
+                 }
+                 if (line.find("\"state\":\"enroll_completed\"") != std::string::npos) {
++                    finishedFlag->store(true);
+                     mCb->onEnrollmentProgress(1, 0);
+                     done = true;
+                     break;
+                 } else if (line.find("\"state\":\"enroll_stage\"") != std::string::npos) {
++                    if (line.find("retry") != std::string::npos ||
++                        line.find("too-short") != std::string::npos ||
++                        line.find("not-centered") != std::string::npos) {
++                        mCb->onAcquired(AcquiredInfo::PARTIAL, 0);
++                        continue;
++                    }
+                     if (remaining > 1) remaining--;
+                     size_t p = line.find("\"percent\":");
+                     if (p != std::string::npos) {
+@@ -388,6 +509,7 @@ class BlancSession : public BnSession {
+                     }
+                     mCb->onEnrollmentProgress(1, remaining);
+                 } else if (line.find("\"state\":\"error\"") != std::string::npos) {
++                    finishedFlag->store(true);
+                     mCb->onError(Error::UNABLE_TO_PROCESS, 0);
+                     done = true;
+                     break;
+@@ -395,8 +517,13 @@ class BlancSession : public BnSession {
+             }
+         }
+         ::close(fd);
+-        if (!done && cancelFlag->load()) {
+-            mCb->onError(Error::CANCELED, 0);
++        finishedFlag->store(true);
++        if (!done) {
++            if (cancelFlag->load()) {
++                mCb->onError(Error::CANCELED, 0);
++            } else {
++                mCb->onError(Error::HW_UNAVAILABLE, 0);
++            }
+         }
+     }
+ 
+@@ -436,12 +563,17 @@ class BlancFingerprint : public BnFingerprint {
+     ndk::ScopedAStatus createSession(int32_t sensorId, int32_t userId,
+                                      const std::shared_ptr<ISessionCallback>& cb,
+                                      std::shared_ptr<ISession>* out) override {
++        if (!cb || !out) {
++            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++        }
++        std::lock_guard<std::mutex> lock(mSessionLock);
+         mSession = ndk::SharedRefBase::make<BlancSession>(sensorId, userId, cb);
+         *out = mSession;
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+   private:
++    std::mutex mSessionLock;
+     std::shared_ptr<BlancSession> mSession;
+ };
+ 
+@@ -449,6 +581,7 @@ class BlancFingerprint : public BnFingerprint {
+ }  // namespace aidl::android::hardware::biometrics::fingerprint
+ 
+ int main() {
++    std::signal(SIGPIPE, SIG_IGN);
+     ABinderProcess_setThreadPoolMaxThreadCount(4);
+     auto hal = ndk::SharedRefBase::make<
+             aidl::android::hardware::biometrics::fingerprint::BlancFingerprint>();
+diff --git a/gatekeeper/SoftGateKeeper.h b/gatekeeper/SoftGateKeeper.h
+index 2f4f4d7..0479782 100644
+--- a/gatekeeper/SoftGateKeeper.h
++++ b/gatekeeper/SoftGateKeeper.h
+@@ -37,6 +37,7 @@ namespace gatekeeper {
+ struct fast_hash_t {
+     uint64_t salt;
+     uint8_t digest[SHA256_DIGEST_LENGTH];
++    uint8_t handle_signature[32];
+ };
+ 
+ class SoftGateKeeper : public GateKeeper {
+@@ -61,20 +62,14 @@ public:
+     virtual bool GetAuthTokenKey(const uint8_t **auth_token_key,
+             uint32_t *length) const {
+         if (auth_token_key == NULL || length == NULL) return false;
+-        uint8_t *auth_token_key_copy = new uint8_t[SIGNATURE_LENGTH_BYTES];
+-        memcpy(auth_token_key_copy, key_.get(), SIGNATURE_LENGTH_BYTES);
+-
+-        *auth_token_key = auth_token_key_copy;
++        *auth_token_key = key_.get();
+         *length = SIGNATURE_LENGTH_BYTES;
+         return true;
+     }
+ 
+     virtual void GetPasswordKey(const uint8_t **password_key, uint32_t *length) {
+         if (password_key == NULL || length == NULL) return;
+-        uint8_t *password_key_copy = new uint8_t[SIGNATURE_LENGTH_BYTES];
+-        memcpy(password_key_copy, key_.get(), SIGNATURE_LENGTH_BYTES);
+-
+-        *password_key = password_key_copy;
++        *password_key = key_.get();
+         *length = SIGNATURE_LENGTH_BYTES;
+     }
+ 
+@@ -154,13 +149,19 @@ public:
+     bool DoVerify(const password_handle_t *expected_handle, const SizedBuffer &password) {
+         uint64_t user_id = android::base::get_unaligned<secure_id_t>(&expected_handle->user_id);
+         FastHashMap::const_iterator it = fast_hash_map_.find(user_id);
+-        if (it != fast_hash_map_.end() && VerifyFast(it->second, password)) {
++        if (it != fast_hash_map_.end()
++                && memcmp(it->second.handle_signature, expected_handle->signature,
++                          sizeof(expected_handle->signature)) == 0
++                && VerifyFast(it->second, password)) {
+             return true;
+         } else {
+             if (GateKeeper::DoVerify(expected_handle, password)) {
+                 uint64_t salt;
+                 GetRandom(&salt, sizeof(salt));
+-                fast_hash_map_[user_id] = ComputeFastHash(password, salt);
++                fast_hash_t entry = ComputeFastHash(password, salt);
++                memcpy(entry.handle_signature, expected_handle->signature,
++                       sizeof(entry.handle_signature));
++                fast_hash_map_[user_id] = entry;
+                 return true;
+             }
+         }
+diff --git a/gatekeeper/SoftGateKeeperDevice.cpp b/gatekeeper/SoftGateKeeperDevice.cpp
+index 694acc4..110a759 100644
+--- a/gatekeeper/SoftGateKeeperDevice.cpp
++++ b/gatekeeper/SoftGateKeeperDevice.cpp
+@@ -24,6 +24,8 @@ int SoftGateKeeperDevice::enroll(uint32_t uid,
+             const uint8_t *desired_password, uint32_t desired_password_length,
+             uint8_t **enrolled_password_handle, uint32_t *enrolled_password_handle_length) {
+ 
++    std::lock_guard<std::mutex> guard(lock_);
++
+     if (enrolled_password_handle == NULL || enrolled_password_handle_length == NULL ||
+             desired_password == NULL || desired_password_length == 0)
+         return -EINVAL;
+@@ -85,8 +87,11 @@ int SoftGateKeeperDevice::verify(uint32_t uid,
+         uint32_t provided_password_length, uint8_t **auth_token, uint32_t *auth_token_length,
+         bool *request_reenroll) {
+ 
++    std::lock_guard<std::mutex> guard(lock_);
++
+     if (enrolled_password_handle == NULL ||
+-            provided_password == NULL) {
++            enrolled_password_handle_length < sizeof(gatekeeper::password_handle_t) ||
++            provided_password == NULL || provided_password_length == 0) {
+         return -EINVAL;
+     }
+ 
+diff --git a/gatekeeper/SoftGateKeeperDevice.h b/gatekeeper/SoftGateKeeperDevice.h
+index eea6ef8..c9f36e0 100644
+--- a/gatekeeper/SoftGateKeeperDevice.h
++++ b/gatekeeper/SoftGateKeeperDevice.h
+@@ -20,6 +20,7 @@
+ #include "SoftGateKeeper.h"
+ 
+ #include <memory>
++#include <mutex>
+ 
+ using namespace gatekeeper;
+ 
+@@ -68,6 +69,7 @@ public:
+             const uint8_t *provided_password, uint32_t provided_password_length,
+             uint8_t **auth_token, uint32_t *auth_token_length, bool *request_reenroll);
+ private:
++    std::mutex lock_;
+     std::unique_ptr<SoftGateKeeper> impl_;
+ };
+ 

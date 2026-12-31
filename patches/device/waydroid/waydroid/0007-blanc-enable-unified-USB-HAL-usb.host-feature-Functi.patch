@@ -1,0 +1,71 @@
+From f408315b6b74b4e328104662b3d31a08ea4686fb Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 19:16:07 +0800
+Subject: [PATCH 07/17] blanc: enable unified USB HAL, usb.host feature,
+ FunctionFS MTP, and UDC state monitor
+
+---
+ configs/init.waydroid.vendor.rc                        | 3 +++
+ device.mk                                              | 8 ++++++++
+ overlay/frameworks/base/core/res/res/values/config.xml | 3 +++
+ 3 files changed, 14 insertions(+)
+
+diff --git a/configs/init.waydroid.vendor.rc b/configs/init.waydroid.vendor.rc
+index b764114..00ff12f 100644
+--- a/configs/init.waydroid.vendor.rc
++++ b/configs/init.waydroid.vendor.rc
+@@ -2,6 +2,9 @@ on early-init
+    exec -- /vendor/bin/sh -c "[ -c /dev/host_hwbinder ] && setprop ctl.stop vendor.gralloc-2-0"
+ 
+ on post-fs-data
++   # Publish mainline UDC name for UsbDeviceManager sysfs gadget state monitor
++   exec -- /vendor/bin/sh -c "udc=\$(ls /sys/class/udc 2>/dev/null | head -n 1); [ -z \"\$udc\" ] && udc=a600000.usb; setprop sys.usb.controller \"\$udc\""
++
+    # Create the directories used by the Wireless subsystem
+    mkdir /data/vendor/wifi 0771 wifi wifi
+    mkdir /data/vendor/wifi/wpa 0770 wifi wifi
+diff --git a/device.mk b/device.mk
+index 0bedaa6..96ccd4e 100644
+--- a/device.mk
++++ b/device.mk
+@@ -76,6 +76,11 @@ PRODUCT_PACKAGES += \
+ PRODUCT_PACKAGES += \
+     android.hardware.radio-service.blanc
+ 
++# Unified USB Port (IUsb V3) + USB Gadget (IUsbGadget V1) AIDL HAL
++# (bridged to host robot-usb-mgr via /run/robot-bridge/usb.sock)
++PRODUCT_PACKAGES += \
++    android.hardware.usb-service.blanc
++
+ # Camera
+ USE_CAMERA_V4L2_HAL := true
+ 
+@@ -305,6 +310,7 @@ PRODUCT_COPY_FILES += \
+     frameworks/native/data/etc/android.hardware.sensor.relative_humidity.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.relative_humidity.xml \
+     frameworks/native/data/etc/android.hardware.touchscreen.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.xml \
+     frameworks/native/data/etc/android.hardware.usb.accessory.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.usb.accessory.xml \
++    frameworks/native/data/etc/android.hardware.usb.host.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.usb.host.xml \
+     frameworks/native/data/etc/android.hardware.wifi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.xml \
+     frameworks/native/data/etc/android.hardware.wifi.direct.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.direct.xml \
+     frameworks/native/data/etc/android.software.sip.voip.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.sip.voip.xml \
+@@ -366,6 +372,8 @@ PRODUCT_PROPERTY_OVERRIDES += \
+     ro.sf.lcd_density=420 \
+     persist.waydroid.suspend=false \
+     persist.waydroid.multi_windows=false \
++    sys.usb.configfs=1 \
++    sys.usb.mtp.device_type=3 \
+     ro.hardware.gralloc=minigbm_gbm_mesa \
+     ro.hardware.egl=mesa \
+     ro.hardware.vulkan=freedreno \
+diff --git a/overlay/frameworks/base/core/res/res/values/config.xml b/overlay/frameworks/base/core/res/res/values/config.xml
+index 06eaad6..51fb9fb 100644
+--- a/overlay/frameworks/base/core/res/res/values/config.xml
++++ b/overlay/frameworks/base/core/res/res/values/config.xml
+@@ -60,4 +60,7 @@
+     <bool name="config_fold_lock_behavior">true</bool>
+     <bool name="config_windowManagerPauseRotationWhenUnfolding">true</bool>
+     <integer name="config_pauseRotationWhenUnfolding_displaySwitchTimeout">800</integer>
++
++    <!-- Mainline Linux 7.4 uses /sys/class/udc/<controller>/state instead of legacy android_usb -->
++    <bool name="config_enableUdcSysfsUsbStateUpdate">true</bool>
+ </resources>

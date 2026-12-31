@@ -1,0 +1,29 @@
+From da3236c8e514ce35403a4655a2d5a07c771318fd Mon Sep 17 00:00:00 2001
+From: moto-blanc-dev <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 13:33:43 +0800
+Subject: [PATCH 2/2] blanc: clamp EventHub absolute touch axis maximum to
+ width-1/height-1
+
+Change-Id: Ie0a23038bee2fb8d8050f64c317c1628e8372fc2
+---
+ services/inputflinger/reader/EventHub.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/services/inputflinger/reader/EventHub.cpp b/services/inputflinger/reader/EventHub.cpp
+index ccd6674..50ca694 100644
+--- a/services/inputflinger/reader/EventHub.cpp
++++ b/services/inputflinger/reader/EventHub.cpp
+@@ -721,11 +721,11 @@ bool EventHub::Device::populateAbsoluteAxisStates() {
+             switch(axis) {
+             case ABS_MT_POSITION_X:
+             case ABS_X:
+-                info.maximum = width;
++                info.maximum = (width > 0) ? (width - 1) : 0;
+                 break;
+             case ABS_MT_POSITION_Y:
+             case ABS_Y:
+-                info.maximum = height;
++                info.maximum = (height > 0) ? (height - 1) : 0;
+                 break;
+             case ABS_MT_SLOT:
+                 info.maximum = 9;

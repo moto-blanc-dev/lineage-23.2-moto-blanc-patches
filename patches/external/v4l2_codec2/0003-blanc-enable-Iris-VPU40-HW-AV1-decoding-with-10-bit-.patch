@@ -1,0 +1,148 @@
+From 795aa569172872fb2496f07cd50fb132be1542eb Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 23:12:57 +0800
+Subject: [PATCH 3/3] blanc: enable Iris VPU40 HW AV1 decoding with 10-bit SW
+ fallback
+
+Change-Id: I47915bc04ed41723c3824233a3cd765955c991e4
+---
+ components/DecodeComponent.cpp | 33 +++++++++++++++----
+ v4l2/V4L2Decoder.cpp           | 58 +++++++++++++++++++++++++++++++---
+ 2 files changed, 80 insertions(+), 11 deletions(-)
+
+diff --git a/components/DecodeComponent.cpp b/components/DecodeComponent.cpp
+index 00880d7..97b5643 100644
+--- a/components/DecodeComponent.cpp
++++ b/components/DecodeComponent.cpp
+@@ -422,11 +422,29 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
+     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
+     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
+ 
+-    if (mIntfImpl->getVideoCodec() == VideoCodec::VP9) {
+-        // The VP9 decoder does not support and does not need the Codec Specific Data (CSD):
+-        // https://www.webmproject.org/docs/container/#vp9-codec-feature-metadata-codecprivate.
+-        // The most of its content (profile, level, bit depth and chroma subsampling)
+-        // can be extracted directly from VP9 bitstream. Ignore CSD if it was passed.
++    if (mIntfImpl->getVideoCodec() == VideoCodec::VP9 ||
++        mIntfImpl->getVideoCodec() == VideoCodec::AV1) {
++        // VP9 and AV1 decoders do not consume MP4/MKV Codec Specific Data (CSD / av1C);
++        // sequence parameters are carried in-band in the bitstream.
++        if (mIntfImpl->getVideoCodec() == VideoCodec::AV1 &&
++            property_get_bool("ro.vendor.v4l2_codec2.disable_10bit", false)) {
++            // ISO BMFF AV1CodecConfigurationRecord (av1C):
++            // byte 0: marker(1)=1 | version(7)=1 (0x81)
++            // byte 2: seq_tier_0(1) | high_bitdepth(1) [0x40] | twelve_bit(1) [0x20] | ...
++            C2ReadView view = linearBlock.map().get();
++            if (view.error() == C2_OK && view.capacity() >= 4u && view.data()[0] == 0x81u &&
++                (view.data()[2] & 0x40u) != 0u) {
++                ALOGW("AV1 av1C CSD indicates >8-bit stream while disable_10bit=true; "
++                      "failing fast for SW decoder fallback");
++                reportError(C2_BAD_VALUE);
++                return;
++            }
++        }
++        // Release the CSD input buffer before reporting so isWorkDone() succeeds.
++        auto it = mWorksAtDecoder.find(bitstreamId);
++        if (it != mWorksAtDecoder.end() && !it->second->input.buffers.empty()) {
++            it->second->input.buffers.front().reset();
++        }
+         reportWorkIfFinished(bitstreamId);
+         return;
+     } else if ((!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::H264) ||
+@@ -535,9 +553,10 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
+     }
+     work->worklets.front()->output.buffers.emplace_back(std::move(buffer));
+ 
+-    // Check no-show frame by timestamps for VP8/VP9 cases before reporting the current work.
++    // Check no-show frame by timestamps for VP8/VP9/AV1 cases before reporting the current work.
+     if (mIntfImpl->getVideoCodec() == VideoCodec::VP8 ||
+-        mIntfImpl->getVideoCodec() == VideoCodec::VP9) {
++        mIntfImpl->getVideoCodec() == VideoCodec::VP9 ||
++        mIntfImpl->getVideoCodec() == VideoCodec::AV1) {
+         detectNoShowFrameWorksAndReportIfFinished(work->input.ordinal);
+     }
+ 
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index f83ab62..38cb47f 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -32,6 +32,52 @@ namespace {
+ // Extra buffers for transmitting in the whole video pipeline.
+ constexpr size_t kNumExtraOutputBuffers = 4;
+ 
++// Parse raw AV1 OBU headers in |data| to detect whether this buffer carries an OBU that triggers
++// sequence/resolution configuration (OBU_SEQUENCE_HEADER=1, OBU_FRAME_HEADER=3, OBU_FRAME=6).
++bool av1HasSequenceOrFrameObu(const uint8_t* data, size_t size) {
++    constexpr uint8_t kObuSequenceHeader = 1;
++    constexpr uint8_t kObuFrameHeader = 3;
++    constexpr uint8_t kObuFrame = 6;
++
++    size_t pos = 0;
++    while (pos < size) {
++        const uint8_t header = data[pos++];
++        // obu_forbidden_bit (MSB) must be 0 in valid AV1 OBU bitstreams.
++        if ((header & 0x80u) != 0u) {
++            return false;
++        }
++        const uint8_t obuType = (header >> 3) & 0x0fu;
++        const bool hasExtension = (header & 0x04u) != 0u;
++        const bool hasSizeField = (header & 0x02u) != 0u;
++
++        if (obuType == kObuSequenceHeader || obuType == kObuFrameHeader || obuType == kObuFrame) {
++            return true;
++        }
++        if (hasExtension) {
++            if (pos >= size) return false;
++            pos++;
++        }
++        if (!hasSizeField) {
++            break;
++        }
++        uint64_t obuSize = 0;
++        bool validLeb = false;
++        for (int i = 0; i < 8 && pos < size; ++i) {
++            const uint8_t byte = data[pos++];
++            obuSize |= static_cast<uint64_t>(byte & 0x7fu) << (7 * i);
++            if ((byte & 0x80u) == 0u) {
++                validLeb = true;
++                break;
++            }
++        }
++        if (!validLeb || obuSize > size - pos) {
++            return false;
++        }
++        pos += static_cast<size_t>(obuSize);
++    }
++    return false;
++}
++
+ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
+     C2ReadView view = input.map().get();
+     if (view.error() != C2_OK || view.capacity() == 0) {
+@@ -61,8 +107,7 @@ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec
+         // 0 - key frame; 1 - interframe;
+         return ((pos[0] & kVP8FrameTypeMask) == 0);
+     case VideoCodec::AV1:
+-        // This is not easily checked and is not breaking to ignore
+-        break;
++        return av1HasSequenceOrFrameObu(view.data(), view.capacity());
+     }
+ 
+     return false;
+@@ -893,9 +938,14 @@ bool V4L2Decoder::changeResolution() {
+ 
+ bool V4L2Decoder::setupOutputFormat(const ui::Size& size, const uint32_t requestedpixfmt) {
+     const bool disable10Bit = property_get_bool("ro.vendor.v4l2_codec2.disable_10bit", false);
++    if (disable10Bit && requestedpixfmt == Fourcc::P010) {
++        ALOGW("Decoder requested 10-bit output format (%s) while disable_10bit=true; "
++              "rejecting stream for SW fallback",
++              fourccToString(requestedpixfmt).c_str());
++        return false;
++    }
+     if (requestedpixfmt != 0) {
+-        if (!(disable10Bit && requestedpixfmt == Fourcc::P010) &&
+-            std::find(kSupportedOutputFourccs.begin(), kSupportedOutputFourccs.end(),
++        if (std::find(kSupportedOutputFourccs.begin(), kSupportedOutputFourccs.end(),
+                       requestedpixfmt) != kSupportedOutputFourccs.end()) {
+             if (mOutputQueue->setFormat(requestedpixfmt, size, 0) != std::nullopt) {
+                 return true;

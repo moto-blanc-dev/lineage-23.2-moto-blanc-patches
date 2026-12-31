@@ -1,0 +1,27 @@
+From 6635292e16d4ded85683e3b3dad859a8766905d3 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 12:11:45 +0800
+Subject: [PATCH] blanc: remove LineageOS Updater from product packages
+
+Change-Id: Ic9a01ddf15ca06e3a4466c6f570b5870c499581f
+---
+ config/common.mk | 6 +-----
+ 1 file changed, 1 insertion(+), 5 deletions(-)
+
+diff --git a/config/common.mk b/config/common.mk
+index 903fcd0..3d4da14 100644
+--- a/config/common.mk
++++ b/config/common.mk
+@@ -154,11 +154,7 @@ PRODUCT_PACKAGES += \
+ endif
+ 
+ PRODUCT_PACKAGES += \
+-    LineageSettingsProvider \
+-    Updater
+-
+-PRODUCT_COPY_FILES += \
+-    vendor/lineage/prebuilt/common/etc/init/init.lineage-updater.rc:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/init/init.lineage-updater.rc
++    LineageSettingsProvider
+ 
+ # Config
+ PRODUCT_PACKAGES += \

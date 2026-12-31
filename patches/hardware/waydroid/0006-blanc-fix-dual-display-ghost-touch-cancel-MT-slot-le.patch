@@ -1,0 +1,741 @@
+From 60066e80a7084c4ded8467fb9cf8b317c9ae37fd Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 18:07:45 +0800
+Subject: [PATCH 06/20] blanc: fix dual-display ghost touch cancel, MT slot
+ leaks, and pipe reset
+
+Fix ghost touches after inner (DSI-2) <-> outer (DSI-1) display switches in both hwcomposer.blanc and fallback hwcomposer.waydroid:
+
+- hwcomposer_blanc (BlancHwc2):
+  * Cancel active touches atomically with two-frame MT_TOOL_PALM -> MT_TOOL_FINGER + ABS_MT_TRACKING_ID=-1 sequence (prevents cancelled fold touches turning into taps and closes all occupied slotTouchIds/slotTrackingIds even if mActiveTouches diverged).
+  * Cancel per-display touches immediately on setPowerMode(OFF), reject touch-down on OFF displays, and cancel all touches on Wayland disconnect or WL_SEAT_CAPABILITY_TOUCH removal.
+  * Close any existing slot if a duplicate Wayland touch id arrives on onTouchDown (prevents permanent stuck ABS_MT_TRACKING_ID leaks), use unique monotonic tracking IDs (1..65535), send ABS_MT_TOOL_TYPE=MT_TOOL_FINGER on down, omit redundant tracking ID writes on motion, and retry critical UP/CANCEL FIFO writes on EAGAIN.
+
+- hwcomposer (wayland-hwc):
+  * Fix reset_input_pipe() FD leak and stuck touch slots: atomically palm-cancel open MT slots before closing the old FIFO FD and recreating the node.
+  * Guard create_touch_id() < 0, serialize touch FIFO writes under input_mutex with EAGAIN retry on UP/CANCEL and EPIPE reopen, reset MT_TOOL_FINGER on down, and cancel active slots on touch capability removal / reconnect / teardown.
+---
+ hwcomposer/wayland-hwc.cpp     | 197 ++++++++++++++++++++-----------
+ hwcomposer_blanc/BlancHwc2.cpp | 210 ++++++++++++++++++++++++++-------
+ hwcomposer_blanc/BlancHwc2.h   |  15 ++-
+ 3 files changed, 310 insertions(+), 112 deletions(-)
+
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index 9a3d8b3..89ff2f1 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -307,6 +307,8 @@ ensure_input_pipe(int input_type)
+     chown(INPUT_PIPE_NAME[input_type], 1000, 1000);
+ }
+ 
++static void cancel_touch_slots_locked(struct display *display, const struct wl_conn *conn);
++
+ /* Recreate the node so InputFlinger reopens it -- that is how a display
+  * geometry change reaches the touchscreen. Runs on the resize worker while
+  * connection threads write events, so it takes the lock ensure_pipe uses. */
+@@ -314,7 +316,13 @@ void
+ reset_input_pipe(struct display *display, int input_type)
+ {
+     std::scoped_lock lock(display->input_mutex);
+-    display->input_fd[input_type] = -1;
++    if (input_type == INPUT_TOUCH) {
++        cancel_touch_slots_locked(display, nullptr);
++    }
++    if (display->input_fd[input_type] >= 0) {
++        close(display->input_fd[input_type]);
++        display->input_fd[input_type] = -1;
++    }
+     remove(INPUT_PIPE_NAME[input_type]);
+     ensure_input_pipe(input_type);
+ }
+@@ -1367,14 +1375,9 @@ window::layer& window::create_new_layer() {
+ }
+ 
+ static int
+-ensure_pipe(struct display* display, int input_type)
++ensure_pipe_locked(struct display* display, int input_type)
+ {
+     if (display->input_fd[input_type] == -1) {
+-        /* Two connections' dispatch threads can reach this at once; without
+-         * the lock one of the two opens leaks. */
+-        std::scoped_lock lock(display->input_mutex);
+-        if (display->input_fd[input_type] != -1)
+-            return 0;
+         display->input_fd[input_type] = open(INPUT_PIPE_NAME[input_type], O_WRONLY | O_NONBLOCK);
+         if (display->input_fd[input_type] == -1) {
+             ALOGE("Failed to open pipe to InputFlinger: %s", strerror(errno));
+@@ -1384,6 +1387,18 @@ ensure_pipe(struct display* display, int input_type)
+     return 0;
+ }
+ 
++static int
++ensure_pipe(struct display* display, int input_type)
++{
++    if (display->input_fd[input_type] == -1) {
++        /* Two connections' dispatch threads can reach this at once; without
++         * the lock one of the two opens leaks. */
++        std::scoped_lock lock(display->input_mutex);
++        return ensure_pipe_locked(display, input_type);
++    }
++    return 0;
++}
++
+ #define ADD_EVENT(type_, code_, value_)            \
+     event[n].time.tv_sec = rt.tv_sec;              \
+     event[n].time.tv_usec = rt.tv_nsec / 1000;     \
+@@ -2508,16 +2523,92 @@ flush_touch_id(const struct wl_conn *conn, int id)
+     return -1;
+ }
+ 
+-/* Drop this connection's slots without touching anyone else's. */
++static bool
++write_touch_events_locked(struct display *display, const struct input_event *events,
++                          size_t count, bool critical)
++{
++    if (!events || count == 0)
++        return false;
++    if (ensure_pipe_locked(display, INPUT_TOUCH))
++        return false;
++
++    const size_t bytes = count * sizeof(struct input_event);
++    for (int attempt = 0; attempt < (critical ? 6 : 2); attempt++) {
++        ssize_t res = write(display->input_fd[INPUT_TOUCH], events, bytes);
++        if (res == static_cast<ssize_t>(bytes))
++            return true;
++        if (res < 0 && errno == EINTR)
++            continue;
++        if (res < 0 && errno == EAGAIN && critical) {
++            usleep(1000);
++            continue;
++        }
++        if (res < 0 && (errno == EPIPE || errno == EBADF)) {
++            close(display->input_fd[INPUT_TOUCH]);
++            display->input_fd[INPUT_TOUCH] = -1;
++        }
++        ALOGE("Failed to write touch event for InputFlinger: %s", strerror(errno));
++        return false;
++    }
++    return false;
++}
++
++static void
++cancel_touch_slots_locked(struct display *display, const struct wl_conn *conn)
++{
++    bool active_slots[MAX_TOUCHPOINTS] = {};
++    size_t count = 0;
++
++    for (int i = 0; i < MAX_TOUCHPOINTS; i++) {
++        if (display->touch_id[i].conn != nullptr &&
++            (conn == nullptr || display->touch_id[i].conn == conn)) {
++            active_slots[i] = true;
++            display->touch_id[i] = {};
++            count++;
++        }
++    }
++    if (count == 0)
++        return;
++
++    if (display->input_fd[INPUT_TOUCH] < 0)
++        return;
++
++    struct timespec rt {};
++    if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
++        ALOGE("%s:%d error in touch clock_gettime: %s",
++              __FILE__, __LINE__, strerror(errno));
++    }
++
++    struct input_event event[MAX_TOUCHPOINTS * 3 + 1];
++    unsigned int n = 0;
++    for (int i = 0; i < MAX_TOUCHPOINTS; i++) {
++        if (!active_slots[i])
++            continue;
++        ADD_EVENT(EV_ABS, ABS_MT_SLOT, i);
++        ADD_EVENT(EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
++    }
++    ADD_EVENT(EV_SYN, SYN_REPORT, 0);
++    (void)write_touch_events_locked(display, event, n, true);
++
++    n = 0;
++    for (int i = 0; i < MAX_TOUCHPOINTS; i++) {
++        if (!active_slots[i])
++            continue;
++        ADD_EVENT(EV_ABS, ABS_MT_SLOT, i);
++        ADD_EVENT(EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
++        ADD_EVENT(EV_ABS, ABS_MT_TRACKING_ID, -1);
++    }
++    ADD_EVENT(EV_SYN, SYN_REPORT, 0);
++    (void)write_touch_events_locked(display, event, n, true);
++}
++
++/* Cancel and drop this connection's slots without touching anyone else's. */
+ static void
+ clear_touch_ids(const struct wl_conn *conn)
+ {
+     struct display *display = conn->dpy;
+     std::scoped_lock lock(display->input_mutex);
+-    for (auto &slot : display->touch_id) {
+-        if (slot.conn == conn)
+-            slot = {};
+-    }
++    cancel_touch_slots_locked(display, conn);
+ }
+ 
+ /* MotionEvent actions, see android/input.h */
+@@ -2656,10 +2747,9 @@ touch_handle_down(void *data, struct wl_touch *,
+         ALOGW("wl-health: touch down on %s while Android dozes (screen_on=%d)",
+               conn->is_ctl ? "ctl" : std::to_string(conn->task_id).c_str(), conn->dpy->screen_on);
+     struct display *display = conn->dpy;
+-    struct input_event event[6];
+     struct timespec rt;
+     int x, y;
+-    unsigned int res, n = 0;
++    unsigned int n = 0;
+ 
+     if (ensure_pipe(display, INPUT_TOUCH))
+         return;
+@@ -2674,6 +2764,8 @@ touch_handle_down(void *data, struct wl_touch *,
+         return;
+ 
+     int touch_id = create_touch_id(conn, id);
++    if (touch_id < 0)
++        return;
+ 
+     /* The compositor's time, not ours: touch can arrive in bursts. */
+     wl_touch_timespec(time, &rt);
+@@ -2684,16 +2776,20 @@ touch_handle_down(void *data, struct wl_touch *,
+         y = static_cast<int>(lroundf(fy));
+     }
+ 
++    struct input_event event[7];
+     ADD_EVENT(EV_ABS, ABS_MT_SLOT, touch_id);
+     ADD_EVENT(EV_ABS, ABS_MT_TRACKING_ID, touch_id);
++    ADD_EVENT(EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
+     ADD_EVENT(EV_ABS, ABS_MT_POSITION_X, x);
+     ADD_EVENT(EV_ABS, ABS_MT_POSITION_Y, y);
+     ADD_EVENT(EV_ABS, ABS_MT_PRESSURE, 50);
+     ADD_EVENT(EV_SYN, SYN_REPORT, 0);
+ 
+-    res = write(display->input_fd[INPUT_TOUCH], &event, sizeof(event));
+-    if (res < sizeof(event))
+-        ALOGE("Failed to write event for InputFlinger: %s", strerror(errno));
++    std::scoped_lock lock(display->input_mutex);
++    if (!write_touch_events_locked(display, event, n, false)) {
++        if (display->touch_id[touch_id].conn == conn && display->touch_id[touch_id].id == id)
++            display->touch_id[touch_id] = {};
++    }
+ }
+ 
+ static void
+@@ -2702,9 +2798,9 @@ touch_handle_up(void *data, struct wl_touch *,
+ {
+     struct wl_conn *conn = (struct wl_conn *)data;
+     struct display *display = conn->dpy;
+-    struct input_event event[3];
++    struct input_event event[4];
+     struct timespec rt;
+-    unsigned int res, n = 0;
++    unsigned int n = 0;
+ 
+     auto &t = conn->task_touch;
+     if (t.state == wl_conn::task_touch::TASK) {
+@@ -2729,19 +2825,16 @@ touch_handle_up(void *data, struct wl_touch *,
+     int touch_id = flush_touch_id(conn, id);
+     // Might not exist if we discarded the down event due to a NULL surface
+     if (touch_id != -1) {
+-        if (ensure_pipe(display, INPUT_TOUCH))
+-            return;
+-
+         wl_touch_timespec(time, &rt);
+         conn->touch_surfaces[id] = NULL;
+ 
+         ADD_EVENT(EV_ABS, ABS_MT_SLOT, touch_id);
++        ADD_EVENT(EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
+         ADD_EVENT(EV_ABS, ABS_MT_TRACKING_ID, -1);
+         ADD_EVENT(EV_SYN, SYN_REPORT, 0);
+ 
+-        res = write(display->input_fd[INPUT_TOUCH], &event, sizeof(event));
+-        if (res < sizeof(event))
+-            ALOGE("Failed to write event for InputFlinger: %s", strerror(errno));
++        std::scoped_lock lock(display->input_mutex);
++        (void)write_touch_events_locked(display, event, n, true);
+     }
+ }
+ 
+@@ -2751,10 +2844,10 @@ touch_handle_motion(void *data, struct wl_touch *,
+ {
+     struct wl_conn *conn = (struct wl_conn *)data;
+     struct display *display = conn->dpy;
+-    struct input_event event[6];
++    struct input_event event[5];
+     struct timespec rt;
+     int x, y;
+-    unsigned int res, n = 0;
++    unsigned int n = 0;
+ 
+     auto &t = conn->task_touch;
+     if (t.state == wl_conn::task_touch::TASK) {
+@@ -2773,9 +2866,6 @@ touch_handle_motion(void *data, struct wl_touch *,
+     int touch_id = get_touch_id(conn, id);
+     // Might not exist if we discarded the down event due to a NULL surface
+     if (touch_id != -1) {
+-        if (ensure_pipe(display, INPUT_TOUCH))
+-            return;
+-
+         wl_touch_timespec(time, &rt);
+         auto ts = conn->touch_surfaces.find(id);
+         float fx, fy;
+@@ -2785,15 +2875,13 @@ touch_handle_motion(void *data, struct wl_touch *,
+         y = static_cast<int>(lroundf(fy));
+ 
+         ADD_EVENT(EV_ABS, ABS_MT_SLOT, touch_id);
+-        ADD_EVENT(EV_ABS, ABS_MT_TRACKING_ID, touch_id);
+         ADD_EVENT(EV_ABS, ABS_MT_POSITION_X, x);
+         ADD_EVENT(EV_ABS, ABS_MT_POSITION_Y, y);
+         ADD_EVENT(EV_ABS, ABS_MT_PRESSURE, 50);
+         ADD_EVENT(EV_SYN, SYN_REPORT, 0);
+ 
+-        res = write(display->input_fd[INPUT_TOUCH], &event, sizeof(event));
+-        if (res < sizeof(event))
+-            ALOGE("Failed to write event for InputFlinger: %s", strerror(errno));
++        std::scoped_lock lock(display->input_mutex);
++        (void)write_touch_events_locked(display, event, n, false);
+     }
+ }
+ 
+@@ -2810,10 +2898,6 @@ touch_handle_cancel(void *data, struct wl_touch *)
+ {
+     struct wl_conn *conn = (struct wl_conn *)data;
+     struct display *display = conn->dpy;
+-    struct input_event event[6];
+-    struct timespec rt;
+-    unsigned int res, n;
+-    int i, id;
+ 
+     if (conn->task_touch.state == wl_conn::task_touch::TASK) {
+         send_task_touch(conn, kActionCancel);
+@@ -2822,39 +2906,14 @@ touch_handle_cancel(void *data, struct wl_touch *)
+     }
+     conn->task_touch = {};
+ 
+-    if (ensure_pipe(display, INPUT_TOUCH))
+-        return;
+-
+-    if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
+-       ALOGE("%s:%d error in touch clock_gettime: %s",
+-            __FILE__, __LINE__, strerror(errno));
+-    }
+-
+-    // Cancel this connection's touch points; other connections keep theirs.
+-    for (i = 0; i < MAX_TOUCHPOINTS; i++) {
++    std::scoped_lock lock(display->input_mutex);
++    for (int i = 0; i < MAX_TOUCHPOINTS; i++) {
+         if (display->touch_id[i].conn == conn) {
+-            id = display->touch_id[i].id;
+-            {
+-                std::scoped_lock lock(display->input_mutex);
+-                display->touch_id[i] = {};
+-            }
+-            conn->touch_surfaces[id] = NULL;
+-
+-            n = 0;
+-            // Turn finger into palm.
+-            ADD_EVENT(EV_ABS, ABS_MT_SLOT, i);
+-            ADD_EVENT(EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
+-            ADD_EVENT(EV_SYN, SYN_REPORT, 0);
+-            // Lift off.
+-            ADD_EVENT(EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
+-            ADD_EVENT(EV_ABS, ABS_MT_TRACKING_ID, -1);
+-            ADD_EVENT(EV_SYN, SYN_REPORT, 0);
+-
+-            res = write(display->input_fd[INPUT_TOUCH], &event, sizeof(event));
+-            if (res < sizeof(event))
+-                ALOGE("Failed to write event for InputFlinger: %s", strerror(errno));
++            conn->touch_surfaces[display->touch_id[i].id] = NULL;
+         }
+     }
++    (void)ensure_pipe_locked(display, INPUT_TOUCH);
++    cancel_touch_slots_locked(display, conn);
+ }
+ 
+ static void
+@@ -3166,6 +3225,7 @@ seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t wl_caps)
+         wl_touch_set_user_data(conn->touch, conn);
+         wl_touch_add_listener(conn->touch, &touch_listener, conn);
+     } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && conn->touch) {
++        clear_touch_ids(conn);
+         wl_touch_destroy(conn->touch);
+         conn->touch = NULL;
+     }
+@@ -4063,6 +4123,7 @@ static void wl_conn_reconnect_backoff(struct wl_conn *conn) {
+ }
+ 
+ static void wl_conn_reconnect(struct wl_conn *conn) {
++    clear_touch_ids(conn);
+     conn->layers.clear();
+     conn->touch_surfaces.clear();
+     conn->task_touch = {};
+diff --git a/hwcomposer_blanc/BlancHwc2.cpp b/hwcomposer_blanc/BlancHwc2.cpp
+index 29d6e08..d56310e 100644
+--- a/hwcomposer_blanc/BlancHwc2.cpp
++++ b/hwcomposer_blanc/BlancHwc2.cpp
+@@ -657,6 +657,8 @@ void BlancHwc2Device::initDisplaySpecs() {
+         mDisplays[i].spec = kDisplaySpecs[i];
+         mDisplays[i].edid = buildEdid(kDisplaySpecs[i]);
+         mDisplays[i].slotTouchIds.fill(-1);
++        mDisplays[i].slotTrackingIds.fill(-1);
++        mDisplays[i].displayOff.store(false, std::memory_order_relaxed);
+         gXdgCtx[i] = {this, i};
+     }
+ }
+@@ -1316,6 +1318,7 @@ int32_t BlancHwc2Device::setPowerMode(hwc2_display_t display, int32_t mode) {
+     {
+         std::lock_guard<std::mutex> lock(mStateMutex);
+         auto& dpy = mDisplays[display];
++        dpy.displayOff.store(mode == HWC2_POWER_MODE_OFF, std::memory_order_release);
+         if (!dpy.powerModeSent || dpy.powerMode != mode) {
+             dpy.powerMode = mode;
+             dpy.powerModeSent = true;
+@@ -1323,6 +1326,10 @@ int32_t BlancHwc2Device::setPowerMode(hwc2_display_t display, int32_t mode) {
+         }
+     }
+ 
++    if (mode == HWC2_POWER_MODE_OFF) {
++        cancelDisplayTouches(static_cast<size_t>(display));
++    }
++
+     if (changed) {
+         ALOGI("setPowerMode(display=%" PRIu64 " port=%u) -> %s",
+               display, mDisplays[display].spec.port, powerModeToStr(mode));
+@@ -1578,6 +1585,7 @@ void BlancHwc2Device::onSeatCapabilities(uint32_t caps) {
+         mWlTouch = wl_seat_get_touch(mWlSeat);
+         wl_touch_add_listener(mWlTouch, &kTouchListener, this);
+     } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && mWlTouch) {
++        cancelAllTouches();
+         wl_touch_destroy(mWlTouch);
+         mWlTouch = nullptr;
+     }
+@@ -1688,6 +1696,7 @@ void BlancHwc2Device::destroyBufferLocked(CachedBuffer* buf) {
+ }
+ 
+ void BlancHwc2Device::disconnectWaylandLocked() {
++    cancelAllTouches();
+     for (size_t i = 0; i < kNumDisplays; i++) {
+         auto& dpy = mDisplays[i];
+         for (auto& b : dpy.buffers) {
+@@ -2187,42 +2196,141 @@ int BlancHwc2Device::ensureAuxPipeLocked(int& fd, const char* path) {
+     return fd;
+ }
+ 
+-void BlancHwc2Device::writeTouchDownLocked(size_t displayIdx, int slot, int x, int y,
+-                                           uint32_t timeMs) {
++bool BlancHwc2Device::writeTouchEventsLocked(size_t displayIdx, const struct input_event* ev,
++                                             size_t count, bool critical) {
++    if (displayIdx >= kNumDisplays || !ev || count == 0) return false;
+     int fd = ensureTouchPipeLocked(displayIdx);
+-    if (fd < 0) return;
++    if (fd < 0) return false;
++
++    const size_t bytes = count * sizeof(struct input_event);
++    for (int attempt = 0; attempt < (critical ? 6 : 2); attempt++) {
++        ssize_t n = write(fd, ev, bytes);
++        if (n == static_cast<ssize_t>(bytes)) {
++            return true;
++        }
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n < 0 && errno == EAGAIN && critical) {
++            usleep(1000);
++            continue;
++        }
++        if (n < 0 && (errno == EPIPE || errno == EBADF)) {
++            close(fd);
++            mDisplays[displayIdx].touchPipeFd = -1;
++        }
++        return false;
++    }
++    return false;
++}
+ 
++bool BlancHwc2Device::writeTouchDownLocked(size_t displayIdx, int slot, int32_t trackingId,
++                                           int x, int y, uint32_t timeMs) {
+     struct timespec rt = wlTouchTimespec(timeMs);
+-    struct input_event ev[6];
++    struct input_event ev[7];
+     fillInputEvent(ev[0], rt, EV_ABS, ABS_MT_SLOT, slot);
+-    fillInputEvent(ev[1], rt, EV_ABS, ABS_MT_TRACKING_ID, slot);
+-    fillInputEvent(ev[2], rt, EV_ABS, ABS_MT_POSITION_X, x);
+-    fillInputEvent(ev[3], rt, EV_ABS, ABS_MT_POSITION_Y, y);
+-    fillInputEvent(ev[4], rt, EV_ABS, ABS_MT_PRESSURE, 50);
+-    fillInputEvent(ev[5], rt, EV_SYN, SYN_REPORT, 0);
+-
+-    ssize_t n = write(fd, ev, sizeof(ev));
+-    if (n < 0 && (errno == EPIPE || errno == EBADF)) {
+-        close(fd);
+-        mDisplays[displayIdx].touchPipeFd = -1;
+-    }
++    fillInputEvent(ev[1], rt, EV_ABS, ABS_MT_TRACKING_ID, trackingId);
++    fillInputEvent(ev[2], rt, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
++    fillInputEvent(ev[3], rt, EV_ABS, ABS_MT_POSITION_X, x);
++    fillInputEvent(ev[4], rt, EV_ABS, ABS_MT_POSITION_Y, y);
++    fillInputEvent(ev[5], rt, EV_ABS, ABS_MT_PRESSURE, 50);
++    fillInputEvent(ev[6], rt, EV_SYN, SYN_REPORT, 0);
++    return writeTouchEventsLocked(displayIdx, ev, 7, false);
+ }
+ 
+-void BlancHwc2Device::writeTouchUpLocked(size_t displayIdx, int slot, uint32_t timeMs) {
+-    int fd = ensureTouchPipeLocked(displayIdx);
+-    if (fd < 0) return;
++bool BlancHwc2Device::writeTouchMotionLocked(size_t displayIdx, int slot, int x, int y,
++                                             uint32_t timeMs) {
++    struct timespec rt = wlTouchTimespec(timeMs);
++    struct input_event ev[5];
++    fillInputEvent(ev[0], rt, EV_ABS, ABS_MT_SLOT, slot);
++    fillInputEvent(ev[1], rt, EV_ABS, ABS_MT_POSITION_X, x);
++    fillInputEvent(ev[2], rt, EV_ABS, ABS_MT_POSITION_Y, y);
++    fillInputEvent(ev[3], rt, EV_ABS, ABS_MT_PRESSURE, 50);
++    fillInputEvent(ev[4], rt, EV_SYN, SYN_REPORT, 0);
++    return writeTouchEventsLocked(displayIdx, ev, 5, false);
++}
+ 
++bool BlancHwc2Device::writeTouchUpLocked(size_t displayIdx, int slot, uint32_t timeMs) {
+     struct timespec rt = wlTouchTimespec(timeMs);
+-    struct input_event ev[3];
++    struct input_event ev[4];
+     fillInputEvent(ev[0], rt, EV_ABS, ABS_MT_SLOT, slot);
+-    fillInputEvent(ev[1], rt, EV_ABS, ABS_MT_TRACKING_ID, -1);
+-    fillInputEvent(ev[2], rt, EV_SYN, SYN_REPORT, 0);
++    fillInputEvent(ev[1], rt, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
++    fillInputEvent(ev[2], rt, EV_ABS, ABS_MT_TRACKING_ID, -1);
++    fillInputEvent(ev[3], rt, EV_SYN, SYN_REPORT, 0);
++    return writeTouchEventsLocked(displayIdx, ev, 4, true);
++}
+ 
+-    ssize_t n = write(fd, ev, sizeof(ev));
+-    if (n < 0 && (errno == EPIPE || errno == EBADF)) {
+-        close(fd);
+-        mDisplays[displayIdx].touchPipeFd = -1;
++void BlancHwc2Device::cancelDisplayTouchesLocked(size_t displayIdx, uint32_t timeMs) {
++    if (displayIdx >= kNumDisplays) return;
++
++    std::array<bool, kMaxTouchSlots> activeSlots{};
++    size_t numActive = 0;
++
++    auto& dpy = mDisplays[displayIdx];
++    for (int s = 0; s < kMaxTouchSlots; s++) {
++        if (dpy.slotTouchIds[s] != -1 || dpy.slotTrackingIds[s] != -1) {
++            activeSlots[s] = true;
++            dpy.slotTouchIds[s] = -1;
++            dpy.slotTrackingIds[s] = -1;
++            numActive++;
++        }
++    }
++
++    for (auto it = mActiveTouches.begin(); it != mActiveTouches.end();) {
++        if (it->second.first == displayIdx) {
++            int s = it->second.second;
++            if (s >= 0 && s < kMaxTouchSlots && !activeSlots[s]) {
++                activeSlots[s] = true;
++                numActive++;
++            }
++            it = mActiveTouches.erase(it);
++        } else {
++            ++it;
++        }
++    }
++
++    if (numActive == 0) return;
++
++    struct timespec rt = wlTouchTimespec(timeMs);
++
++    // Frame 1: mark every active slot on this display as MT_TOOL_PALM atomically so
++    // Android InputFlinger dispatches ACTION_CANCEL instead of an unintended tap ACTION_UP.
++    struct input_event palmEv[kMaxTouchSlots * 2 + 1];
++    size_t n = 0;
++    for (int s = 0; s < kMaxTouchSlots; s++) {
++        if (!activeSlots[s]) continue;
++        fillInputEvent(palmEv[n++], rt, EV_ABS, ABS_MT_SLOT, s);
++        fillInputEvent(palmEv[n++], rt, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
+     }
++    fillInputEvent(palmEv[n++], rt, EV_SYN, SYN_REPORT, 0);
++    (void)writeTouchEventsLocked(displayIdx, palmEv, n, true);
++
++    // Frame 2: reset tool type to FINGER and release all slots atomically.
++    struct input_event liftEv[kMaxTouchSlots * 3 + 1];
++    n = 0;
++    for (int s = 0; s < kMaxTouchSlots; s++) {
++        if (!activeSlots[s]) continue;
++        fillInputEvent(liftEv[n++], rt, EV_ABS, ABS_MT_SLOT, s);
++        fillInputEvent(liftEv[n++], rt, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
++        fillInputEvent(liftEv[n++], rt, EV_ABS, ABS_MT_TRACKING_ID, -1);
++    }
++    fillInputEvent(liftEv[n++], rt, EV_SYN, SYN_REPORT, 0);
++    (void)writeTouchEventsLocked(displayIdx, liftEv, n, true);
++}
++
++void BlancHwc2Device::cancelDisplayTouches(size_t displayIdx) {
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    uint32_t nowMs = static_cast<uint32_t>(monotonicTimeNs() / 1000000LL);
++    cancelDisplayTouchesLocked(displayIdx, nowMs);
++}
++
++void BlancHwc2Device::cancelAllTouches() {
++    std::lock_guard<std::mutex> lock(mInputMutex);
++    uint32_t nowMs = static_cast<uint32_t>(monotonicTimeNs() / 1000000LL);
++    for (size_t i = 0; i < kNumDisplays; i++) {
++        cancelDisplayTouchesLocked(i, nowMs);
++    }
++    mActiveTouches.clear();
+ }
+ 
+ void BlancHwc2Device::onTouchDown(uint32_t timeMs, struct wl_surface* surface, int32_t id,
+@@ -2236,24 +2344,48 @@ void BlancHwc2Device::onTouchDown(uint32_t timeMs, struct wl_surface* surface, i
+         }
+     }
+     if (displayIdx >= kNumDisplays) return;
++    if (mDisplays[displayIdx].displayOff.load(std::memory_order_acquire)) return;
+ 
+     int x = std::clamp<int>(wl_fixed_to_int(xw), 0, mDisplays[displayIdx].spec.width);
+     int y = std::clamp<int>(wl_fixed_to_int(yw), 0, mDisplays[displayIdx].spec.height);
+ 
+     std::lock_guard<std::mutex> lock(mInputMutex);
++
++    // If this Wayland touch id was somehow still open, close its prior slot cleanly
++    // so we never leak an open ABS_MT_TRACKING_ID in Android InputReader.
++    auto existing = mActiveTouches.find(id);
++    if (existing != mActiveTouches.end()) {
++        size_t oldDisplay = existing->second.first;
++        int oldSlot = existing->second.second;
++        mActiveTouches.erase(existing);
++        if (oldDisplay < kNumDisplays && oldSlot >= 0 && oldSlot < kMaxTouchSlots) {
++            mDisplays[oldDisplay].slotTouchIds[oldSlot] = -1;
++            mDisplays[oldDisplay].slotTrackingIds[oldSlot] = -1;
++            (void)writeTouchUpLocked(oldDisplay, oldSlot, timeMs);
++        }
++    }
++
+     auto& slots = mDisplays[displayIdx].slotTouchIds;
+     int slot = -1;
+     for (int s = 0; s < kMaxTouchSlots; s++) {
+         if (slots[s] == -1) {
+             slot = s;
+-            slots[s] = id;
+             break;
+         }
+     }
+     if (slot < 0) return;
+ 
++    int32_t trackingId = mNextTrackingId++;
++    if (mNextTrackingId <= 0 || mNextTrackingId > 65535) {
++        mNextTrackingId = 1;
++    }
++
++    if (!writeTouchDownLocked(displayIdx, slot, trackingId, x, y, timeMs)) {
++        return;
++    }
++    slots[slot] = id;
++    mDisplays[displayIdx].slotTrackingIds[slot] = trackingId;
+     mActiveTouches[id] = {displayIdx, slot};
+-    writeTouchDownLocked(displayIdx, slot, x, y, timeMs);
+ }
+ 
+ void BlancHwc2Device::onTouchMotion(uint32_t timeMs, int32_t id, wl_fixed_t xw, wl_fixed_t yw) {
+@@ -2262,9 +2394,13 @@ void BlancHwc2Device::onTouchMotion(uint32_t timeMs, int32_t id, wl_fixed_t xw,
+     if (it == mActiveTouches.end()) return;
+     size_t displayIdx = it->second.first;
+     int slot = it->second.second;
++    if (mDisplays[displayIdx].displayOff.load(std::memory_order_acquire)) {
++        cancelDisplayTouchesLocked(displayIdx, timeMs);
++        return;
++    }
+     int x = std::clamp<int>(wl_fixed_to_int(xw), 0, mDisplays[displayIdx].spec.width);
+     int y = std::clamp<int>(wl_fixed_to_int(yw), 0, mDisplays[displayIdx].spec.height);
+-    writeTouchDownLocked(displayIdx, slot, x, y, timeMs);
++    (void)writeTouchMotionLocked(displayIdx, slot, x, y, timeMs);
+ }
+ 
+ void BlancHwc2Device::onTouchUp(uint32_t timeMs, int32_t id) {
+@@ -2274,25 +2410,15 @@ void BlancHwc2Device::onTouchUp(uint32_t timeMs, int32_t id) {
+     size_t displayIdx = it->second.first;
+     int slot = it->second.second;
+     mActiveTouches.erase(it);
+-    if (slot >= 0 && slot < kMaxTouchSlots) {
++    if (displayIdx < kNumDisplays && slot >= 0 && slot < kMaxTouchSlots) {
+         mDisplays[displayIdx].slotTouchIds[slot] = -1;
++        mDisplays[displayIdx].slotTrackingIds[slot] = -1;
++        (void)writeTouchUpLocked(displayIdx, slot, timeMs);
+     }
+-    writeTouchUpLocked(displayIdx, slot, timeMs);
+ }
+ 
+ void BlancHwc2Device::onTouchCancel() {
+-    std::lock_guard<std::mutex> lock(mInputMutex);
+-    uint32_t nowMs = static_cast<uint32_t>(monotonicTimeNs() / 1000000LL);
+-    for (const auto& [id, pair] : mActiveTouches) {
+-        (void)id;
+-        size_t displayIdx = pair.first;
+-        int slot = pair.second;
+-        if (slot >= 0 && slot < kMaxTouchSlots) {
+-            mDisplays[displayIdx].slotTouchIds[slot] = -1;
+-            writeTouchUpLocked(displayIdx, slot, nowMs);
+-        }
+-    }
+-    mActiveTouches.clear();
++    cancelAllTouches();
+ }
+ 
+ void BlancHwc2Device::onKeyboardKey(uint32_t key, uint32_t state) {
+diff --git a/hwcomposer_blanc/BlancHwc2.h b/hwcomposer_blanc/BlancHwc2.h
+index c7383f3..46dd959 100644
+--- a/hwcomposer_blanc/BlancHwc2.h
++++ b/hwcomposer_blanc/BlancHwc2.h
+@@ -5,6 +5,7 @@
+ 
+ #include <hardware/hardware.h>
+ #include <hardware/hwcomposer2.h>
++#include <linux/input.h>
+ 
+ #include <array>
+ #include <atomic>
+@@ -100,6 +101,7 @@ struct DisplayState {
+     // HWC2 state (guarded by mStateMutex)
+     int32_t powerMode = HWC2_POWER_MODE_OFF;
+     bool powerModeSent = false;
++    std::atomic<bool> displayOff{false};
+     float lastBrightness = -1.0f;
+     bool vsyncEnabled = false;
+     bool validated = false;
+@@ -114,6 +116,7 @@ struct DisplayState {
+     // Dedicated touch FIFO state (guarded by mInputMutex)
+     int touchPipeFd = -1;
+     std::array<int32_t, kMaxTouchSlots> slotTouchIds = {};
++    std::array<int32_t, kMaxTouchSlots> slotTrackingIds = {};
+ };
+ 
+ class BlancHwc2Device {
+@@ -247,8 +250,15 @@ class BlancHwc2Device {
+     void createInputPipes();
+     int ensureTouchPipeLocked(size_t displayIdx);
+     int ensureAuxPipeLocked(int& fd, const char* path);
+-    void writeTouchDownLocked(size_t displayIdx, int slot, int x, int y, uint32_t timeMs);
+-    void writeTouchUpLocked(size_t displayIdx, int slot, uint32_t timeMs);
++    bool writeTouchEventsLocked(size_t displayIdx, const struct input_event* ev, size_t count,
++                                bool critical);
++    bool writeTouchDownLocked(size_t displayIdx, int slot, int32_t trackingId, int x, int y,
++                              uint32_t timeMs);
++    bool writeTouchMotionLocked(size_t displayIdx, int slot, int x, int y, uint32_t timeMs);
++    bool writeTouchUpLocked(size_t displayIdx, int slot, uint32_t timeMs);
++    void cancelDisplayTouchesLocked(size_t displayIdx, uint32_t timeMs);
++    void cancelDisplayTouches(size_t displayIdx);
++    void cancelAllTouches();
+ 
+     // Must remain first member so BlancHwc2Device* == hwc2_device_t*
+     hwc2_device_t mDevice = {};
+@@ -309,6 +319,7 @@ class BlancHwc2Device {
+     std::mutex mInputMutex;
+     int mKeyboardPipeFd = -1;
+     int mPointerPipeFd = -1;
++    int32_t mNextTrackingId = 1;
+     std::unordered_map<int32_t, std::pair<size_t, int>> mActiveTouches;  // wl_id -> (displayIdx, slot)
+     std::unordered_set<uint32_t> mKeysDown;
+     size_t mPointerDisplayIdx = 0;

@@ -1,0 +1,431 @@
+From 13c7653c0b697716775f054717d7e9a2e200f3bd Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 15:18:58 +0800
+Subject: [PATCH 02/10] blanc: fix PAM lockscreen SP unlock, default to PIN
+ pad, add keyboard toggle icon
+
+Change-Id: I9f9ed3ec20b50185eccf6714333a741773641b57
+---
+ .../drawable/ic_blanc_dialpad.xml             |  9 ++
+ .../layout/keyguard_password_view.xml         | 36 +++++--
+ .../res-keyguard/layout/keyguard_pin_view.xml | 30 +++++-
+ .../KeyguardAbsKeyInputViewController.java    | 12 ++-
+ .../KeyguardPasswordViewController.java       | 27 +++++
+ .../keyguard/KeyguardPinViewController.java   | 12 +++
+ .../keyguard/KeyguardSecurityCallback.java    |  6 ++
+ .../KeyguardSecurityContainerController.java  |  5 +
+ .../locksettings/LockSettingsService.java     | 98 +++++++++++++------
+ 9 files changed, 190 insertions(+), 45 deletions(-)
+ create mode 100644 packages/SystemUI/res-keyguard/drawable/ic_blanc_dialpad.xml
+
+diff --git a/packages/SystemUI/res-keyguard/drawable/ic_blanc_dialpad.xml b/packages/SystemUI/res-keyguard/drawable/ic_blanc_dialpad.xml
+new file mode 100644
+index 000000000..bc0a1cd42
+--- /dev/null
++++ b/packages/SystemUI/res-keyguard/drawable/ic_blanc_dialpad.xml
+@@ -0,0 +1,9 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#FFFFFFFF"
++        android:pathData="M12,19c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM6,1c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM6,7c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM6,13c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM18,5c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM12,13c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM18,13c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM18,7c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM12,7c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM12,1c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2z" />
++</vector>
+diff --git a/packages/SystemUI/res-keyguard/layout/keyguard_password_view.xml b/packages/SystemUI/res-keyguard/layout/keyguard_password_view.xml
+index 935983823..b010c1faa 100644
+--- a/packages/SystemUI/res-keyguard/layout/keyguard_password_view.xml
++++ b/packages/SystemUI/res-keyguard/layout/keyguard_password_view.xml
+@@ -89,13 +89,33 @@
+         android:layout_weight="2"
+         />
+ 
+-    <include layout="@layout/keyguard_eca"
+-             android:id="@+id/keyguard_selector_fade_container"
+-             android:layout_width="match_parent"
+-             android:layout_height="wrap_content"
+-             android:layout_marginBottom="12dp"
+-             android:orientation="vertical"
+-             android:layout_gravity="bottom|center_horizontal"
+-             android:gravity="center_horizontal" />
++    <FrameLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_marginBottom="12dp"
++        android:layout_gravity="bottom|center_horizontal">
++
++        <include layout="@layout/keyguard_eca"
++                 android:id="@+id/keyguard_selector_fade_container"
++                 android:layout_width="match_parent"
++                 android:layout_height="wrap_content"
++                 android:orientation="vertical"
++                 android:layout_gravity="center"
++                 android:gravity="center_horizontal" />
++
++        <ImageButton
++            android:id="@+id/blanc_switch_to_pin_btn"
++            android:layout_width="48dp"
++            android:layout_height="48dp"
++            android:layout_gravity="bottom|end"
++            android:layout_marginEnd="16dp"
++            android:background="?android:attr/selectableItemBackgroundBorderless"
++            android:contentDescription="@string/keyguard_accessibility_pin_area"
++            android:padding="12dp"
++            android:scaleType="centerInside"
++            android:src="@drawable/ic_blanc_dialpad"
++            android:tint="?android:attr/textColorPrimary"
++            android:visibility="gone" />
++    </FrameLayout>
+ 
+ </com.android.keyguard.KeyguardPasswordView>
+diff --git a/packages/SystemUI/res-keyguard/layout/keyguard_pin_view.xml b/packages/SystemUI/res-keyguard/layout/keyguard_pin_view.xml
+index 26ff3647d..2b802d435 100644
+--- a/packages/SystemUI/res-keyguard/layout/keyguard_pin_view.xml
++++ b/packages/SystemUI/res-keyguard/layout/keyguard_pin_view.xml
+@@ -218,14 +218,34 @@
+             android:contentDescription="@string/keyboardview_keycode_enter" />
+     </androidx.constraintlayout.widget.ConstraintLayout>
+ 
+-    <include layout="@layout/keyguard_eca"
+-        android:id="@+id/keyguard_selector_fade_container"
++    <FrameLayout
+         android:layout_width="match_parent"
+         android:layout_height="wrap_content"
+-        android:orientation="vertical"
+         android:layout_gravity="bottom|center_horizontal"
+         android:layout_marginTop="@dimen/keyguard_eca_top_margin"
+-        android:layout_marginBottom="@dimen/keyguard_eca_bottom_margin"
+-        android:gravity="center_horizontal"/>
++        android:layout_marginBottom="@dimen/keyguard_eca_bottom_margin">
++
++        <include layout="@layout/keyguard_eca"
++            android:id="@+id/keyguard_selector_fade_container"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:orientation="vertical"
++            android:layout_gravity="center"
++            android:gravity="center_horizontal"/>
++
++        <ImageButton
++            android:id="@+id/blanc_switch_to_password_btn"
++            android:layout_width="48dp"
++            android:layout_height="48dp"
++            android:layout_gravity="bottom|end"
++            android:layout_marginEnd="16dp"
++            android:background="?android:attr/selectableItemBackgroundBorderless"
++            android:contentDescription="@string/keyguard_accessibility_password"
++            android:padding="12dp"
++            android:scaleType="centerInside"
++            android:src="@drawable/ic_lockscreen_ime"
++            android:tint="?android:attr/textColorPrimary"
++            android:visibility="gone" />
++    </FrameLayout>
+ 
+ </com.android.keyguard.KeyguardPINView>
+diff --git a/packages/SystemUI/src/com/android/keyguard/KeyguardAbsKeyInputViewController.java b/packages/SystemUI/src/com/android/keyguard/KeyguardAbsKeyInputViewController.java
+index 4ad0fdb5d..0f938d69e 100644
+--- a/packages/SystemUI/src/com/android/keyguard/KeyguardAbsKeyInputViewController.java
++++ b/packages/SystemUI/src/com/android/keyguard/KeyguardAbsKeyInputViewController.java
+@@ -230,6 +230,10 @@ public abstract class KeyguardAbsKeyInputViewController<T extends KeyguardAbsKey
+     protected void verifyPasswordAndUnlock() {
+         if (mDismissing) return; // already verified but haven't been dismissed; don't do it again.
+         if (mLockedOut) return;
++        final boolean isBlanc = android.os.SystemProperties.getBoolean("ro.blanc.phone", false);
++        if (isBlanc && mPendingLockCheck != null) {
++            return;
++        }
+ 
+         final LockscreenCredential password = mView.getEnteredCredential();
+         mView.setPasswordEntryInputEnabled(false);
+@@ -238,7 +242,8 @@ public abstract class KeyguardAbsKeyInputViewController<T extends KeyguardAbsKey
+         }
+ 
+         final int userId = mSelectedUserInteractor.getSelectedUserId();
+-        if (password.size() <= MINIMUM_PASSWORD_LENGTH_BEFORE_REPORT) {
++        final int minLen = isBlanc ? 0 : MINIMUM_PASSWORD_LENGTH_BEFORE_REPORT;
++        if (password.size() <= minLen) {
+             // to avoid accidental lockout, only count attempts that are long enough to be a
+             // real password. This may require some tweaking.
+             mView.setPasswordEntryInputEnabled(true);
+@@ -271,7 +276,10 @@ public abstract class KeyguardAbsKeyInputViewController<T extends KeyguardAbsKey
+                         mLatencyTracker.onActionEnd(ACTION_CHECK_CREDENTIAL_UNLOCKED);
+                         mView.setPasswordEntryInputEnabled(true);
+                         mPendingLockCheck = null;
+-                        if (!matched) {
++                        if (matched && !mDismissing) {
++                            onPasswordChecked(userId, true /* matched */, 0 /* timeoutMs */,
++                                    true /* isValidPassword */);
++                        } else if (!matched) {
+                             onPasswordChecked(userId, false /* matched */, timeoutMs,
+                                     true /* isValidPassword */);
+                         }
+diff --git a/packages/SystemUI/src/com/android/keyguard/KeyguardPasswordViewController.java b/packages/SystemUI/src/com/android/keyguard/KeyguardPasswordViewController.java
+index 4b46370ac..8d09513a1 100644
+--- a/packages/SystemUI/src/com/android/keyguard/KeyguardPasswordViewController.java
++++ b/packages/SystemUI/src/com/android/keyguard/KeyguardPasswordViewController.java
+@@ -194,6 +194,11 @@ public class KeyguardPasswordViewController
+                 if (mAutomotiveAndVisibleBackgroundUsers) {
+                     mInputMethodManager.restartInput(v);
+                 }
++                if (android.os.SystemProperties.getBoolean("ro.blanc.phone", false)) {
++                    mPasswordEntry.requestFocus();
++                    mInputMethodManager.showSoftInput(
++                            mPasswordEntry, InputMethodManager.SHOW_IMPLICIT);
++                }
+                 mKeyguardSecurityCallback.userActivity();
+             }
+ 
+@@ -221,6 +226,19 @@ public class KeyguardPasswordViewController
+                 mKeyguardSecurityCallback.onCancelClicked();
+             });
+         }
++        View switchPinBtn = mView.findViewById(R.id.blanc_switch_to_pin_btn);
++        if (switchPinBtn != null) {
++            if (android.os.SystemProperties.getBoolean("ro.blanc.phone", false)) {
++                switchPinBtn.setVisibility(View.VISIBLE);
++                switchPinBtn.setOnClickListener(v -> {
++                    mKeyguardSecurityCallback.userActivity();
++                    mView.hideKeyboard();
++                    mKeyguardSecurityCallback.switchBlancSecurityMode(SecurityMode.PIN);
++                });
++            } else {
++                switchPinBtn.setVisibility(View.GONE);
++            }
++        }
+ 
+         // If there's more than one IME, enable the IME switcher button
+         updateSwitchImeButton();
+@@ -292,6 +310,15 @@ public class KeyguardPasswordViewController
+ 
+         if (mView.isShown()) {
+             mView.showKeyboard();
++            if (android.os.SystemProperties.getBoolean("ro.blanc.phone", false)) {
++                mPasswordEntry.postDelayed(() -> {
++                    if (!mPaused && mPasswordEntry.isAttachedToWindow()) {
++                        mPasswordEntry.requestFocus();
++                        mInputMethodManager.showSoftInput(
++                                mPasswordEntry, InputMethodManager.SHOW_IMPLICIT);
++                    }
++                }, 120);
++            }
+         }
+     }
+ 
+diff --git a/packages/SystemUI/src/com/android/keyguard/KeyguardPinViewController.java b/packages/SystemUI/src/com/android/keyguard/KeyguardPinViewController.java
+index e6c1e535a..9d0592436 100644
+--- a/packages/SystemUI/src/com/android/keyguard/KeyguardPinViewController.java
++++ b/packages/SystemUI/src/com/android/keyguard/KeyguardPinViewController.java
+@@ -98,6 +98,18 @@ public class KeyguardPinViewController
+                 getKeyguardSecurityCallback().onCancelClicked();
+             });
+         }
++        View switchPwdBtn = mView.findViewById(R.id.blanc_switch_to_password_btn);
++        if (switchPwdBtn != null) {
++            if (android.os.SystemProperties.getBoolean("ro.blanc.phone", false)) {
++                switchPwdBtn.setVisibility(View.VISIBLE);
++                switchPwdBtn.setOnClickListener(v -> {
++                    getKeyguardSecurityCallback().userActivity();
++                    getKeyguardSecurityCallback().switchBlancSecurityMode(SecurityMode.Password);
++                });
++            } else {
++                switchPwdBtn.setVisibility(View.GONE);
++            }
++        }
+         mPasswordEntry.setUserActivityListener(this::onUserInput);
+         mView.onDevicePostureChanged(mPostureController.getDevicePosture());
+         mPostureController.addCallback(mPostureCallback);
+diff --git a/packages/SystemUI/src/com/android/keyguard/KeyguardSecurityCallback.java b/packages/SystemUI/src/com/android/keyguard/KeyguardSecurityCallback.java
+index c4aa7a26b..95b4e5da2 100644
+--- a/packages/SystemUI/src/com/android/keyguard/KeyguardSecurityCallback.java
++++ b/packages/SystemUI/src/com/android/keyguard/KeyguardSecurityCallback.java
+@@ -114,4 +114,10 @@ public interface KeyguardSecurityCallback {
+     default void showCurrentSecurityScreen() {
+ 
+     }
++
++    /**
++     * Switches between PIN pad and full-keyboard password input on blanc.
++     */
++    default void switchBlancSecurityMode(SecurityMode targetMode) {
++    }
+ }
+diff --git a/packages/SystemUI/src/com/android/keyguard/KeyguardSecurityContainerController.java b/packages/SystemUI/src/com/android/keyguard/KeyguardSecurityContainerController.java
+index 1b353b019..e8215097a 100644
+--- a/packages/SystemUI/src/com/android/keyguard/KeyguardSecurityContainerController.java
++++ b/packages/SystemUI/src/com/android/keyguard/KeyguardSecurityContainerController.java
+@@ -251,6 +251,11 @@ public class KeyguardSecurityContainerController extends ViewController<Keyguard
+             mBouncerMessageInteractor.onPrimaryAuthLockedOut(seconds);
+         }
+ 
++        @Override
++        public void switchBlancSecurityMode(SecurityMode targetMode) {
++            showSecurityScreen(targetMode);
++        }
++
+         @Override
+         public void reportUnlockAttempt(int userId, boolean success, int timeoutMs) {
+             if (timeoutMs == 0 && !success) {
+diff --git a/services/core/java/com/android/server/locksettings/LockSettingsService.java b/services/core/java/com/android/server/locksettings/LockSettingsService.java
+index e9398f6dc..49cb33da0 100644
+--- a/services/core/java/com/android/server/locksettings/LockSettingsService.java
++++ b/services/core/java/com/android/server/locksettings/LockSettingsService.java
+@@ -1194,9 +1194,21 @@ public class LockSettingsService extends ILockSettings.Stub {
+         }
+     }
+ 
++    @GuardedBy("mSpManager")
++    private boolean isUserLocallySecureLocked(@UserIdInt int userId) {
++        if (isSpecialUserId(userId)) {
++            return mSpManager.getSpecialUserCredentialType(userId) != CREDENTIAL_TYPE_NONE;
++        }
++        final long protectorId = getCurrentLskfBasedProtectorId(userId);
++        if (protectorId == SyntheticPasswordManager.NULL_PROTECTOR_ID) {
++            return false;
++        }
++        return mSpManager.getCredentialType(protectorId, userId) != CREDENTIAL_TYPE_NONE;
++    }
++
+     @GuardedBy("mSpManager")
+     private void migrateUserToSpWithBoundKeysLocked(@UserIdInt int userId) {
+-        if (isUserSecure(userId)) {
++        if (isUserLocallySecureLocked(userId)) {
+             Slogf.d(TAG, "User %d is secured; no migration needed", userId);
+             return;
+         }
+@@ -1638,7 +1650,7 @@ public class LockSettingsService extends ILockSettings.Stub {
+             final long protectorId = getCurrentLskfBasedProtectorId(userId);
+             if (protectorId == SyntheticPasswordManager.NULL_PROTECTOR_ID) {
+                 if (userId == UserHandle.USER_SYSTEM && blancPamHasPassword()) {
+-                    return LockPatternUtils.CREDENTIAL_TYPE_PASSWORD;
++                    return CREDENTIAL_TYPE_PIN;
+                 }
+                 // Only possible for new users during early boot (before onThirdPartyAppsStarted())
+                 return CREDENTIAL_TYPE_NONE;
+@@ -1646,7 +1658,7 @@ public class LockSettingsService extends ILockSettings.Stub {
+             int rawType = mSpManager.getCredentialType(protectorId, userId);
+             if (rawType == CREDENTIAL_TYPE_NONE && userId == UserHandle.USER_SYSTEM
+                     && blancPamHasPassword()) {
+-                return LockPatternUtils.CREDENTIAL_TYPE_PASSWORD;
++                return CREDENTIAL_TYPE_PIN;
+             }
+             if (rawType != CREDENTIAL_TYPE_PASSWORD_OR_PIN) {
+                 return rawType;
+@@ -2558,12 +2570,22 @@ public class LockSettingsService extends ILockSettings.Stub {
+         VerifyCredentialResponse response;
+ 
+         synchronized (mSpManager) {
+-            final long protectorId =
++            long protectorId =
+                     isSpecialUserId(userId)
+                             ? SyntheticPasswordManager.NULL_PROTECTOR_ID
+                             : getCurrentLskfBasedProtectorId(userId);
++            final boolean blancPamActive =
++                    (userId == UserHandle.USER_SYSTEM) && blancPamHasPassword();
++            if (blancPamActive && protectorId == SyntheticPasswordManager.NULL_PROTECTOR_ID) {
++                Slogf.i(TAG, "Initializing synthetic password for blanc PAM user %d", userId);
++                initializeSyntheticPassword(userId);
++                protectorId = getCurrentLskfBasedProtectorId(userId);
++            }
+             final LskfIdentifier lskfId = new LskfIdentifier(userId, protectorId);
+-            if (android.security.Flags.softwareRatelimiter()) {
++            final boolean useRateLimiter = android.security.Flags.softwareRatelimiter()
++                    && (isSpecialUserId(userId)
++                            || protectorId != SyntheticPasswordManager.NULL_PROTECTOR_ID);
++            if (useRateLimiter && !blancPamActive) {
+                 SoftwareRateLimiterResult res = mSoftwareRateLimiter.apply(lskfId, credential);
+                 switch (res.code) {
+                     case SoftwareRateLimiterResult.CONTINUE_TO_HARDWARE:
+@@ -2586,11 +2608,10 @@ public class LockSettingsService extends ILockSettings.Stub {
+                 }
+                 return reportResultToSoftwareRateLimiter(response, lskfId, credential);
+             }
+-            if (userId == UserHandle.USER_SYSTEM && blancPamHasPassword()) {
++            if (blancPamActive) {
+                 Boolean pamOk = blancPamAuthenticate(credential);
+                 if (Boolean.FALSE.equals(pamOk)) {
+-                    response = reportResultToSoftwareRateLimiter(
+-                            VerifyCredentialResponse.fromError(), lskfId, credential);
++                    response = VerifyCredentialResponse.fromError();
+                     notifyLockSettingsStateListeners(false, userId);
+                     return response;
+                 }
+@@ -2598,39 +2619,56 @@ public class LockSettingsService extends ILockSettings.Stub {
+                     int localRaw = (protectorId == SyntheticPasswordManager.NULL_PROTECTOR_ID)
+                             ? CREDENTIAL_TYPE_NONE
+                             : mSpManager.getCredentialType(protectorId, userId);
+-                    if (localRaw == CREDENTIAL_TYPE_NONE) {
+-                        AuthenticationResult noneRes = mSpManager.unlockLskfBasedProtector(
++                    AuthenticationResult spRes = null;
++                    if (localRaw == CREDENTIAL_TYPE_NONE
++                            && protectorId != SyntheticPasswordManager.NULL_PROTECTOR_ID) {
++                        spRes = mSpManager.unlockLskfBasedProtector(
++                                getGateKeeperService(), protectorId,
++                                LockscreenCredential.createNone(), userId, progressCallback);
++                    } else if (protectorId != SyntheticPasswordManager.NULL_PROTECTOR_ID) {
++                        spRes = mSpManager.unlockLskfBasedProtector(
+                                 getGateKeeperService(), protectorId,
+-                                LockscreenCredential.createNone(), userId, null);
+-                        if (noneRes.syntheticPassword != null) {
+-                            setLockCredentialWithSpLocked(credential, noneRes.syntheticPassword, userId);
+-                            authResult = new AuthenticationResult();
+-                            authResult.syntheticPassword = noneRes.syntheticPassword;
+-                            authResult.response = VerifyCredentialResponse.OK;
+-                            response = reportResultToSoftwareRateLimiter(
+-                                    VerifyCredentialResponse.OK, lskfId, credential);
+-                        } else {
+-                            authResult = mSpManager.unlockLskfBasedProtector(
+-                                    getGateKeeperService(), protectorId, credential, userId, progressCallback);
+-                            response = reportResultToSoftwareRateLimiter(
+-                                    authResult.response, lskfId, credential);
++                                credential, userId, progressCallback);
++                        if (spRes.syntheticPassword == null) {
++                            spRes = mSpManager.unlockLskfBasedProtector(
++                                    getGateKeeperService(), protectorId,
++                                    LockscreenCredential.createNone(), userId, progressCallback);
++                        }
++                    }
++                    if (spRes != null && spRes.syntheticPassword != null) {
++                        authResult = new AuthenticationResult();
++                        authResult.syntheticPassword = spRes.syntheticPassword;
++                        authResult.response = VerifyCredentialResponse.OK;
++                        response = VerifyCredentialResponse.OK;
++                        if (progressCallback != null) {
++                            try {
++                                progressCallback.onCredentialVerified();
++                            } catch (RemoteException ignored) {}
+                         }
+                     } else {
+-                        authResult = mSpManager.unlockLskfBasedProtector(
+-                                getGateKeeperService(), protectorId, credential, userId, progressCallback);
+-                        response = reportResultToSoftwareRateLimiter(
+-                                authResult.response, lskfId, credential);
++                        Slog.w(TAG, "blanc PAM succeeded but local SP unavailable; unlocking user");
++                        if (progressCallback != null) {
++                            try {
++                                progressCallback.onCredentialVerified();
++                            } catch (RemoteException ignored) {}
++                        }
++                        setDeviceUnlockedForUser(userId);
++                        notifyLockSettingsStateListeners(true, userId);
++                        return VerifyCredentialResponse.OK;
+                     }
+                 } else {
+                     authResult = mSpManager.unlockLskfBasedProtector(
+                             getGateKeeperService(), protectorId, credential, userId, progressCallback);
+-                    response = reportResultToSoftwareRateLimiter(
+-                            authResult.response, lskfId, credential);
++                    response = useRateLimiter
++                            ? reportResultToSoftwareRateLimiter(authResult.response, lskfId, credential)
++                            : authResult.response;
+                 }
+             } else {
+                 authResult = mSpManager.unlockLskfBasedProtector(
+                         getGateKeeperService(), protectorId, credential, userId, progressCallback);
+-                response = reportResultToSoftwareRateLimiter(authResult.response, lskfId, credential);
++                response = useRateLimiter
++                        ? reportResultToSoftwareRateLimiter(authResult.response, lskfId, credential)
++                        : authResult.response;
+             }
+ 
+             if (response.isMatched()) {

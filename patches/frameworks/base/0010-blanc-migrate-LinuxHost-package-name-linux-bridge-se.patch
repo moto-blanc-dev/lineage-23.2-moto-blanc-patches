@@ -1,0 +1,211 @@
+From 89735c8b649487c4cc5337321b71731d3dd219c0 Mon Sep 17 00:00:00 2001
+From: moto-blanc-dev <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 13:33:43 +0800
+Subject: [PATCH 10/10] blanc: migrate LinuxHost package name, linux bridge
+ service, and rotation override
+
+Change-Id: I53d940d075c7189eb971fc53eae7f403f4f59597
+---
+ .../DesktopModeWindowDecoration.java          |  2 +-
+ .../caption/AppHeaderController.kt            |  2 +-
+ .../WindowDecorTaskResourceLoaderImpl.kt      |  2 +-
+ .../RobotBridgeSyncService.java               | 73 ++++++++++++++++++-
+ .../android/server/wm/DisplayRotation.java    |  3 +-
+ .../java/com/android/server/SystemServer.java |  2 +-
+ 6 files changed, 75 insertions(+), 9 deletions(-)
+ rename services/core/java/com/android/server/{blanc => linux}/RobotBridgeSyncService.java (87%)
+
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecoration.java b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecoration.java
+index 3a7f18cd1..2b7a93479 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecoration.java
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecoration.java
+@@ -655,7 +655,7 @@ public class DesktopModeWindowDecoration extends WindowDecoration<WindowDecorLin
+             return false;
+         }
+         if (newTaskInfo.baseIntent == null || newTaskInfo.baseIntent.getComponent() == null
+-                || !"org.blanc.linuxhost".equals(
++                || !"com.android.linuxhost".equals(
+                         newTaskInfo.baseIntent.getComponent().getPackageName())) {
+             return false;
+         }
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/caption/AppHeaderController.kt b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/caption/AppHeaderController.kt
+index 13645978d..0280de503 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/caption/AppHeaderController.kt
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/caption/AppHeaderController.kt
+@@ -799,7 +799,7 @@ class AppHeaderController(
+ 
+     private companion object {
+         private const val TAG = "AppHeaderController"
+-        private const val LINUX_HOST_PACKAGE = "org.blanc.linuxhost"
++        private const val LINUX_HOST_PACKAGE = "com.android.linuxhost"
+         const val CLOSE_MAXIMIZE_MENU_DELAY_MS = 150L
+     }
+ }
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt
+index 955abbeaf..f38ddcd66 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt
+@@ -320,7 +320,7 @@ class WindowDecorTaskResourceLoaderImpl(
+ 
+     companion object {
+         private const val TAG = "AppResourceProvider"
+-        private const val LINUX_HOST_PACKAGE = "org.blanc.linuxhost"
++        private const val LINUX_HOST_PACKAGE = "com.android.linuxhost"
+     }
+ }
+ 
+diff --git a/services/core/java/com/android/server/blanc/RobotBridgeSyncService.java b/services/core/java/com/android/server/linux/RobotBridgeSyncService.java
+similarity index 87%
+rename from services/core/java/com/android/server/blanc/RobotBridgeSyncService.java
+rename to services/core/java/com/android/server/linux/RobotBridgeSyncService.java
+index a08e699d5..016b90004 100644
+--- a/services/core/java/com/android/server/blanc/RobotBridgeSyncService.java
++++ b/services/core/java/com/android/server/linux/RobotBridgeSyncService.java
+@@ -7,7 +7,7 @@
+  * Syncs Locale, Timezone/NTP, Hostname, Dark Theme, Hardware Keys, and System Power.
+  */
+ 
+-package com.android.server.blanc;
++package com.android.server.linux;
+ 
+ import android.app.ActivityManager;
+ import android.app.AlarmManager;
+@@ -31,6 +31,7 @@ import android.os.LocaleList;
+ import android.os.ServiceManager;
+ import android.os.SystemClock;
+ import android.os.SystemProperties;
++import android.os.UserHandle;
+ import android.os.storage.DiskInfo;
+ import android.os.storage.StorageEventListener;
+ import android.os.storage.StorageManager;
+@@ -62,7 +63,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
+ public final class RobotBridgeSyncService extends SystemService {
+     private static final String TAG = "RobotBridgeSyncService";
+     private static final String SYS_SOCK = "/run/robot-bridge/sys.sock";
++    private static final String AUTH_SOCK = "/run/robot-bridge/auth.sock";
+     private static final String USB_SOCK = "/run/robot-bridge/usb.sock";
++    private static final String POLKIT_PACKAGE = "com.android.linuxpolkit";
++    private static final String POLKIT_ACTIVITY = "com.android.linuxpolkit.PolkitAuthActivity";
++    private static final String EXTRA_POLKIT_REQUEST_JSON = "com.android.linuxpolkit.EXTRA_REQUEST_JSON";
+ 
+     private final Context mContext;
+     private HandlerThread mWorkThread;
+@@ -99,6 +104,9 @@ public final class RobotBridgeSyncService extends SystemService {
+             Thread usbThread = new Thread(this::usbStorageEventLoop, "RobotUsbStorageSync");
+             usbThread.setDaemon(true);
+             usbThread.start();
++            Thread polkitThread = new Thread(this::polkitEventLoop, "RobotPolkitAgent");
++            polkitThread.setDaemon(true);
++            polkitThread.start();
+         }
+     }
+ 
+@@ -263,16 +271,25 @@ public final class RobotBridgeSyncService extends SystemService {
+             public void onReceive(Context ctx, Intent intent) {
+                 String action = intent.getAction();
+                 if (Intent.ACTION_SHUTDOWN.equals(action)) {
++                    if (intent.getBooleanExtra(Intent.EXTRA_SHUTDOWN_USERSPACE_ONLY, false)) {
++                        return;
++                    }
++                    // ShutdownThread sets sys.shutdown.requested ("1..." = reboot, "0..." = poweroff)
++                    // BEFORE broadcasting ACTION_SHUTDOWN; sys.powerctl is not set until much later.
++                    String reqProp = SystemProperties.get("sys.shutdown.requested", "");
+                     String pctl = SystemProperties.get("sys.powerctl", "");
+-                    final String cmd = pctl.startsWith("reboot") ? "power_reboot" : "power_off";
+-                    mWorkHandler.post(() -> {
++                    final boolean isReboot = reqProp.startsWith("1") || pctl.startsWith("reboot");
++                    final String cmd = isReboot ? "power_reboot" : "power_off";
++                    Slog.i(TAG, "ACTION_SHUTDOWN (sys.shutdown.requested=" + reqProp
++                            + ", sys.powerctl=" + pctl + ") -> host " + cmd);
++                    mWorkHandler.postDelayed(() -> {
+                         try {
+                             JSONObject req = new JSONObject();
+                             req.put("id", 99);
+                             req.put("cmd", cmd);
+                             sysRpc(req);
+                         } catch (Exception ignored) {}
+-                    });
++                    }, 350L);
+                     return;
+                 }
+                 if (mSuppressSync.get()) return;
+@@ -615,4 +632,52 @@ public final class RobotBridgeSyncService extends SystemService {
+             SystemClock.sleep(2000);
+         }
+     }
++
++    private void polkitEventLoop() {
++        while (mRunning) {
++            LocalSocket sock = new LocalSocket(LocalSocket.SOCKET_STREAM);
++            try {
++                sock.connect(new LocalSocketAddress(AUTH_SOCK, LocalSocketAddress.Namespace.FILESYSTEM));
++                JSONObject sub = new JSONObject();
++                sub.put("id", 300);
++                sub.put("cmd", "subscribe");
++                JSONArray topics = new JSONArray();
++                topics.put("polkit");
++                sub.put("topics", topics);
++                OutputStream os = sock.getOutputStream();
++                os.write((sub.toString() + "\n").getBytes(StandardCharsets.UTF_8));
++                os.flush();
++
++                BufferedReader br = new BufferedReader(
++                        new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
++                String line;
++                while (mRunning && (line = br.readLine()) != null) {
++                    if (line.isEmpty()) continue;
++                    JSONObject ev = new JSONObject(line);
++                    if ("polkit_auth_request".equals(ev.optString("event", ""))) {
++                        launchPolkitDialog(line);
++                    }
++                }
++            } catch (Exception e) {
++                Slog.d(TAG, "Polkit auth event stream disconnected: " + e.getMessage());
++            } finally {
++                try { sock.close(); } catch (Exception ignored) {}
++            }
++            SystemClock.sleep(2000);
++        }
++    }
++
++    private void launchPolkitDialog(String requestJson) {
++        try {
++            Intent intent = new Intent();
++            intent.setClassName(POLKIT_PACKAGE, POLKIT_ACTIVITY);
++            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
++                    | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
++                    | Intent.FLAG_ACTIVITY_NO_USER_ACTION);
++            intent.putExtra(EXTRA_POLKIT_REQUEST_JSON, requestJson);
++            mContext.startActivityAsUser(intent, UserHandle.CURRENT);
++        } catch (Exception e) {
++            Slog.w(TAG, "Failed to launch Polkit authorization dialog", e);
++        }
++    }
+ }
+diff --git a/services/core/java/com/android/server/wm/DisplayRotation.java b/services/core/java/com/android/server/wm/DisplayRotation.java
+index 4214244f0..859a85880 100644
+--- a/services/core/java/com/android/server/wm/DisplayRotation.java
++++ b/services/core/java/com/android/server/wm/DisplayRotation.java
+@@ -434,7 +434,8 @@ public class DisplayRotation {
+                 PackageManager.FEATURE_LEANBACK);
+         mDefaultFixedToUserRotation =
+                 (isCar || isTv || mService.mIsPc || !mDisplayContent.shouldRotateWithContent() ||
+-                 SystemProperties.getBoolean("waydroid.stub_sensors_hal", false))
++                 (SystemProperties.getBoolean("waydroid.stub_sensors_hal", false)
++                  && !SystemProperties.getBoolean("ro.blanc.phone", false)))
+                 // For debug purposes the next line turns this feature off with:
+                 // $ adb shell setprop config.override_forced_orient true
+                 // $ adb shell wm size reset
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index 99492bc1d..2d75f3663 100644
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -3632,7 +3632,7 @@ public final class SystemServer implements Dumpable {
+             t.traceBegin("StartRobotBridgeSyncService");
+             try {
+                 mSystemServiceManager.startService(
+-                        com.android.server.blanc.RobotBridgeSyncService.class);
++                        com.android.server.linux.RobotBridgeSyncService.class);
+             } catch (Throwable e) {
+                 reportWtf("starting RobotBridgeSyncService", e);
+             }

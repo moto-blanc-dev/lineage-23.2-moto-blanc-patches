@@ -1,0 +1,844 @@
+From 50b8e7d6bbed26fec8e0a94757ea4f330950f26e Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 23:12:57 +0800
+Subject: [PATCH 15/20] blanc: add SSC magnetometer, continuous hinge/metadata,
+ and persistent sensor active-mask sync
+
+---
+ sensors/Sensors.cpp | 545 +++++++++++++++++++++++++++++++++++---------
+ sensors/Sensors.h   |  10 +
+ sensors/service.cpp |   3 +
+ 3 files changed, 455 insertions(+), 103 deletions(-)
+
+diff --git a/sensors/Sensors.cpp b/sensors/Sensors.cpp
+index 99a536c..18f656b 100644
+--- a/sensors/Sensors.cpp
++++ b/sensors/Sensors.cpp
+@@ -20,6 +20,11 @@
+ 
+ #include "Sensors.h"
+ 
++#include <cerrno>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
+ #include <poll.h>
+ #include <sys/eventfd.h>
+ #include <sys/socket.h>
+@@ -27,9 +32,6 @@
+ #include <sys/un.h>
+ #include <time.h>
+ #include <unistd.h>
+-#include <cstdio>
+-#include <cstdlib>
+-#include <cstring>
+ 
+ namespace android {
+ namespace hardware {
+@@ -44,14 +46,36 @@ constexpr int32_t kHandleGyro = 2;
+ constexpr int32_t kHandleLight = 3;
+ constexpr int32_t kHandleProx = 4;
+ constexpr int32_t kHandleHinge = 5;
++constexpr int32_t kHandleMag = 6;
++constexpr int32_t kAllHandles[] = {
++    kHandleAccel, kHandleGyro, kHandleLight, kHandleProx, kHandleHinge, kHandleMag
++};
+ constexpr SensorType kSensorTypeHingeAngle = static_cast<SensorType>(36);
++constexpr size_t kMaxRpcRespBytes = 16384;
++constexpr size_t kMaxSubBufBytes = 65536;
+ 
+ int64_t elapsedRealtimeNs() {
+     struct timespec ts {};
+-    clock_gettime(CLOCK_BOOTTIME, &ts);
++    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++    }
+     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+ }
+ 
++bool sendAllNoSigpipe(int fd, const char* data, size_t len) {
++    size_t sent = 0;
++    while (sent < len) {
++        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (n == 0) return false;
++        sent += static_cast<size_t>(n);
++    }
++    return true;
++}
++
+ bool jsonGetDouble(const std::string& json, const char* key, double* out) {
+     std::string pat = std::string("\"") + key + "\":";
+     size_t pos = json.find(pat);
+@@ -60,11 +84,24 @@ bool jsonGetDouble(const std::string& json, const char* key, double* out) {
+     while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
+     char* end = nullptr;
+     double v = strtod(json.c_str() + pos, &end);
+-    if (end == json.c_str() + pos) return false;
++    if (end == json.c_str() + pos || !std::isfinite(v)) return false;
+     *out = v;
+     return true;
+ }
+ 
++bool jsonGetInt64(const std::string& json, const char* key, int64_t* out) {
++    std::string pat = std::string("\"") + key + "\":";
++    size_t pos = json.find(pat);
++    if (pos == std::string::npos) return false;
++    pos += pat.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    char* end = nullptr;
++    long long v = strtoll(json.c_str() + pos, &end, 10);
++    if (end == json.c_str() + pos) return false;
++    *out = static_cast<int64_t>(v);
++    return true;
++}
++
+ bool jsonGetBool(const std::string& json, const char* key, bool* out) {
+     std::string pat = std::string("\"") + key + "\":";
+     size_t pos = json.find(pat);
+@@ -82,6 +119,36 @@ bool jsonGetBool(const std::string& json, const char* key, bool* out) {
+     return false;
+ }
+ 
++bool jsonGetString(const std::string& json, const char* key, std::string* out) {
++    std::string pat = std::string("\"") + key + "\":";
++    size_t pos = json.find(pat);
++    if (pos == std::string::npos) return false;
++    pos += pat.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    if (pos >= json.size() || json[pos] != '"') return false;
++    pos++;
++    std::string res;
++    while (pos < json.size()) {
++        char ch = json[pos++];
++        if (ch == '\\' && pos < json.size()) {
++            char esc = json[pos++];
++            switch (esc) {
++                case '"': case '\\': case '/': res.push_back(esc); break;
++                case 'n': res.push_back('\n'); break;
++                case 'r': res.push_back('\r'); break;
++                case 't': res.push_back('\t'); break;
++                default: res.push_back(esc); break;
++            }
++        } else if (ch == '"') {
++            *out = std::move(res);
++            return true;
++        } else {
++            res.push_back(ch);
++        }
++    }
++    return false;
++}
++
+ bool jsonGetVec3(const std::string& json, const char* key, float out[3]) {
+     std::string pat = std::string("\"") + key + "\":[";
+     size_t pos = json.find(pat);
+@@ -92,12 +159,57 @@ bool jsonGetVec3(const std::string& json, const char* key, float out[3]) {
+     for (int i = 0; i < 3; i++) {
+         while (*p == ' ' || *p == ',' || *p == '\t') p++;
+         out[i] = strtof(p, &end);
+-        if (end == p) return false;
++        if (end == p || !std::isfinite(out[i])) return false;
+         p = end;
+     }
+     return true;
+ }
+ 
++/* Extract the JSON object substring for a sensor entry matching `"type":"<typeName>"`. */
++bool jsonFindSensorObj(const std::string& resp, const char* typeName, std::string* objOut) {
++    std::string needle = std::string("\"type\":\"") + typeName + "\"";
++    size_t pos = resp.find(needle);
++    if (pos == std::string::npos) return false;
++    size_t start = resp.rfind('{', pos);
++    if (start == std::string::npos) return false;
++    bool inStr = false;
++    int depth = 0;
++    for (size_t i = start; i < resp.size(); i++) {
++        char ch = resp[i];
++        if (inStr) {
++            if (ch == '\\' && i + 1 < resp.size()) {
++                i++;
++            } else if (ch == '"') {
++                inStr = false;
++            }
++            continue;
++        }
++        if (ch == '"') {
++            inStr = true;
++        } else if (ch == '{') {
++            depth++;
++        } else if (ch == '}') {
++            depth--;
++            if (depth == 0) {
++                *objOut = resp.substr(start, i - start + 1);
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++SensorStatus accuracyFromJson(const std::string& json, const char* key) {
++    int64_t acc = 3;
++    if (!jsonGetInt64(json, key, &acc)) return SensorStatus::ACCURACY_HIGH;
++    switch (acc) {
++        case 0: return SensorStatus::UNRELIABLE;
++        case 1: return SensorStatus::ACCURACY_LOW;
++        case 2: return SensorStatus::ACCURACY_MEDIUM;
++        default: return SensorStatus::ACCURACY_HIGH;
++    }
++}
++
+ const char* handleToName(int32_t handle) {
+     switch (handle) {
+         case kHandleAccel: return "accelerometer";
+@@ -105,6 +217,7 @@ const char* handleToName(int32_t handle) {
+         case kHandleLight: return "light";
+         case kHandleProx: return "proximity";
+         case kHandleHinge: return "hinge_angle";
++        case kHandleMag: return "magnetic_field";
+         default: return nullptr;
+     }
+ }
+@@ -141,6 +254,16 @@ void Sensors::drainWakeFd() {
+     }
+ }
+ 
++int64_t Sensors::nextMonotonicTsLocked(int32_t handle, int64_t rawTs) {
++    int64_t ts = (rawTs > 0) ? rawTs : elapsedRealtimeNs();
++    auto it = mLastTsNs.find(handle);
++    if (it != mLastTsNs.end() && ts <= it->second) {
++        ts = it->second + 1;
++    }
++    mLastTsNs[handle] = ts;
++    return ts;
++}
++
+ int Sensors::connectHalSocket(int timeoutMs) {
+     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+     if (fd < 0) return -1;
+@@ -162,14 +285,14 @@ int Sensors::connectHalSocket(int timeoutMs) {
+ std::string Sensors::sendRpc(const std::string& req) {
+     int fd = connectHalSocket(500);
+     if (fd < 0) return "";
+-    if (write(fd, req.data(), req.size()) != static_cast<ssize_t>(req.size())) {
++    if (!sendAllNoSigpipe(fd, req.data(), req.size())) {
+         close(fd);
+         return "";
+     }
+     std::string resp;
+     char buf[1024];
+     ssize_t n;
+-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
++    while (resp.size() < kMaxRpcRespBytes && (n = read(fd, buf, sizeof(buf))) > 0) {
+         resp.append(buf, static_cast<size_t>(n));
+         if (resp.find('\n') != std::string::npos) break;
+     }
+@@ -181,17 +304,20 @@ bool Sensors::ensureSubSocketLocked() {
+     if (mSubFd >= 0) return true;
+     int fd = connectHalSocket(500);
+     if (fd < 0) return false;
+-    // Clear timeouts for blocking event stream after connect+subscribe
+-    struct timeval tv { .tv_sec = 0, .tv_usec = 0 };
+     const char* sub = "{\"id\":1,\"cmd\":\"subscribe\",\"topics\":[\"sensors\",\"fold\"],\"sensorPeriodMs\":50}\n";
+-    if (write(fd, sub, strlen(sub)) != static_cast<ssize_t>(strlen(sub))) {
++    if (!sendAllNoSigpipe(fd, sub, strlen(sub))) {
+         close(fd);
+         return false;
+     }
+-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    // Keep 500ms SO_SNDTIMEO for non-stalling config writes; clear SO_RCVTIMEO for poll()
++    struct timeval tv { .tv_sec = 0, .tv_usec = 0 };
+     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+     mSubFd = fd;
+     mSubBuf.clear();
++    {
++        std::lock_guard<std::mutex> lock(mLock);
++        mSubConfigDirty = true;
++    }
+     return true;
+ }
+ 
+@@ -203,13 +329,90 @@ void Sensors::closeSubSocketLocked() {
+     mSubBuf.clear();
+ }
+ 
++/* Synchronize active sensor mask & periods directly onto the persistent mSubFd
++ * connection so bridge_hal.c retains c->sensor_mask for the lifetime of mSubFd
++ * and automatically drops sensors on disconnect. */
++bool Sensors::syncSubConfigLocked() {
++    if (mSubFd < 0) return false;
++    bool activeSnap[7] = {};
++    int32_t periodSnap[7] = {};
++    bool dirty = false;
++    {
++        std::lock_guard<std::mutex> lock(mLock);
++        dirty = mSubConfigDirty;
++        if (dirty) {
++            mSubConfigDirty = false;
++            for (int32_t h : kAllHandles) {
++                activeSnap[h] = mActive[h];
++                auto it = mPeriodMs.find(h);
++                periodSnap[h] = (it != mPeriodMs.end() && it->second > 0) ? it->second : 50;
++            }
++        }
++    }
++    if (!dirty) return true;
++
++    std::string batch;
++    batch.reserve(640);
++    int32_t minPeriod = 1000;
++    bool anyActive = false;
++    for (int32_t h : kAllHandles) {
++        if (activeSnap[h]) {
++            anyActive = true;
++            if (periodSnap[h] < minPeriod) minPeriod = periodSnap[h];
++        }
++    }
++    if (!anyActive) minPeriod = 50;
++
++    for (int32_t h : kAllHandles) {
++        const char* name = handleToName(h);
++        if (!name) continue;
++        char line[192];
++        int n = 0;
++        if (activeSnap[h]) {
++            n = snprintf(
++                line, sizeof(line),
++                "{\"id\":2,\"cmd\":\"sensors_set_active\",\"sensor\":\"%s\",\"enabled\":true,\"periodMs\":%d}\n",
++                name, minPeriod);
++        } else {
++            n = snprintf(
++                line, sizeof(line),
++                "{\"id\":2,\"cmd\":\"sensors_set_active\",\"sensor\":\"%s\",\"enabled\":false}\n",
++                name);
++        }
++        if (n > 0 && static_cast<size_t>(n) < sizeof(line)) {
++            batch.append(line, static_cast<size_t>(n));
++        }
++    }
++
++    if (!sendAllNoSigpipe(mSubFd, batch.data(), batch.size())) {
++        closeSubSocketLocked();
++        std::lock_guard<std::mutex> lock(mLock);
++        mSubConfigDirty = true;
++        return false;
++    }
++    return true;
++}
++
+ Return<void> Sensors::getSensorsList(getSensorsList_cb _hidl_cb) {
+     std::vector<SensorInfo> list;
+     std::string resp = sendRpc("{\"id\":1,\"cmd\":\"sensors_list\"}\n");
+ 
+-    auto addSensor = [&](int32_t handle, const char* name, const char* vendor,
+-                         SensorType type, const char* typeStr, float maxRange,
+-                         float res, int32_t minDelay, uint32_t flags) {
++    auto addFromObj = [&](const std::string& obj, int32_t handle,
++                          const char* defName, const char* defVendor,
++                          SensorType type, const char* typeStr, float defRange,
++                          float defRes, int32_t minDelay, uint32_t flags) {
++        std::string name = defName;
++        std::string vendor = defVendor;
++        double range = defRange;
++        double res = defRes;
++        if (!obj.empty()) {
++            std::string s;
++            if (jsonGetString(obj, "name", &s) && !s.empty()) name = s;
++            if (jsonGetString(obj, "vendor", &s) && !s.empty()) vendor = s;
++            double v = 0.0;
++            if (jsonGetDouble(obj, "maxRange", &v) && v > 0.0) range = v;
++            if (jsonGetDouble(obj, "resolution", &v) && v > 0.0) res = v;
++        }
+         SensorInfo info {};
+         info.sensorHandle = handle;
+         info.name = name;
+@@ -217,8 +420,8 @@ Return<void> Sensors::getSensorsList(getSensorsList_cb _hidl_cb) {
+         info.version = 1;
+         info.type = type;
+         info.typeAsString = typeStr;
+-        info.maxRange = maxRange;
+-        info.resolution = res;
++        info.maxRange = static_cast<float>(range);
++        info.resolution = static_cast<float>(res);
+         info.power = 0.1f;
+         info.minDelay = minDelay;
+         info.fifoReservedEventCount = 0;
+@@ -229,35 +432,48 @@ Return<void> Sensors::getSensorsList(getSensorsList_cb _hidl_cb) {
+         list.push_back(info);
+     };
+ 
+-    if (resp.find("\"accelerometer\"") != std::string::npos) {
+-        addSensor(kHandleAccel, "blanc IIO Accelerometer", "Linux IIO",
+-                  SensorType::ACCELEROMETER, "android.sensor.accelerometer",
+-                  78.4f, 0.01f, 10000, static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
++    std::string obj;
++    if (jsonFindSensorObj(resp, "accelerometer", &obj)) {
++        addFromObj(obj, kHandleAccel, "blanc Accelerometer", "Qualcomm SSC",
++                   SensorType::ACCELEROMETER, "android.sensor.accelerometer",
++                   78.4532f, 0.0024f, 10000,
++                   static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
+     }
+-    if (resp.find("\"gyroscope\"") != std::string::npos) {
+-        addSensor(kHandleGyro, "blanc IIO Gyroscope", "Linux IIO",
+-                  SensorType::GYROSCOPE, "android.sensor.gyroscope",
+-                  34.9f, 0.001f, 10000, static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
++    if (jsonFindSensorObj(resp, "gyroscope", &obj)) {
++        addFromObj(obj, kHandleGyro, "blanc Gyroscope", "Qualcomm SSC",
++                   SensorType::GYROSCOPE, "android.sensor.gyroscope",
++                   34.9066f, 0.0011f, 10000,
++                   static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
+     }
+-    if (resp.find("\"light\"") != std::string::npos) {
+-        addSensor(kHandleLight, "blanc IIO Light", "Linux IIO",
+-                  SensorType::LIGHT, "android.sensor.light",
+-                  40000.0f, 1.0f, 0, static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE));
++    if (jsonFindSensorObj(resp, "magnetic_field", &obj)) {
++        addFromObj(obj, kHandleMag, "blanc Magnetometer", "Qualcomm SSC",
++                   SensorType::MAGNETIC_FIELD, "android.sensor.magnetic_field",
++                   4912.0f, 0.15f, 10000,
++                   static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
+     }
+-    if (resp.find("\"proximity\"") != std::string::npos) {
+-        addSensor(kHandleProx, "blanc IIO Proximity", "Linux IIO",
+-                  SensorType::PROXIMITY, "android.sensor.proximity",
+-                  5.0f, 5.0f, 0,
+-                  static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE) |
+-                  static_cast<uint32_t>(SensorFlagBits::WAKE_UP));
++    if (jsonFindSensorObj(resp, "light", &obj)) {
++        addFromObj(obj, kHandleLight, "blanc Ambient Light", "Qualcomm SSC",
++                   SensorType::LIGHT, "android.sensor.light",
++                   40000.0f, 1.0f, 0,
++                   static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE));
++    }
++    if (jsonFindSensorObj(resp, "proximity", &obj)) {
++        addFromObj(obj, kHandleProx, "blanc Proximity", "Qualcomm SSC",
++                   SensorType::PROXIMITY, "android.sensor.proximity",
++                   5.0f, 5.0f, 0,
++                   static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE) |
++                   static_cast<uint32_t>(SensorFlagBits::WAKE_UP));
+     }
+ 
+-    // Always expose Motorola Razr Fold Hall hinge angle sensor (0 deg folded / 180 deg unfolded)
+-    addSensor(kHandleHinge, "blanc Hall Hinge", "Motorola",
+-              kSensorTypeHingeAngle, "android.sensor.hinge_angle",
+-              180.0f, 1.0f, 0,
+-              static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE) |
+-              static_cast<uint32_t>(SensorFlagBits::WAKE_UP));
++    // Always expose hinge angle sensor (continuous SSC hinge_angle if available,
++    // otherwise Motorola Razr Fold Hall hinge 0/180 deg fallback)
++    obj.clear();
++    (void)jsonFindSensorObj(resp, "hinge_angle", &obj);
++    addFromObj(obj, kHandleHinge, "blanc Hall Hinge", "Motorola",
++               kSensorTypeHingeAngle, "android.sensor.hinge_angle",
++               180.0f, 1.0f, 0,
++               static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE) |
++               static_cast<uint32_t>(SensorFlagBits::WAKE_UP));
+ 
+     hidl_vec<SensorInfo> out(list);
+     _hidl_cb(out);
+@@ -269,20 +485,24 @@ Return<Result> Sensors::setOperationMode(OperationMode mode) {
+ }
+ 
+ Return<Result> Sensors::activate(int32_t handle, bool enabled) {
+-    const char* name = handleToName(handle);
+-    if (!name) return Result::BAD_VALUE;
+-    int32_t period = 50;
++    if (!handleToName(handle)) return Result::BAD_VALUE;
+     {
+         std::lock_guard<std::mutex> lock(mLock);
+         mActive[handle] = enabled;
+-        if (mPeriodMs.count(handle)) period = mPeriodMs[handle];
+-        if (handle == kHandleHinge && enabled) mHingeDirty = true;
+-    }
+-    char req[192];
+-    snprintf(req, sizeof(req),
+-             "{\"id\":2,\"cmd\":\"sensors_set_active\",\"sensor\":\"%s\",\"enabled\":%s,\"periodMs\":%d}\n",
+-             name, enabled ? "true" : "false", period);
+-    (void)sendRpc(req);
++        mSubConfigDirty = true;
++        if (enabled) {
++            if (handle == kHandleHinge) {
++                mHingeDirty = true;
++                mNeedInitialQuery = true;
++            } else if (handle == kHandleLight) {
++                mLightDirty = true;
++                mNeedInitialQuery = true;
++            } else if (handle == kHandleProx) {
++                mProxDirty = true;
++                mNeedInitialQuery = true;
++            }
++        }
++    }
+     wakePoll();
+     return Result::OK;
+ }
+@@ -301,36 +521,28 @@ Return<void> Sensors::poll(int32_t maxCount, poll_cb _hidl_cb) {
+ 
+     while (events.empty() && !mStopping.load() && mPollGen.load() == myGen) {
+         // 1. Drain any pending meta/queued events first
++        bool doInitialQuery = false;
+         bool needHinge = false;
++        bool needLight = false;
++        bool needProx = false;
+         {
+             std::lock_guard<std::mutex> lock(mLock);
+             while (!mPendingEvents.empty() && static_cast<int32_t>(events.size()) < maxCount) {
+                 events.push_back(mPendingEvents.front());
+                 mPendingEvents.pop_front();
+             }
+-            needHinge = mActive[kHandleHinge] && mHingeDirty;
+-        }
+-        if (!events.empty()) break;
+-
+-        // 2. Immediately deliver initial hinge angle when activated
+-        if (needHinge) {
+-            std::string resp = sendRpc("{\"id\":3,\"cmd\":\"sensors_get\"}\n");
+-            double angle = 180.0;
+-            if (jsonGetDouble(resp, "hingeAngle", &angle)) {
+-                Event ev {};
+-                ev.timestamp = elapsedRealtimeNs();
+-                ev.sensorHandle = kHandleHinge;
+-                ev.sensorType = kSensorTypeHingeAngle;
+-                ev.u.scalar = static_cast<float>(angle);
+-                events.push_back(ev);
+-                std::lock_guard<std::mutex> lock(mLock);
+-                mLastHingeAngle = static_cast<float>(angle);
+-                mHingeDirty = false;
+-                break;
++            if (mNeedInitialQuery) {
++                mNeedInitialQuery = false;
++                needHinge = mActive[kHandleHinge] && mHingeDirty;
++                needLight = mActive[kHandleLight] && mLightDirty;
++                needProx = mActive[kHandleProx] && mProxDirty;
++                doInitialQuery = (needHinge || needLight || needProx);
+             }
+         }
++        if (!events.empty()) break;
+ 
+-        // 3. Check buffered line or poll both mSubFd and mWakeFd without holding mSubLock on retry wait
++        // 2. Ensure subscription socket is connected and active sensor mask is synced BEFORE
++        //    blocking on poll() (and before initial query so SSC streams are already requested).
+         std::string line;
+         bool connected = false;
+         {
+@@ -338,6 +550,9 @@ Return<void> Sensors::poll(int32_t maxCount, poll_cb _hidl_cb) {
+             if (mPollGen.load() != myGen || mStopping.load()) break;
+             connected = ensureSubSocketLocked();
+             if (connected) {
++                connected = syncSubConfigLocked();
++            }
++            if (connected && !doInitialQuery) {
+                 size_t nl = mSubBuf.find('\n');
+                 if (nl == std::string::npos) {
+                     struct pollfd pfds[2] = {
+@@ -359,6 +574,9 @@ Return<void> Sensors::poll(int32_t maxCount, poll_cb _hidl_cb) {
+                                 closeSubSocketLocked();
+                             } else {
+                                 mSubBuf.append(tmp, static_cast<size_t>(n));
++                                if (mSubBuf.size() > kMaxSubBufBytes) {
++                                    closeSubSocketLocked();
++                                }
+                             }
+                         }
+                     }
+@@ -371,6 +589,66 @@ Return<void> Sensors::poll(int32_t maxCount, poll_cb _hidl_cb) {
+             }
+         }
+ 
++        // 3. One-shot immediate delivery for newly activated on-change sensors
++        if (doInitialQuery) {
++            std::string resp = sendRpc("{\"id\":3,\"cmd\":\"sensors_get\"}\n");
++            if (!resp.empty()) {
++                int64_t rawTs = 0;
++                (void)jsonGetInt64(resp, "tsNs", &rawTs);
++                std::lock_guard<std::mutex> lock(mLock);
++
++                double angle = 180.0;
++                if (needHinge && mActive[kHandleHinge] &&
++                    static_cast<int32_t>(events.size()) < maxCount &&
++                    jsonGetDouble(resp, "hingeAngle", &angle)) {
++                    Event ev {};
++                    ev.timestamp = nextMonotonicTsLocked(kHandleHinge, rawTs);
++                    ev.sensorHandle = kHandleHinge;
++                    ev.sensorType = kSensorTypeHingeAngle;
++                    ev.u.scalar = static_cast<float>(angle);
++                    events.push_back(ev);
++                    mLastHingeAngle = static_cast<float>(angle);
++                    mHingeDirty = false;
++                }
++
++                bool hasLight = false;
++                double lux = 0.0;
++                if (needLight && mActive[kHandleLight] &&
++                    static_cast<int32_t>(events.size()) < maxCount &&
++                    jsonGetBool(resp, "hasLight", &hasLight) && hasLight &&
++                    jsonGetDouble(resp, "lightLux", &lux)) {
++                    Event ev {};
++                    ev.timestamp = nextMonotonicTsLocked(kHandleLight, rawTs);
++                    ev.sensorHandle = kHandleLight;
++                    ev.sensorType = SensorType::LIGHT;
++                    ev.u.scalar = static_cast<float>(lux);
++                    events.push_back(ev);
++                    mLastLightLux = static_cast<float>(lux);
++                    mLightDirty = false;
++                }
++
++                bool hasProx = false;
++                bool near = false;
++                if (needProx && mActive[kHandleProx] &&
++                    static_cast<int32_t>(events.size()) < maxCount &&
++                    jsonGetBool(resp, "hasProximity", &hasProx) && hasProx &&
++                    jsonGetBool(resp, "proximityNear", &near)) {
++                    double distCm = near ? 0.0 : 5.0;
++                    (void)jsonGetDouble(resp, "proximityDistanceCm", &distCm);
++                    Event ev {};
++                    ev.timestamp = nextMonotonicTsLocked(kHandleProx, rawTs);
++                    ev.sensorHandle = kHandleProx;
++                    ev.sensorType = SensorType::PROXIMITY;
++                    ev.u.scalar = static_cast<float>(distCm);
++                    events.push_back(ev);
++                    mLastProxCm = static_cast<float>(distCm);
++                    mProxDirty = false;
++                }
++            }
++            if (!events.empty()) break;
++            continue;
++        }
++
+         if (!connected) {
+             // Wait interruptibly on mWakeFd without holding mSubLock
+             if (mWakeFd >= 0) {
+@@ -386,17 +664,22 @@ Return<void> Sensors::poll(int32_t maxCount, poll_cb _hidl_cb) {
+ 
+         if (line.empty()) continue;
+ 
+-        int64_t ts = elapsedRealtimeNs();
++        int64_t rawTs = 0;
++        (void)jsonGetInt64(line, "tsNs", &rawTs);
+         std::lock_guard<std::mutex> lock(mLock);
+ 
+-        if (line.find("\"event\":\"fold_changed\"") != std::string::npos ||
+-            line.find("\"event\":\"sensor_sample\"") != std::string::npos) {
++        const bool isFold = (line.find("\"event\":\"fold_changed\"") != std::string::npos);
++        const bool isSample = (line.find("\"event\":\"sensor_sample\"") != std::string::npos);
++
++        if (isFold || isSample) {
+             double angle = -1.0;
+-            if (mActive[kHandleHinge] && jsonGetDouble(line, "hingeAngle", &angle)) {
++            if (mActive[kHandleHinge] &&
++                static_cast<int32_t>(events.size()) < maxCount &&
++                jsonGetDouble(line, "hingeAngle", &angle)) {
+                 float fangle = static_cast<float>(angle);
+                 if (mHingeDirty || fangle != mLastHingeAngle) {
+                     Event ev {};
+-                    ev.timestamp = ts;
++                    ev.timestamp = nextMonotonicTsLocked(kHandleHinge, rawTs);
+                     ev.sensorHandle = kHandleHinge;
+                     ev.sensorType = kSensorTypeHingeAngle;
+                     ev.u.scalar = fangle;
+@@ -407,51 +690,94 @@ Return<void> Sensors::poll(int32_t maxCount, poll_cb _hidl_cb) {
+             }
+         }
+ 
+-        if (line.find("\"event\":\"sensor_sample\"") != std::string::npos) {
++        if (isSample) {
+             float v[3];
+-            if (mActive[kHandleAccel] && jsonGetVec3(line, "accel", v) &&
+-                static_cast<int32_t>(events.size()) < maxCount) {
++            bool hasAccel = true;
++            (void)jsonGetBool(line, "hasAccel", &hasAccel);
++            if (mActive[kHandleAccel] && hasAccel &&
++                static_cast<int32_t>(events.size()) < maxCount &&
++                jsonGetVec3(line, "accel", v)) {
+                 Event ev {};
+-                ev.timestamp = ts;
++                ev.timestamp = nextMonotonicTsLocked(kHandleAccel, rawTs);
+                 ev.sensorHandle = kHandleAccel;
+                 ev.sensorType = SensorType::ACCELEROMETER;
+                 ev.u.vec3.x = v[0];
+                 ev.u.vec3.y = v[1];
+                 ev.u.vec3.z = v[2];
+-                ev.u.vec3.status = SensorStatus::ACCURACY_HIGH;
++                ev.u.vec3.status = accuracyFromJson(line, "accelAccuracy");
+                 events.push_back(ev);
+             }
+-            if (mActive[kHandleGyro] && jsonGetVec3(line, "gyro", v) &&
+-                static_cast<int32_t>(events.size()) < maxCount) {
++
++            bool hasGyro = true;
++            (void)jsonGetBool(line, "hasGyro", &hasGyro);
++            if (mActive[kHandleGyro] && hasGyro &&
++                static_cast<int32_t>(events.size()) < maxCount &&
++                jsonGetVec3(line, "gyro", v)) {
+                 Event ev {};
+-                ev.timestamp = ts;
++                ev.timestamp = nextMonotonicTsLocked(kHandleGyro, rawTs);
+                 ev.sensorHandle = kHandleGyro;
+                 ev.sensorType = SensorType::GYROSCOPE;
+                 ev.u.vec3.x = v[0];
+                 ev.u.vec3.y = v[1];
+                 ev.u.vec3.z = v[2];
+-                ev.u.vec3.status = SensorStatus::ACCURACY_HIGH;
++                ev.u.vec3.status = accuracyFromJson(line, "gyroAccuracy");
+                 events.push_back(ev);
+             }
+-            double lux = 0.0;
+-            if (mActive[kHandleLight] && jsonGetDouble(line, "lightLux", &lux) &&
+-                static_cast<int32_t>(events.size()) < maxCount) {
++
++            bool hasMag = true;
++            (void)jsonGetBool(line, "hasMag", &hasMag);
++            if (mActive[kHandleMag] && hasMag &&
++                static_cast<int32_t>(events.size()) < maxCount &&
++                jsonGetVec3(line, "mag", v)) {
+                 Event ev {};
+-                ev.timestamp = ts;
+-                ev.sensorHandle = kHandleLight;
+-                ev.sensorType = SensorType::LIGHT;
+-                ev.u.scalar = static_cast<float>(lux);
++                ev.timestamp = nextMonotonicTsLocked(kHandleMag, rawTs);
++                ev.sensorHandle = kHandleMag;
++                ev.sensorType = SensorType::MAGNETIC_FIELD;
++                ev.u.vec3.x = v[0];
++                ev.u.vec3.y = v[1];
++                ev.u.vec3.z = v[2];
++                ev.u.vec3.status = accuracyFromJson(line, "magAccuracy");
+                 events.push_back(ev);
+             }
++
++            bool hasLight = true;
++            (void)jsonGetBool(line, "hasLight", &hasLight);
++            double lux = 0.0;
++            if (mActive[kHandleLight] && hasLight &&
++                static_cast<int32_t>(events.size()) < maxCount &&
++                jsonGetDouble(line, "lightLux", &lux)) {
++                float flux = static_cast<float>(lux);
++                if (mLightDirty || flux != mLastLightLux) {
++                    Event ev {};
++                    ev.timestamp = nextMonotonicTsLocked(kHandleLight, rawTs);
++                    ev.sensorHandle = kHandleLight;
++                    ev.sensorType = SensorType::LIGHT;
++                    ev.u.scalar = flux;
++                    events.push_back(ev);
++                    mLastLightLux = flux;
++                    mLightDirty = false;
++                }
++            }
++
++            bool hasProx = true;
++            (void)jsonGetBool(line, "hasProximity", &hasProx);
+             bool near = false;
+-            if (mActive[kHandleProx] && jsonGetBool(line, "proximityNear", &near) &&
+-                static_cast<int32_t>(events.size()) < maxCount) {
+-                Event ev {};
+-                ev.timestamp = ts;
+-                ev.sensorHandle = kHandleProx;
+-                ev.sensorType = SensorType::PROXIMITY;
+-                ev.u.scalar = near ? 0.0f : 5.0f;
+-                events.push_back(ev);
++            if (mActive[kHandleProx] && hasProx &&
++                static_cast<int32_t>(events.size()) < maxCount &&
++                jsonGetBool(line, "proximityNear", &near)) {
++                double distCm = near ? 0.0 : 5.0;
++                (void)jsonGetDouble(line, "proximityDistanceCm", &distCm);
++                float fdist = static_cast<float>(distCm);
++                if (mProxDirty || fdist != mLastProxCm) {
++                    Event ev {};
++                    ev.timestamp = nextMonotonicTsLocked(kHandleProx, rawTs);
++                    ev.sensorHandle = kHandleProx;
++                    ev.sensorType = SensorType::PROXIMITY;
++                    ev.u.scalar = fdist;
++                    events.push_back(ev);
++                    mLastProxCm = fdist;
++                    mProxDirty = false;
++                }
+             }
+         }
+     }
+@@ -462,11 +788,24 @@ Return<void> Sensors::poll(int32_t maxCount, poll_cb _hidl_cb) {
+ }
+ 
+ Return<Result> Sensors::batch(int32_t sensor_handle, int64_t sampling_period_ns, int64_t) {
++    if (!handleToName(sensor_handle)) return Result::BAD_VALUE;
+     int32_t ms = static_cast<int32_t>(sampling_period_ns / 1000000LL);
+     if (ms < 10) ms = 10;
+     if (ms > 1000) ms = 1000;
+-    std::lock_guard<std::mutex> lock(mLock);
+-    mPeriodMs[sensor_handle] = ms;
++    bool needWake = false;
++    {
++        std::lock_guard<std::mutex> lock(mLock);
++        auto it = mPeriodMs.find(sensor_handle);
++        bool changed = (it == mPeriodMs.end() || it->second != ms);
++        mPeriodMs[sensor_handle] = ms;
++        if (changed && mActive[sensor_handle]) {
++            mSubConfigDirty = true;
++            needWake = true;
++        }
++    }
++    if (needWake) {
++        wakePoll();
++    }
+     return Result::OK;
+ }
+ 
+diff --git a/sensors/Sensors.h b/sensors/Sensors.h
+index 24ebdfa..b59a5b5 100644
+--- a/sensors/Sensors.h
++++ b/sensors/Sensors.h
+@@ -69,10 +69,13 @@ struct Sensors : public ::android::hardware::sensors::V1_0::ISensors {
+     int connectHalSocket(int timeoutMs);
+     bool ensureSubSocketLocked();
+     void closeSubSocketLocked();
++    bool syncSubConfigLocked();
+     void wakePoll();
+     void drainWakeFd();
+     std::string sendRpc(const std::string& req);
++    int64_t nextMonotonicTsLocked(int32_t handle, int64_t rawTs);
+ 
++    /* Lock order: mSubLock -> mLock (never acquire mSubLock while holding mLock). */
+     std::mutex mLock;
+     std::mutex mSubLock;
+     int mSubFd = -1;
+@@ -83,8 +86,15 @@ struct Sensors : public ::android::hardware::sensors::V1_0::ISensors {
+     std::deque<Event> mPendingEvents;
+     std::unordered_map<int32_t, bool> mActive;
+     std::unordered_map<int32_t, int32_t> mPeriodMs;
++    std::unordered_map<int32_t, int64_t> mLastTsNs;
++    bool mSubConfigDirty = true;
++    bool mNeedInitialQuery = false;
+     float mLastHingeAngle = -1.0f;
+     bool mHingeDirty = true;
++    float mLastLightLux = -1.0f;
++    bool mLightDirty = true;
++    float mLastProxCm = -1.0f;
++    bool mProxDirty = true;
+ };
+ 
+ }  // namespace implementation
+diff --git a/sensors/service.cpp b/sensors/service.cpp
+index 7d6a11c..05ad101 100644
+--- a/sensors/service.cpp
++++ b/sensors/service.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include "Sensors.h"
+ 
++#include <csignal>
+ #include <cutils/properties.h>
+ #include <hidl/HidlTransportSupport.h>
+ 
+@@ -30,6 +31,8 @@ using android::OK;
+ using android::status_t;
+ 
+ int main() {
++    std::signal(SIGPIPE, SIG_IGN);
++
+     if (!property_get_bool("waydroid.stub_sensors_hal", false) &&
+         !property_get_bool("ro.blanc.phone", false))
+         return 0;

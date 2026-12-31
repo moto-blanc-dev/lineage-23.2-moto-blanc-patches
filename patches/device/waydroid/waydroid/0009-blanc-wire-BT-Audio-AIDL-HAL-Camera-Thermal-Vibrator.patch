@@ -1,0 +1,121 @@
+From 24cbdb92177e858a6b0ca3d6b4e87cc9490c6ec2 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 20:21:28 +0800
+Subject: [PATCH 09/17] blanc: wire BT Audio AIDL HAL,
+ Camera/Thermal/Vibrator/GNSS/Iris Codec2 HALs, and clean up duplicate GPS
+ permission
+
+---
+ device.mk | 47 ++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 42 insertions(+), 5 deletions(-)
+
+diff --git a/device.mk b/device.mk
+index 2884d4d..54e5ad8 100644
+--- a/device.mk
++++ b/device.mk
+@@ -49,6 +49,8 @@ PRODUCT_PACKAGES += \
+     android.hardware.audio.service \
+     android.hardware.audio@7.1-impl \
+     android.hardware.audio.effect@7.0-impl \
++    android.hardware.bluetooth.audio-impl \
++    audio.bluetooth.default \
+     audio.primary.waydroid \
+     audio.r_submix.default \
+     audio.usb.default \
+@@ -62,16 +64,25 @@ PRODUCT_COPY_FILES += \
+     $(LOCAL_PATH)/configs/empty_vintf.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_host.xml \
+     hardware/waydroid/audio/audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_configuration.xml \
+     frameworks/av/media/libeffects/data/audio_effects.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_effects.xml \
+-    frameworks/av/services/audiopolicy/config/a2dp_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/a2dp_audio_policy_configuration.xml \
++    frameworks/av/services/audiopolicy/config/bluetooth_audio_policy_configuration_7_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/bluetooth_audio_policy_configuration_7_0.xml \
+     frameworks/av/services/audiopolicy/config/audio_policy_volumes.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_volumes.xml \
+     frameworks/av/services/audiopolicy/config/default_volume_tables.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default_volume_tables.xml \
+     frameworks/av/services/audiopolicy/config/r_submix_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/r_submix_audio_policy_configuration.xml \
+     frameworks/av/services/audiopolicy/config/usb_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/usb_audio_policy_configuration.xml
+ 
+ # Bluetooth HAL (real Qualcomm BT 6.0 hci0 proxy via /run/robot-bridge/bt-hci.sock)
++# Force software A2DP encoding over HCI (no ADSP offload inside Waydroid)
+ PRODUCT_PACKAGES += \
+     android.hardware.bluetooth-service.blanc
+ 
++PRODUCT_PROPERTY_OVERRIDES += \
++    ro.bluetooth.a2dp_offload.supported=false \
++    persist.bluetooth.a2dp_offload.disabled=true
++
++# NFC (ST21NFC) intentionally omitted: mainline Linux 7.4 binds st,st21nfcb-i2c
++# to drivers/nfc/st-nci/i2c.c (kernel NCI / netlink nfc0) without /dev/st21nfc
++# or ST21NFC_* ioctls required by hardware/st/nfc/st21nfc.
++
+ # Radio / Cellular Telephony AIDL HAL (bridged to host modemmanager-blanc via hal.sock)
+ PRODUCT_PACKAGES += \
+     android.hardware.radio-service.blanc
+@@ -81,10 +92,18 @@ PRODUCT_PACKAGES += \
+ PRODUCT_PACKAGES += \
+     android.hardware.usb-service.blanc
+ 
+-# Camera
++# Thermal (mainline /sys/class/thermal), Vibrator (hal.sock EV_FF haptics),
++# and GNSS (hal.sock ModemManager GPS) AIDL HALs for blanc
++PRODUCT_PACKAGES += \
++    android.hardware.thermal-service.blanc \
++    android.hardware.vibrator-service.blanc \
++    android.hardware.gnss-service.blanc
++
++# Camera (blanc internal PipeWire + dual-LED flashlight AIDL V3 provider + external V4L2 USB webcam fallback)
+ USE_CAMERA_V4L2_HAL := true
+ 
+ PRODUCT_PACKAGES += \
++    android.hardware.camera.provider-service.blanc \
+     android.hardware.camera.provider-V1-external-service \
+     camera.v4l2
+ 
+@@ -240,12 +259,29 @@ PRODUCT_COPY_FILES += \
+     $(LOCAL_PATH)/configs/mediaextractor.32bit.policy:$(TARGET_COPY_OUT_VENDOR)/etc/seccomp_policy/mediaextractor.policy
+ endif
+ 
+-# Media - FFMPEG
++# Media - Qualcomm Iris VPU40 V4L2 Codec2 HW video decode/encode (blanc)
++PRODUCT_PACKAGES += \
++    android.hardware.media.c2-service.blanc \
++    libc2plugin_store.vendor
++
++PRODUCT_PROPERTY_OVERRIDES += \
++    ro.vendor.v4l2_codec2.decoder.supported.h264=true \
++    ro.vendor.v4l2_codec2.decoder.supported.hevc=true \
++    ro.vendor.v4l2_codec2.decoder.supported.vp9=true \
++    ro.vendor.v4l2_codec2.decoder.supported.av1=false \
++    ro.vendor.v4l2_codec2.encoder.supported.h264=true \
++    ro.vendor.v4l2_codec2.encoder.supported.hevc=true \
++    ro.vendor.v4l2_codec2.decode_concurrent_instances=8 \
++    ro.vendor.v4l2_codec2.encode_concurrent_instances=4 \
++    ro.vendor.v4l2_codec2.disable_10bit=true
++
++# Media - FFMPEG (SW fallback for AV1/VP8/10-bit HDR and audio)
+ PRODUCT_PACKAGES += \
+     android.hardware.media.c2-ffmpeg-service
+ 
+ PRODUCT_PROPERTY_OVERRIDES += \
+     debug.ffmpeg-codec2.rank=0 \
++    debug.ffmpeg-codec2.rank.video=0x110 \
+     debug.ffmpeg-codec2.hwaccel.drm=0 \
+     debug.ffmpeg-codec2.pixel_format=RGBX_8888
+ 
+@@ -295,7 +331,6 @@ PRODUCT_COPY_FILES += \
+     frameworks/native/data/etc/android.hardware.camera.front.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.front.xml \
+     frameworks/native/data/etc/android.hardware.camera.full.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.full.xml \
+     frameworks/native/data/etc/android.hardware.camera.raw.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.raw.xml \
+-    frameworks/native/data/etc/android.hardware.location.gps.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.location.gps.xml \
+     frameworks/native/data/etc/android.hardware.ethernet.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.ethernet.xml \
+     frameworks/native/data/etc/android.hardware.location.gps.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.location.gps.xml \
+     frameworks/native/data/etc/android.hardware.sensor.ambient_temperature.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.ambient_temperature.xml \
+@@ -335,7 +370,9 @@ PRODUCT_PACKAGES += \
+ 
+ # Soong
+ PRODUCT_SOONG_NAMESPACES += \
+-    $(LOCAL_PATH)
++    $(LOCAL_PATH) \
++    external/v4l2_codec2 \
++    hardware/waydroid/codec2
+ 
+ # Binder IPC
+ PRODUCT_PACKAGES += \

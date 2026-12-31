@@ -1,0 +1,80 @@
+From 4567ed0e82c9777bfda0e015d1c185894af8bb51 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 21:52:50 +0800
+Subject: [PATCH 12/20] blanc: ignore SIGPIPE and handle short writes in Camera
+ Provider dump()
+
+---
+ camera/BlancCameraProvider.cpp | 29 +++++++++++++++++++----------
+ camera/service.cpp             |  5 +++++
+ 2 files changed, 24 insertions(+), 10 deletions(-)
+
+diff --git a/camera/BlancCameraProvider.cpp b/camera/BlancCameraProvider.cpp
+index fb6617b..82b0165 100644
+--- a/camera/BlancCameraProvider.cpp
++++ b/camera/BlancCameraProvider.cpp
+@@ -440,22 +440,31 @@ void BlancCameraProvider::onDeviceClosed(const std::string& deviceName, bool has
+ }
+ 
+ binder_status_t BlancCameraProvider::dump(int fd, const char** args, uint32_t numArgs) {
++    if (fd < 0) {
++        return STATUS_BAD_VALUE;
++    }
+     std::vector<std::shared_ptr<BlancCameraDevice>> devices;
+     {
+         std::lock_guard<std::mutex> lk(mLock);
+-        dprintf(fd, "BlancCameraProvider (socket=%s, devices=%zu, deviceState=0x%llx)\n",
+-                kCameraBridgeSockPath, mOrderedDeviceNames.size(),
+-                static_cast<unsigned long long>(mDeviceState));
+-        dprintf(fd, "  activeTorch='%s' strength=%d/%d openFlashDevices=%zu\n",
+-                mActiveTorchDevice.c_str(), mTorchStrengthLevel, kTorchMaxStrengthLevel,
+-                mOpenFlashDevices.size());
++        if (dprintf(fd, "BlancCameraProvider (socket=%s, devices=%zu, deviceState=0x%llx)\n",
++                    kCameraBridgeSockPath, mOrderedDeviceNames.size(),
++                    static_cast<unsigned long long>(mDeviceState)) < 0) {
++            return STATUS_OK;
++        }
++        if (dprintf(fd, "  activeTorch='%s' strength=%d/%d openFlashDevices=%zu\n",
++                    mActiveTorchDevice.c_str(), mTorchStrengthLevel, kTorchMaxStrengthLevel,
++                    mOpenFlashDevices.size()) < 0) {
++            return STATUS_OK;
++        }
+         for (const auto& name : mOrderedDeviceNames) {
+             auto it = mCameras.find(name);
+             if (it != mCameras.end()) {
+-                dprintf(fd, "  - %s: pw='%s' facing=%s rot=%d flash=%d sensor='%s'\n",
+-                        name.c_str(), it->second.bridgeInfo.id.c_str(),
+-                        it->second.bridgeInfo.facing.c_str(), it->second.bridgeInfo.rotation,
+-                        it->second.hasFlash ? 1 : 0, it->second.bridgeInfo.sensor.c_str());
++                if (dprintf(fd, "  - %s: pw='%s' facing=%s rot=%d flash=%d sensor='%s'\n",
++                            name.c_str(), it->second.bridgeInfo.id.c_str(),
++                            it->second.bridgeInfo.facing.c_str(), it->second.bridgeInfo.rotation,
++                            it->second.hasFlash ? 1 : 0, it->second.bridgeInfo.sensor.c_str()) < 0) {
++                    return STATUS_OK;
++                }
+                 if (it->second.device) {
+                     devices.push_back(it->second.device);
+                 }
+diff --git a/camera/service.cpp b/camera/service.cpp
+index 7bb10c4..952f068 100644
+--- a/camera/service.cpp
++++ b/camera/service.cpp
+@@ -11,6 +11,7 @@
+ #include <android/binder_process.h>
+ #include <log/log.h>
+ 
++#include <csignal>
+ #include <cstdlib>
+ #include <memory>
+ #include <string>
+@@ -20,6 +21,10 @@ constexpr int kBinderThreadCount = 6;
+ }  // namespace
+ 
+ int main() {
++    // Ignore SIGPIPE so truncated dumpsys pipes (e.g. `dumpsys media.camera | head`)
++    // and abrupt bridge socket closes return EPIPE instead of killing the HAL.
++    std::signal(SIGPIPE, SIG_IGN);
++
+     ALOGI("Blanc PipeWire Camera Provider AIDL V3 service starting...");
+ 
+     ABinderProcess_setThreadPoolMaxThreadCount(kBinderThreadCount);

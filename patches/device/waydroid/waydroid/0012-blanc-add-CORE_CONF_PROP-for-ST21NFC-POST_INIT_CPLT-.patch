@@ -1,0 +1,38 @@
+From 1d705ce43a35a34c4582d073856bc23fc253f75f Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 23:31:26 +0800
+Subject: [PATCH 12/17] blanc: add CORE_CONF_PROP for ST21NFC POST_INIT_CPLT
+ and fix init.waydroid.vendor.rc quoting
+
+---
+ configs/init.waydroid.vendor.rc | 2 +-
+ configs/libnfc-hal-st.conf      | 4 ++++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/configs/init.waydroid.vendor.rc b/configs/init.waydroid.vendor.rc
+index e427c56..d6b0dd8 100644
+--- a/configs/init.waydroid.vendor.rc
++++ b/configs/init.waydroid.vendor.rc
+@@ -3,7 +3,7 @@ on early-init
+ 
+ on post-fs-data
+    # Publish mainline UDC name for UsbDeviceManager sysfs gadget state monitor
+-   exec -- /vendor/bin/sh -c "udc=\$(ls /sys/class/udc 2>/dev/null | head -n 1); [ -z \"\$udc\" ] && udc=a600000.usb; setprop sys.usb.controller \"\$udc\""
++   exec -- /vendor/bin/sh -c "udc=$$(ls /sys/class/udc 2>/dev/null | head -n 1); case $$udc in '') udc=a600000.usb;; esac; setprop sys.usb.controller $$udc"
+ 
+    # Create the directories used by the Wireless subsystem
+    mkdir /data/vendor/wifi 0771 wifi wifi
+diff --git a/configs/libnfc-hal-st.conf b/configs/libnfc-hal-st.conf
+index 1a9ebf8..3633f26 100644
+--- a/configs/libnfc-hal-st.conf
++++ b/configs/libnfc-hal-st.conf
+@@ -33,5 +33,9 @@ DEFAULT_NFCF_ROUTE=0x00
+ DEFAULT_SYS_CODE_ROUTE=0x00
+ DEFAULT_SYS_CODE_PWR_STATE=0x3B
+ 
++# Core configuration settings (required so st21nfc hal_wrapper sends CORE_SET_CONFIG_CMD
++# and emits HAL_NFC_POST_INIT_CPLT_EVT on CORE_SET_CONFIG_RSP)
++CORE_CONF_PROP={ 20, 02, 0a, 03, a1, 01, 19, a2, 01, 15, 80, 01, 01 }
++
+ HAL_EVENT_LOG_DEBUG_ENABLED=0
+ HAL_EVENT_LOG_STORAGE="/data/vendor/nfc"

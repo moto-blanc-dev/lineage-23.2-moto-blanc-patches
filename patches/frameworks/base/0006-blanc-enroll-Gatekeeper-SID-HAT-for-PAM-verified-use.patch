@@ -1,0 +1,357 @@
+From fa6300d6f864ee9262727ea7adf68636ada005c2 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 23:12:57 +0800
+Subject: [PATCH 06/10] blanc: enroll Gatekeeper SID/HAT for PAM-verified users
+ to fix GatekeeperCredentialNotMatchException
+
+Change-Id: I62c5e55260b0d9d7e5cbc76f69b74e1966e68e66
+---
+ .../locksettings/LockSettingsService.java     | 223 +++++++++++++++---
+ .../SyntheticPasswordManager.java             |  16 +-
+ 2 files changed, 200 insertions(+), 39 deletions(-)
+
+diff --git a/services/core/java/com/android/server/locksettings/LockSettingsService.java b/services/core/java/com/android/server/locksettings/LockSettingsService.java
+index 49cb33da0..d177cbaaf 100644
+--- a/services/core/java/com/android/server/locksettings/LockSettingsService.java
++++ b/services/core/java/com/android/server/locksettings/LockSettingsService.java
+@@ -32,6 +32,7 @@ import static android.os.UserHandle.USER_SYSTEM;
+ import static android.security.Flags.secureLockdown;
+ 
+ import static com.android.internal.widget.LockPatternUtils.CREDENTIAL_TYPE_NONE;
++import static com.android.internal.widget.LockPatternUtils.CREDENTIAL_TYPE_PASSWORD;
+ import static com.android.internal.widget.LockPatternUtils.CREDENTIAL_TYPE_PASSWORD_OR_PIN;
+ import static com.android.internal.widget.LockPatternUtils.CREDENTIAL_TYPE_PIN;
+ import static com.android.internal.widget.LockPatternUtils.CURRENT_LSKF_BASED_PROTECTOR_ID_KEY;
+@@ -1621,27 +1622,127 @@ public class LockSettingsService extends ILockSettings.Stub {
+         return null;
+     }
+ 
+-    private void blancPamSyncChange(LockscreenCredential oldCred, LockscreenCredential newCred) {
++    private boolean blancPamSyncChange(LockscreenCredential oldCred, LockscreenCredential newCred) {
+         if (!SystemProperties.getBoolean("ro.blanc.phone", false)
+                 || newCred == null || newCred.isNone()) {
+-            return;
++            return false;
+         }
+         byte[] newRaw = newCred.getCredential();
+         byte[] oldRaw = (oldCred != null && !oldCred.isNone()) ? oldCred.getCredential() : new byte[0];
+-        if (newRaw == null) return;
++        if (newRaw == null) return false;
+         try {
+             org.json.JSONObject req = new org.json.JSONObject();
+             req.put("id", 3);
+             req.put("cmd", "pam_change_password");
+             req.put("oldPassword", new String(oldRaw, java.nio.charset.StandardCharsets.UTF_8));
+             req.put("newPassword", new String(newRaw, java.nio.charset.StandardCharsets.UTF_8));
+-            blancAuthRpc(req);
++            org.json.JSONObject resp = blancAuthRpc(req);
+             mBlancPamCheckMs = 0L;
++            return resp != null && resp.optBoolean("ok", false)
++                    && resp.optBoolean("changed", false);
+         } catch (Exception e) {
+             Slog.w(TAG, "blanc PAM change password sync failed", e);
++            return false;
+         }
+     }
+ 
++    /**
++     * Unwraps the local synthetic password for a user whose credential was already verified
++     * against host Linux PAM. Handles both NONE local protectors (standard blanc PAM layout)
++     * and legacy/migrated PIN or PASSWORD local protectors.
++     */
++    @GuardedBy("mSpManager")
++    private @Nullable SyntheticPassword unlockBlancPamSyntheticPasswordLocked(
++            long protectorId, LockscreenCredential credential, int userId,
++            @Nullable ICheckCredentialProgressCallback progressCallback) {
++        if (protectorId == SyntheticPasswordManager.NULL_PROTECTOR_ID) {
++            Slogf.i(TAG, "Initializing synthetic password for blanc PAM user %d", userId);
++            initializeSyntheticPassword(userId);
++            protectorId = getCurrentLskfBasedProtectorId(userId);
++            if (protectorId == SyntheticPasswordManager.NULL_PROTECTOR_ID) {
++                return null;
++            }
++        }
++        final IGateKeeperService gatekeeper = getGateKeeperService();
++        final int localRaw = mSpManager.getCredentialType(protectorId, userId);
++        AuthenticationResult spRes;
++        if (localRaw == CREDENTIAL_TYPE_NONE) {
++            spRes = mSpManager.unlockLskfBasedProtector(
++                    gatekeeper, protectorId, LockscreenCredential.createNone(), userId,
++                    progressCallback);
++        } else {
++            spRes = mSpManager.unlockLskfBasedProtector(
++                    gatekeeper, protectorId, credential, userId, progressCallback);
++            if (spRes.syntheticPassword == null && credential != null && !credential.isNone()) {
++                final byte[] raw = credential.getCredential();
++                if (raw != null && raw.length > 0) {
++                    LockscreenCredential altCred = null;
++                    if (credential.isPin() && localRaw == CREDENTIAL_TYPE_PASSWORD) {
++                        altCred = LockscreenCredential.createPassword(
++                                new String(raw, java.nio.charset.StandardCharsets.UTF_8));
++                    } else if (credential.isPassword() && localRaw == CREDENTIAL_TYPE_PIN) {
++                        altCred = LockscreenCredential.createPin(
++                                new String(raw, java.nio.charset.StandardCharsets.UTF_8));
++                    }
++                    if (altCred != null) {
++                        try {
++                            spRes = mSpManager.unlockLskfBasedProtector(
++                                    gatekeeper, protectorId, altCred, userId, progressCallback);
++                        } finally {
++                            altCred.zeroize();
++                        }
++                    }
++                }
++            }
++            if (spRes.syntheticPassword == null) {
++                spRes = mSpManager.unlockLskfBasedProtector(
++                        gatekeeper, protectorId, LockscreenCredential.createNone(), userId,
++                        progressCallback);
++            }
++        }
++        return (spRes != null) ? spRes.syntheticPassword : null;
++    }
++
++    /**
++     * Ensures that a PAM-authenticated user has a valid Gatekeeper SID and persisted SP password
++     * handle matching {@code sp.deriveGkPassword()}, and refreshes Gatekeeper/Keystore auth
++     * tokens via {@code verifyChallenge(0L)}.
++     */
++    @GuardedBy("mSpManager")
++    private VerifyCredentialResponse ensureBlancGatekeeperSidLocked(
++            @NonNull SyntheticPassword sp, int userId) {
++        final IGateKeeperService gatekeeper = getGateKeeperService();
++        if (gatekeeper == null) {
++            Slog.e(TAG, "blanc PAM: GateKeeperService unavailable");
++            return VerifyCredentialResponse.OTHER_ERROR;
++        }
++        if (!mSpManager.hasSidForUser(userId)) {
++            Slogf.i(TAG, "blanc PAM: enrolling Gatekeeper SID for user %d", userId);
++            try {
++                mSpManager.newSidForUser(gatekeeper, sp, userId);
++            } catch (IllegalStateException e) {
++                Slog.e(TAG, "blanc PAM: failed to enroll Gatekeeper SID", e);
++                return VerifyCredentialResponse.OTHER_ERROR;
++            }
++        }
++        VerifyCredentialResponse gkResponse =
++                mSpManager.verifyChallenge(gatekeeper, sp, 0L, userId);
++        if (gkResponse == null || !gkResponse.isMatched()) {
++            Slogf.w(TAG, "blanc PAM: Gatekeeper SP handle verify failed (%s); "
++                    + "re-enrolling SID for user %d", gkResponse, userId);
++            try {
++                mSpManager.newSidForUser(gatekeeper, sp, userId);
++                gkResponse = mSpManager.verifyChallenge(gatekeeper, sp, 0L, userId);
++            } catch (IllegalStateException e) {
++                Slog.e(TAG, "blanc PAM: failed to re-enroll Gatekeeper SID", e);
++                return VerifyCredentialResponse.OTHER_ERROR;
++            }
++        }
++        return (gkResponse != null && gkResponse.isMatched())
++                ? gkResponse
++                : VerifyCredentialResponse.OTHER_ERROR;
++    }
++
+     private int getCredentialTypeInternal(int userId) {
+         if (isSpecialUserId(userId)) {
+             return mSpManager.getSpecialUserCredentialType(userId);
+@@ -2118,6 +2219,8 @@ public class LockSettingsService extends ILockSettings.Stub {
+                     }
+                 }
+                 final long oldProtectorId = getCurrentLskfBasedProtectorId(userId);
++                final boolean blancPamActive =
++                        (userId == UserHandle.USER_SYSTEM) && blancPamHasPassword();
+                 AuthenticationResult authResult =
+                         mSpManager.unlockLskfBasedProtector(
+                                 getGateKeeperService(),
+@@ -2128,6 +2231,12 @@ public class LockSettingsService extends ILockSettings.Stub {
+                 VerifyCredentialResponse response = authResult.response;
+                 SyntheticPassword sp = authResult.syntheticPassword;
+ 
++                if (sp == null && blancPamActive && !savedCredential.isNone()
++                        && Boolean.TRUE.equals(blancPamAuthenticate(savedCredential))) {
++                    sp = unlockBlancPamSyntheticPasswordLocked(
++                            oldProtectorId, savedCredential, userId, null);
++                }
++
+                 if (sp == null) {
+                     if (response != null && response.hasTimeout()) {
+                         Slog.w(TAG, "Failed to enroll: rate limit exceeded.");
+@@ -2137,6 +2246,13 @@ public class LockSettingsService extends ILockSettings.Stub {
+                     return false;
+                 }
+ 
++                if (blancPamActive && !credential.isNone()) {
++                    if (!blancPamSyncChange(savedCredential, credential)) {
++                        Slog.w(TAG, "blanc PAM rejected credential change; aborting local update");
++                        return false;
++                    }
++                }
++
+                 onSyntheticPasswordUnlocked(userId, sp);
+                 setLockCredentialWithSpLocked(credential, sp, userId);
+                 if (savedCredential.isNone() && !credential.isNone()) {
+@@ -2145,7 +2261,7 @@ public class LockSettingsService extends ILockSettings.Stub {
+                     mStrongAuth.reportUnlock(userId);
+                 }
+                 sendCredentialsOnChangeIfRequired(credential, userId, isLockTiedToParent);
+-                if (userId == UserHandle.USER_SYSTEM && !credential.isNone()) {
++                if (!blancPamActive && userId == UserHandle.USER_SYSTEM && !credential.isNone()) {
+                     blancPamSyncChange(savedCredential, credential);
+                 }
+                 return true;
+@@ -2521,14 +2637,38 @@ public class LockSettingsService extends ILockSettings.Stub {
+             gatekeeperPassword = mGatekeeperPasswords.get(gatekeeperPasswordHandle);
+         }
+ 
+-        synchronized (mSpManager) {
+-            if (gatekeeperPassword == null) {
+-                Slog.d(TAG, "No gatekeeper password for handle");
+-                response = VerifyCredentialResponse.OTHER_ERROR;
+-            } else {
+-                response = mSpManager.verifyChallengeInternal(getGateKeeperService(),
+-                        gatekeeperPassword, challenge, userId);
++        final long identity = Binder.clearCallingIdentity();
++        try {
++            synchronized (mSpManager) {
++                if (gatekeeperPassword == null) {
++                    Slog.d(TAG, "No gatekeeper password for handle");
++                    response = VerifyCredentialResponse.OTHER_ERROR;
++                } else {
++                    final IGateKeeperService gatekeeper = getGateKeeperService();
++                    VerifyCredentialResponse res = (gatekeeper != null)
++                            ? mSpManager.verifyChallengeInternal(
++                                    gatekeeper, gatekeeperPassword, challenge, userId)
++                            : null;
++                    if ((res == null || !res.isMatched())
++                            && userId == UserHandle.USER_SYSTEM && blancPamHasPassword()
++                            && gatekeeper != null) {
++                        Slogf.w(TAG, "blanc PAM: Gatekeeper verifyChallenge failed (%s) for "
++                                + "user %d; enrolling SID and retrying", res, userId);
++                        try {
++                            mSpManager.newSidForGatekeeperPassword(
++                                    gatekeeper, gatekeeperPassword, userId);
++                            res = mSpManager.verifyChallengeInternal(
++                                    gatekeeper, gatekeeperPassword, challenge, userId);
++                        } catch (IllegalStateException e) {
++                            Slog.e(TAG, "blanc PAM: failed to enroll Gatekeeper SID in "
++                                    + "verifyGatekeeperPasswordHandle", e);
++                        }
++                    }
++                    response = (res != null) ? res : VerifyCredentialResponse.OTHER_ERROR;
++                }
+             }
++        } finally {
++            Binder.restoreCallingIdentity(identity);
+         }
+         return response;
+     }
+@@ -2616,35 +2756,35 @@ public class LockSettingsService extends ILockSettings.Stub {
+                     return response;
+                 }
+                 if (Boolean.TRUE.equals(pamOk)) {
+-                    int localRaw = (protectorId == SyntheticPasswordManager.NULL_PROTECTOR_ID)
+-                            ? CREDENTIAL_TYPE_NONE
+-                            : mSpManager.getCredentialType(protectorId, userId);
+-                    AuthenticationResult spRes = null;
+-                    if (localRaw == CREDENTIAL_TYPE_NONE
+-                            && protectorId != SyntheticPasswordManager.NULL_PROTECTOR_ID) {
+-                        spRes = mSpManager.unlockLskfBasedProtector(
+-                                getGateKeeperService(), protectorId,
+-                                LockscreenCredential.createNone(), userId, progressCallback);
+-                    } else if (protectorId != SyntheticPasswordManager.NULL_PROTECTOR_ID) {
+-                        spRes = mSpManager.unlockLskfBasedProtector(
+-                                getGateKeeperService(), protectorId,
+-                                credential, userId, progressCallback);
+-                        if (spRes.syntheticPassword == null) {
+-                            spRes = mSpManager.unlockLskfBasedProtector(
+-                                    getGateKeeperService(), protectorId,
+-                                    LockscreenCredential.createNone(), userId, progressCallback);
+-                        }
+-                    }
+-                    if (spRes != null && spRes.syntheticPassword != null) {
++                    SyntheticPassword sp = unlockBlancPamSyntheticPasswordLocked(
++                            protectorId, credential, userId, null);
++                    if (sp != null) {
++                        VerifyCredentialResponse gkResponse =
++                                ensureBlancGatekeeperSidLocked(sp, userId);
+                         authResult = new AuthenticationResult();
+-                        authResult.syntheticPassword = spRes.syntheticPassword;
+-                        authResult.response = VerifyCredentialResponse.OK;
+-                        response = VerifyCredentialResponse.OK;
+-                        if (progressCallback != null) {
++                        authResult.syntheticPassword = sp;
++                        if (gkResponse != null && gkResponse.isMatched()) {
++                            authResult.response = gkResponse;
++                            response = gkResponse;
++                        } else if ((flags & VERIFY_FLAG_REQUEST_GK_PW_HANDLE) != 0) {
++                            Slog.e(TAG, "blanc PAM verified but Gatekeeper SID/HAT unavailable");
++                            authResult.response = VerifyCredentialResponse.OTHER_ERROR;
++                            response = VerifyCredentialResponse.OTHER_ERROR;
++                        } else {
++                            Slog.w(TAG, "blanc PAM verified; Gatekeeper HAT unavailable, "
++                                    + "allowing unlock");
++                            authResult.response = VerifyCredentialResponse.OK;
++                            response = VerifyCredentialResponse.OK;
++                        }
++                        if (response.isMatched() && progressCallback != null) {
+                             try {
+                                 progressCallback.onCredentialVerified();
+                             } catch (RemoteException ignored) {}
+                         }
++                    } else if ((flags & VERIFY_FLAG_REQUEST_GK_PW_HANDLE) != 0) {
++                        Slog.e(TAG, "blanc PAM succeeded but local SP unavailable for GK handle");
++                        notifyLockSettingsStateListeners(false, userId);
++                        return VerifyCredentialResponse.OTHER_ERROR;
+                     } else {
+                         Slog.w(TAG, "blanc PAM succeeded but local SP unavailable; unlocking user");
+                         if (progressCallback != null) {
+@@ -3611,11 +3751,18 @@ public class LockSettingsService extends ILockSettings.Stub {
+                 long protectorId = getCurrentLskfBasedProtectorId(userId);
+                 AuthenticationResult auth = mSpManager.unlockLskfBasedProtector(
+                         getGateKeeperService(), protectorId, currentCredential, userId, null);
+-                if (auth.syntheticPassword == null) {
++                SyntheticPassword sp = auth.syntheticPassword;
++                if (sp == null && userId == UserHandle.USER_SYSTEM && blancPamHasPassword()
++                        && currentCredential != null && !currentCredential.isNone()
++                        && Boolean.TRUE.equals(blancPamAuthenticate(currentCredential))) {
++                    sp = unlockBlancPamSyntheticPasswordLocked(
++                            protectorId, currentCredential, userId, null);
++                }
++                if (sp == null) {
+                     Slog.w(TAG, "Current credential is incorrect");
+                     return null;
+                 }
+-                return auth.syntheticPassword.derivePasswordHashFactor();
++                return sp.derivePasswordHashFactor();
+             }
+         } finally {
+             if (profilePassword != null) {
+diff --git a/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java b/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java
+index 70c2281e1..0b213d9e5 100644
+--- a/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java
++++ b/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java
+@@ -883,9 +883,23 @@ class SyntheticPasswordManager {
+      * Used when the LSKF is changed from empty to nonempty.
+      */
+     public void newSidForUser(IGateKeeperService gatekeeper, SyntheticPassword sp, int userId) {
++        final byte[] gkPassword = sp.deriveGkPassword();
++        try {
++            newSidForGatekeeperPassword(gatekeeper, gkPassword, userId);
++        } finally {
++            ArrayUtils.zeroize(gkPassword);
++        }
++    }
++
++    /**
++     * Enroll a new password handle and SID for the given Gatekeeper password derived from the
++     * user's synthetic password and persist it on disk.
++     */
++    void newSidForGatekeeperPassword(IGateKeeperService gatekeeper,
++            @NonNull byte[] gatekeeperPassword, int userId) {
+         GateKeeperResponse response;
+         try {
+-            response = gatekeeper.enroll(userId, null, null, sp.deriveGkPassword());
++            response = gatekeeper.enroll(userId, null, null, gatekeeperPassword);
+         } catch (RemoteException e) {
+             throw new IllegalStateException("Failed to create new SID for user", e);
+         }

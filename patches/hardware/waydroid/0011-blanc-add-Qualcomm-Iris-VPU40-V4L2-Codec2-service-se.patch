@@ -1,0 +1,563 @@
+From 90953b01bcb95f93cb74e342dd43fbb88bd886a3 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 20:21:28 +0800
+Subject: [PATCH 11/20] blanc: add Qualcomm Iris VPU40 V4L2 Codec2 service,
+ seccomp, and media_codecs_c2
+
+---
+ codec2/Android.bp                             |  78 +++++
+ ...android.hardware.media.c2-service.blanc.rc |   7 +
+ ...ndroid.hardware.media.c2-service.blanc.xml |  16 +
+ codec2/media_codecs_c2.xml                    |  85 ++++++
+ ...id.hardware.media.c2-blanc-extended.policy |  34 +++
+ codec2/service.cpp                            | 286 ++++++++++++++++++
+ 6 files changed, 506 insertions(+)
+ create mode 100644 codec2/Android.bp
+ create mode 100644 codec2/android.hardware.media.c2-service.blanc.rc
+ create mode 100644 codec2/android.hardware.media.c2-service.blanc.xml
+ create mode 100644 codec2/media_codecs_c2.xml
+ create mode 100644 codec2/seccomp_policy/android.hardware.media.c2-blanc-extended.policy
+ create mode 100644 codec2/service.cpp
+
+diff --git a/codec2/Android.bp b/codec2/Android.bp
+new file mode 100644
+index 0000000..46ba8b1
+--- /dev/null
++++ b/codec2/Android.bp
+@@ -0,0 +1,78 @@
++// Copyright (C) 2026 The LineageOS Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++soong_namespace {
++    imports: ["external/v4l2_codec2"],
++}
++
++cc_binary {
++    name: "android.hardware.media.c2-service.blanc",
++    vendor: true,
++    relative_install_path: "hw",
++
++    defaults: [
++        "libcodec2-hidl-defaults",
++        "libcodec2-aidl-defaults",
++    ],
++
++    srcs: [
++        "service.cpp",
++    ],
++
++    shared_libs: [
++        "libavservices_minijail",
++        "libbase",
++        "libbinder",
++        "libbinder_ndk",
++        "libc2plugin_store",
++        "libcodec2_soft_common",
++        "libcutils",
++        "libhidlbase",
++        "liblog",
++        "libutils",
++        "libv4l2_codec2_components",
++        "libv4l2_codec2_v4l2",
++    ],
++
++    cflags: [
++        "-Wall",
++        "-Wextra",
++        "-Werror",
++        "-Wno-unused-parameter",
++        "-Wno-deprecated-copy",
++    ],
++
++    init_rc: ["android.hardware.media.c2-service.blanc.rc"],
++    vintf_fragments: ["android.hardware.media.c2-service.blanc.xml"],
++    required: [
++        "android.hardware.media.c2-default-seccomp_policy",
++        "android.hardware.media.c2-blanc-extended.policy",
++        "media_codecs_c2.blanc",
++    ],
++}
++
++prebuilt_etc {
++    name: "android.hardware.media.c2-blanc-extended.policy",
++    vendor: true,
++    sub_dir: "seccomp_policy",
++    src: "seccomp_policy/android.hardware.media.c2-blanc-extended.policy",
++    filename: "android.hardware.media.c2-blanc-extended.policy",
++}
++
++prebuilt_etc {
++    name: "media_codecs_c2.blanc",
++    vendor: true,
++    src: "media_codecs_c2.xml",
++    filename: "media_codecs_c2.xml",
++}
+diff --git a/codec2/android.hardware.media.c2-service.blanc.rc b/codec2/android.hardware.media.c2-service.blanc.rc
+new file mode 100644
+index 0000000..7d24530
+--- /dev/null
++++ b/codec2/android.hardware.media.c2-service.blanc.rc
+@@ -0,0 +1,7 @@
++service vendor.media-c2-blanc-hal /vendor/bin/hw/android.hardware.media.c2-service.blanc
++    class hal
++    user mediacodec
++    group camera mediadrm drmrpc
++    ioprio rt 4
++    task_profiles ProcessCapacityHigh
++    setenv MESA_GLSL_CACHE_DISABLE 1
+diff --git a/codec2/android.hardware.media.c2-service.blanc.xml b/codec2/android.hardware.media.c2-service.blanc.xml
+new file mode 100644
+index 0000000..d92e4a2
+--- /dev/null
++++ b/codec2/android.hardware.media.c2-service.blanc.xml
+@@ -0,0 +1,16 @@
++<manifest version="1.0" type="device">
++    <hal format="hidl">
++        <name>android.hardware.media.c2</name>
++        <transport>hwbinder</transport>
++        <version>1.2</version>
++        <interface>
++            <name>IComponentStore</name>
++            <instance>default</instance>
++        </interface>
++    </hal>
++    <hal format="aidl">
++        <name>android.hardware.media.c2</name>
++        <version>1</version>
++        <fqname>IComponentStore/default</fqname>
++    </hal>
++</manifest>
+diff --git a/codec2/media_codecs_c2.xml b/codec2/media_codecs_c2.xml
+new file mode 100644
+index 0000000..3fa85a3
+--- /dev/null
++++ b/codec2/media_codecs_c2.xml
+@@ -0,0 +1,85 @@
++<?xml version="1.0" encoding="utf-8" ?>
++<!--
++     Hardware V4L2 Codec2 declaration for Motorola Razr Fold (blanc, SM8845)
++     Qualcomm Iris VPU40 stateful V4L2 M2M decoder (/dev/video-dec0, /dev/video15)
++     and encoder (/dev/video-enc0, /dev/video16).
++
++     NOTE:
++     - c2.v4l2.* hardware components run at rank 0x80 (128), preferred over
++       software c2.ffmpeg.* video decoders (rank 0x110) and c2.android.* (rank 0x200).
++     - AV1 is intentionally omitted here until Qualcomm Iris VPU40 AV1 decode
++       internal-buffer setup is fixed; AV1 automatically falls back to SW c2.ffmpeg.av1.decoder.
++     - 10-bit profiles (HEVC Main10 / VP9 Profile2) are filtered out when
++       ro.vendor.v4l2_codec2.disable_10bit=true (minigbm_gbm_mesa lacks P010),
++       falling back cleanly to SW c2.ffmpeg.* decoders.
++-->
++<MediaCodecs>
++    <Decoders>
++        <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc">
++            <Limit name="size" min="96x96" max="4096x4096" />
++            <Limit name="alignment" value="2x2" />
++            <Limit name="block-size" value="16x16" />
++            <Limit name="blocks-per-second" range="1-2073600" />
++            <Limit name="bitrate" range="1-120000000" />
++            <Limit name="concurrent-instances" max="8" />
++            <Limit name="performance-point-3840x2160" range="30-60" />
++            <Limit name="performance-point-1920x1080" range="30-120" />
++            <Limit name="performance-point-1280x720" range="30-120" />
++            <Feature name="adaptive-playback" />
++        </MediaCodec>
++
++        <MediaCodec name="c2.v4l2.hevc.decoder" type="video/hevc">
++            <Limit name="size" min="96x96" max="4096x4096" />
++            <Limit name="alignment" value="2x2" />
++            <Limit name="block-size" value="16x16" />
++            <Limit name="blocks-per-second" range="1-2073600" />
++            <Limit name="bitrate" range="1-120000000" />
++            <Limit name="concurrent-instances" max="8" />
++            <Limit name="performance-point-3840x2160" range="30-60" />
++            <Limit name="performance-point-1920x1080" range="30-120" />
++            <Limit name="performance-point-1280x720" range="30-120" />
++            <Feature name="adaptive-playback" />
++        </MediaCodec>
++
++        <MediaCodec name="c2.v4l2.vp9.decoder" type="video/x-vnd.on2.vp9">
++            <Limit name="size" min="96x96" max="4096x4096" />
++            <Limit name="alignment" value="2x2" />
++            <Limit name="block-size" value="16x16" />
++            <Limit name="blocks-per-second" range="1-2073600" />
++            <Limit name="bitrate" range="1-120000000" />
++            <Limit name="concurrent-instances" max="8" />
++            <Limit name="performance-point-3840x2160" range="30-60" />
++            <Limit name="performance-point-1920x1080" range="30-120" />
++            <Limit name="performance-point-1280x720" range="30-120" />
++            <Feature name="adaptive-playback" />
++        </MediaCodec>
++    </Decoders>
++
++    <Encoders>
++        <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc">
++            <Limit name="size" min="96x96" max="3840x2160" />
++            <Limit name="alignment" value="2x2" />
++            <Limit name="block-size" value="16x16" />
++            <Limit name="blocks-per-second" range="1-1944000" />
++            <Limit name="bitrate" range="1-100000000" />
++            <Limit name="concurrent-instances" max="4" />
++            <Limit name="performance-point-3840x2160" range="30-60" />
++            <Limit name="performance-point-1920x1080" range="30-60" />
++            <Limit name="performance-point-1280x720" range="30-60" />
++            <Feature name="bitrate-modes" value="VBR,CBR" />
++        </MediaCodec>
++
++        <MediaCodec name="c2.v4l2.hevc.encoder" type="video/hevc">
++            <Limit name="size" min="96x96" max="3840x2160" />
++            <Limit name="alignment" value="2x2" />
++            <Limit name="block-size" value="16x16" />
++            <Limit name="blocks-per-second" range="1-1944000" />
++            <Limit name="bitrate" range="1-100000000" />
++            <Limit name="concurrent-instances" max="4" />
++            <Limit name="performance-point-3840x2160" range="30-60" />
++            <Limit name="performance-point-1920x1080" range="30-60" />
++            <Limit name="performance-point-1280x720" range="30-60" />
++            <Feature name="bitrate-modes" value="VBR,CBR" />
++        </MediaCodec>
++    </Encoders>
++</MediaCodecs>
+diff --git a/codec2/seccomp_policy/android.hardware.media.c2-blanc-extended.policy b/codec2/seccomp_policy/android.hardware.media.c2-blanc-extended.policy
+new file mode 100644
+index 0000000..7d9ae19
+--- /dev/null
++++ b/codec2/seccomp_policy/android.hardware.media.c2-blanc-extended.policy
+@@ -0,0 +1,34 @@
++# Extended seccomp policy for android.hardware.media.c2-service.blanc (arm64)
++# Layered on top of android.hardware.media.c2-default-seccomp_policy.
++
++# V4L2 device poller & libchrome threads/event loops
++eventfd2: 1
++epoll_create1: 1
++epoll_ctl: 1
++epoll_pwait: 1
++fcntl: 1
++dup3: 1
++pselect6: 1
++prlimit64: 1
++getcwd: 1
++statfs: 1
++clock_nanosleep: 1
++sched_getscheduler: 1
++sched_setscheduler: 1
++socketpair: 1
++socket: 1
++connect: 1
++sendmsg: 1
++sendto: 1
++recvfrom: 1
++getsockopt: 1
++setsockopt: 1
++
++# minigbm_gbm_mesa / Mesa3D Freedreno in-process gralloc4 mapper
++kcmp: 1
++sched_getaffinity: 1
++sched_setaffinity: 1
++sysinfo: 1
++mkdirat: 1
++uname: 1
++getrusage: 1
+diff --git a/codec2/service.cpp b/codec2/service.cpp
+new file mode 100644
+index 0000000..8209011
+--- /dev/null
++++ b/codec2/service.cpp
+@@ -0,0 +1,286 @@
++// Copyright (C) 2026 The LineageOS Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#define LOG_TAG "android.hardware.media.c2-service.blanc"
++
++#include <signal.h>
++#include <string.h>
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include <C2Component.h>
++#include <C2Config.h>
++#include <android-base/logging.h>
++#include <log/log.h>
++#include <minijail.h>
++#include <util/C2InterfaceHelper.h>
++
++// HIDL 1.2
++#include <binder/ProcessState.h>
++#include <codec2/hidl/1.2/ComponentStore.h>
++#include <hidl/HidlTransportSupport.h>
++
++// AIDL V1
++#include <android/binder_manager.h>
++#include <android/binder_process.h>
++#include <codec2/aidl/ComponentStore.h>
++#include <codec2/aidl/ParamTypes.h>
++
++#include <v4l2_codec2/v4l2/V4L2ComponentStore.h>
++
++namespace {
++
++static constexpr char kBaseSeccompPolicyPath[] =
++        "/vendor/etc/seccomp_policy/android.hardware.media.c2-default-seccomp_policy";
++
++static constexpr char kExtSeccompPolicyPath[] =
++        "/vendor/etc/seccomp_policy/android.hardware.media.c2-blanc-extended.policy";
++
++static constexpr int kThreadCount = 16;
++
++// Combines store-level parameter descriptors (ION / DMA-BUF heap usage) with
++// component-level descriptors provided by V4L2ComponentStore.
++class CombinedParamReflector : public C2ParamReflector {
++public:
++    CombinedParamReflector(std::shared_ptr<C2ParamReflector> primary,
++                           std::shared_ptr<C2ParamReflector> secondary)
++          : mPrimary(std::move(primary)), mSecondary(std::move(secondary)) {}
++
++    std::unique_ptr<C2StructDescriptor> describe(C2Param::CoreIndex coreIndex) const override {
++        if (mPrimary) {
++            auto desc = mPrimary->describe(coreIndex);
++            if (desc) return desc;
++        }
++        if (mSecondary) {
++            return mSecondary->describe(coreIndex);
++        }
++        return nullptr;
++    }
++
++private:
++    std::shared_ptr<C2ParamReflector> mPrimary;
++    std::shared_ptr<C2ParamReflector> mSecondary;
++};
++
++// Wraps V4L2ComponentStore so the store also advertises mainline Linux
++// /dev/dma_heap/system usage mapping for C2DmaBufAllocator (required by
++// C2PlatformAllocatorStore when DEFAULT_LINEAR resolves to DMABUFHEAP).
++class BlancV4L2ComponentStore : public C2ComponentStore {
++public:
++    explicit BlancV4L2ComponentStore(std::shared_ptr<C2ComponentStore> inner)
++          : mInner(std::move(inner)),
++            mReflectorHelper(std::make_shared<C2ReflectorHelper>()),
++            mInterface(mReflectorHelper),
++            mCombinedReflector(std::make_shared<CombinedParamReflector>(
++                    mReflectorHelper, mInner ? mInner->getParamReflector() : nullptr)) {}
++
++    ~BlancV4L2ComponentStore() override = default;
++
++    C2String getName() const override {
++        return mInner ? mInner->getName() : "android.componentStore.v4l2";
++    }
++
++    c2_status_t createComponent(C2String name,
++                                std::shared_ptr<C2Component>* const component) override {
++        if (!mInner) return C2_NO_INIT;
++        return mInner->createComponent(std::move(name), component);
++    }
++
++    c2_status_t createInterface(C2String name,
++                                std::shared_ptr<C2ComponentInterface>* const interface) override {
++        if (!mInner) return C2_NO_INIT;
++        return mInner->createInterface(std::move(name), interface);
++    }
++
++    std::vector<std::shared_ptr<const C2Component::Traits>> listComponents() override {
++        if (!mInner) return {};
++        return mInner->listComponents();
++    }
++
++    c2_status_t copyBuffer(std::shared_ptr<C2GraphicBuffer> src,
++                           std::shared_ptr<C2GraphicBuffer> dst) override {
++        if (!mInner) return C2_OMITTED;
++        return mInner->copyBuffer(std::move(src), std::move(dst));
++    }
++
++    c2_status_t query_sm(const std::vector<C2Param*>& stackParams,
++                         const std::vector<C2Param::Index>& heapParamIndices,
++                         std::vector<std::unique_ptr<C2Param>>* const heapParams) const override {
++        return mInterface.query(stackParams, heapParamIndices, C2_MAY_BLOCK, heapParams);
++    }
++
++    c2_status_t config_sm(
++            const std::vector<C2Param*>& params,
++            std::vector<std::unique_ptr<C2SettingResult>>* const failures) override {
++        return mInterface.config(params, C2_MAY_BLOCK, failures);
++    }
++
++    std::shared_ptr<C2ParamReflector> getParamReflector() const override {
++        return mCombinedReflector;
++    }
++
++    c2_status_t querySupportedParams_nb(
++            std::vector<std::shared_ptr<C2ParamDescriptor>>* const params) const override {
++        return mInterface.querySupportedParams(params);
++    }
++
++    c2_status_t querySupportedValues_sm(
++            std::vector<C2FieldSupportedValuesQuery>& fields) const override {
++        return mInterface.querySupportedValues(fields, C2_MAY_BLOCK);
++    }
++
++private:
++    class StoreInterface : public C2InterfaceHelper {
++    public:
++        explicit StoreInterface(const std::shared_ptr<C2ReflectorHelper>& helper)
++              : C2InterfaceHelper(helper) {
++            setDerivedInstance(this);
++
++            addParameter(
++                    DefineParam(mIonUsageInfo, "ion-usage")
++                            .withDefault(new C2StoreIonUsageInfo())
++                            .withFields({
++                                    C2F(mIonUsageInfo, usage)
++                                            .flags({static_cast<uint64_t>(C2MemoryUsage::CPU_READ) |
++                                                    static_cast<uint64_t>(
++                                                            C2MemoryUsage::CPU_WRITE)}),
++                                    C2F(mIonUsageInfo, capacity).inRange(0, UINT32_MAX, 1024),
++                                    C2F(mIonUsageInfo, heapMask).any(),
++                                    C2F(mIonUsageInfo, allocFlags).flags({}),
++                                    C2F(mIonUsageInfo, minAlignment).equalTo(0),
++                            })
++                            .withSetter(SetIonUsage)
++                            .build());
++
++            addParameter(
++                    DefineParam(mDmaBufUsageInfo, "dmabuf-usage")
++                            .withDefault(C2StoreDmaBufUsageInfo::AllocShared(128))
++                            .withFields({
++                                    C2F(mDmaBufUsageInfo, m.usage)
++                                            .flags({static_cast<uint64_t>(C2MemoryUsage::CPU_READ) |
++                                                    static_cast<uint64_t>(
++                                                            C2MemoryUsage::CPU_WRITE)}),
++                                    C2F(mDmaBufUsageInfo, m.capacity).inRange(0, UINT32_MAX, 1024),
++                                    C2F(mDmaBufUsageInfo, m.allocFlags).flags({}),
++                                    C2F(mDmaBufUsageInfo, m.heapName).any(),
++                            })
++                            .withSetter(SetDmaBufUsage)
++                            .build());
++        }
++
++        ~StoreInterface() override = default;
++
++    private:
++        static C2R SetIonUsage(bool /*mayBlock*/, C2P<C2StoreIonUsageInfo>& me) {
++            me.set().heapMask = ~0u;
++            me.set().allocFlags = 0;
++            me.set().minAlignment = 0;
++            return C2R::Ok();
++        }
++
++        static C2R SetDmaBufUsage(bool /*mayBlock*/, C2P<C2StoreDmaBufUsageInfo>& me) {
++            if (me.v.flexCount() > 0) {
++                strncpy(me.set().m.heapName, "system", me.v.flexCount());
++                me.set().m.heapName[me.v.flexCount() - 1] = '\0';
++            }
++            me.set().m.allocFlags = 0;
++            return C2R::Ok();
++        }
++
++        std::shared_ptr<C2StoreIonUsageInfo> mIonUsageInfo;
++        std::shared_ptr<C2StoreDmaBufUsageInfo> mDmaBufUsageInfo;
++    };
++
++    std::shared_ptr<C2ComponentStore> mInner;
++    std::shared_ptr<C2ReflectorHelper> mReflectorHelper;
++    StoreInterface mInterface;
++    std::shared_ptr<C2ParamReflector> mCombinedReflector;
++};
++
++void runAidlService() {
++    using namespace ::aidl::android::hardware::media::c2;
++
++    ABinderProcess_setThreadPoolMaxThreadCount(kThreadCount);
++    ABinderProcess_startThreadPool();
++
++    ALOGI("Instantiating blanc V4L2 Codec2 AIDL IComponentStore/default...");
++    std::shared_ptr<C2ComponentStore> c2Store =
++            std::make_shared<BlancV4L2ComponentStore>(android::V4L2ComponentStore::Create());
++    std::shared_ptr<IComponentStore> store =
++            ::ndk::SharedRefBase::make<utils::ComponentStore>(std::move(c2Store));
++
++    if (store == nullptr) {
++        ALOGE("Cannot create blanc Codec2 AIDL IComponentStore service.");
++    } else {
++        const std::string serviceName = std::string(IComponentStore::descriptor) + "/default";
++        binder_exception_t ex =
++                AServiceManager_addService(store->asBinder().get(), serviceName.c_str());
++        if (ex != EX_NONE) {
++            ALOGE("Cannot register Codec2 AIDL service \"%s\" (ex=%d)", serviceName.c_str(), ex);
++        } else {
++            ALOGI("Registered Codec2 AIDL service \"%s\"", serviceName.c_str());
++        }
++    }
++
++    ABinderProcess_joinThreadPool();
++}
++
++void runHidlService() {
++    using namespace ::android;
++    using namespace ::android::hardware::media::c2::V1_2;
++
++    ProcessState::initWithDriver("/dev/vndbinder");
++    ProcessState::self()->startThreadPool();
++    hardware::configureRpcThreadpool(kThreadCount, true /* callerWillJoin */);
++
++    ALOGI("Instantiating blanc V4L2 Codec2 HIDL @1.2 IComponentStore/default...");
++    std::shared_ptr<C2ComponentStore> c2Store =
++            std::make_shared<BlancV4L2ComponentStore>(android::V4L2ComponentStore::Create());
++    sp<IComponentStore> store = new utils::ComponentStore(std::move(c2Store));
++
++    if (store == nullptr) {
++        ALOGE("Cannot create blanc Codec2 HIDL IComponentStore service.");
++    } else {
++        constexpr const char* kServiceName = "default";
++        if (store->registerAsService(kServiceName) != OK) {
++            ALOGE("Cannot register Codec2 HIDL @1.2 service \"%s\"", kServiceName);
++        } else {
++            ALOGI("Registered Codec2 HIDL @1.2 service \"%s\"", kServiceName);
++        }
++    }
++
++    hardware::joinRpcThreadpool();
++}
++
++}  // namespace
++
++int main(int /*argc*/, char** /*argv*/) {
++    const bool aidlSelected = ::aidl::android::hardware::media::c2::utils::IsSelected();
++    ALOGI("android.hardware.media.c2-service.blanc (%s) starting...",
++          aidlSelected ? "AIDL V1" : "HIDL 1.2");
++
++    signal(SIGPIPE, SIG_IGN);
++    android::SetUpMinijail(kBaseSeccompPolicyPath, kExtSeccompPolicyPath);
++
++    if (aidlSelected) {
++        runAidlService();
++    } else {
++        runHidlService();
++    }
++
++    ALOGI("android.hardware.media.c2-service.blanc shutdown.");
++    return 0;
++}

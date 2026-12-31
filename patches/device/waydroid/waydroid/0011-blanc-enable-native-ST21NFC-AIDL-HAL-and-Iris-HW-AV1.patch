@@ -1,0 +1,137 @@
+From 8f5686d43b4f076495b7bd2e49b1417fcaf8e5b1 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 23:12:57 +0800
+Subject: [PATCH 11/17] blanc: enable native ST21NFC AIDL HAL and Iris HW AV1
+ decoding
+
+---
+ configs/init.waydroid.vendor.rc |  3 +++
+ configs/libnfc-hal-st.conf      | 37 +++++++++++++++++++++++++++++++++
+ configs/libnfc-nci.conf         | 21 +++++++++++++++++++
+ device.mk                       | 16 ++++++++++----
+ 4 files changed, 73 insertions(+), 4 deletions(-)
+ create mode 100644 configs/libnfc-hal-st.conf
+ create mode 100644 configs/libnfc-nci.conf
+
+diff --git a/configs/init.waydroid.vendor.rc b/configs/init.waydroid.vendor.rc
+index 00ff12f..e427c56 100644
+--- a/configs/init.waydroid.vendor.rc
++++ b/configs/init.waydroid.vendor.rc
+@@ -10,3 +10,6 @@ on post-fs-data
+    mkdir /data/vendor/wifi/wpa 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+    enable wpa_supplicant
++
++   # Create directory used by ST21NFC AIDL HAL
++   mkdir /data/vendor/nfc 0770 nfc nfc
+diff --git a/configs/libnfc-hal-st.conf b/configs/libnfc-hal-st.conf
+new file mode 100644
+index 0000000..1a9ebf8
+--- /dev/null
++++ b/configs/libnfc-hal-st.conf
+@@ -0,0 +1,37 @@
++########################### Start of libnfc-hal-st.conf ###########################
++# Motorola Razr Fold (blanc) — STMicroelectronics ST21NFC / ST54J AIDL HAL config
++
++ST_NFC_DEV_NODE="/dev/st21nfc"
++STNFC_HAL_LOGLEVEL=3
++NFC_DEBUG_ENABLED=0
++STNFC_FW_DEBUG_ENABLED=0
++STNFC_CONTROL_CLK=0
++
++NFA_STORAGE="/data/nfc"
++PRESERVE_STORAGE=1
++
++# Card emulation in switch-off mode
++CE_ON_SWITCH_OFF_STATE=1
++
++# ST proprietary protocol & discovery configuration
++NFA_PROPRIETARY_CFG={05:FF:FF:06:8A:90:77:FF:FF}
++
++# NCI 2.0 ISO-DEP NAK presence check
++PRESENCE_CHECK_ALGORITHM=5
++
++NCI_HAL_MODULE="nfc_nci.st21nfc"
++
++DEVICE_HOST_WHITE_LIST={02:C0}
++POLL_BAIL_OUT_MODE=1
++ISO_DEP_MAX_TRANSCEIVE=0xFEFF
++
++# Host Card Emulation (DH = 0x00) default routing (no UICC/eSE offhost SE on mainline)
++DEFAULT_ROUTE=0x00
++DEFAULT_ISODEP_ROUTE=0x00
++DEFAULT_OFFHOST_ROUTE=0x00
++DEFAULT_NFCF_ROUTE=0x00
++DEFAULT_SYS_CODE_ROUTE=0x00
++DEFAULT_SYS_CODE_PWR_STATE=0x3B
++
++HAL_EVENT_LOG_DEBUG_ENABLED=0
++HAL_EVENT_LOG_STORAGE="/data/vendor/nfc"
+diff --git a/configs/libnfc-nci.conf b/configs/libnfc-nci.conf
+new file mode 100644
+index 0000000..9e9dc85
+--- /dev/null
++++ b/configs/libnfc-nci.conf
+@@ -0,0 +1,21 @@
++########################### Start of libnfc-nci.conf ###########################
++# Motorola Razr Fold (blanc) — Android 16 libnfc-nci stack config (/vendor/etc/libnfc-nci.conf)
++
++NFC_DEBUG_ENABLED=0
++NFA_STORAGE="/data/nfc"
++PRESERVE_STORAGE=0x01
++
++# Poll NFC-A, NFC-B, NFC-F, ISO-15693
++POLLING_TECH_MASK=0x0F
++UICC_LISTEN_TECH_MASK=0x07
++
++# No UICC/eSE offhost execution environments on mainline blanc
++NFA_MAX_EE_SUPPORTED=0x00
++
++AID_FOR_EMPTY_SELECT={08:A0:00:00:01:51:00:00:00}
++AID_MATCHING_MODE=0x01
++NCI_RESET_TYPE=0x00
++PRESENCE_CHECK_RETRY_COUNT=0
++NFCEE_EVENT_RF_DISCOVERY_OPTION=0x00
++OPTIMIZE_ROUTING_TABLE_UPDATE=0x00
++NFA_EE_ROUTE_DEBOUNCE_TIMER=0x01
+diff --git a/device.mk b/device.mk
+index 23fd0b2..a2f9fb4 100644
+--- a/device.mk
++++ b/device.mk
+@@ -102,9 +102,13 @@ PRODUCT_PROPERTY_OVERRIDES += \
+     bluetooth.profile.mcp.server.enabled=false \
+     bluetooth.profile.vcp.controller.enabled=false
+ 
+-# NFC (ST21NFC) intentionally omitted: mainline Linux 7.4 binds st,st21nfcb-i2c
+-# to drivers/nfc/st-nci/i2c.c (kernel NCI / netlink nfc0) without /dev/st21nfc
+-# or ST21NFC_* ioctls required by hardware/st/nfc/st21nfc.
++# NFC (STMicroelectronics ST21NFC / ST54J AIDL HAL over mainline /dev/st21nfc)
++PRODUCT_PACKAGES += \
++    android.hardware.nfc-service.st
++
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/libnfc-hal-st.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-hal-st.conf \
++    $(LOCAL_PATH)/configs/libnfc-nci.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nci.conf
+ 
+ # Radio / Cellular Telephony AIDL HAL (bridged to host modemmanager-blanc via hal.sock)
+ PRODUCT_PACKAGES += \
+@@ -291,7 +295,7 @@ PRODUCT_PROPERTY_OVERRIDES += \
+     ro.vendor.v4l2_codec2.decoder.supported.h264=true \
+     ro.vendor.v4l2_codec2.decoder.supported.hevc=true \
+     ro.vendor.v4l2_codec2.decoder.supported.vp9=true \
+-    ro.vendor.v4l2_codec2.decoder.supported.av1=false \
++    ro.vendor.v4l2_codec2.decoder.supported.av1=true \
+     ro.vendor.v4l2_codec2.encoder.supported.h264=true \
+     ro.vendor.v4l2_codec2.encoder.supported.hevc=true \
+     ro.vendor.v4l2_codec2.decode_concurrent_instances=8 \
+@@ -363,6 +367,10 @@ PRODUCT_COPY_FILES += \
+     frameworks/native/data/etc/android.hardware.sensor.proximity.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.proximity.xml \
+     frameworks/native/data/etc/android.hardware.sensor.hinge_angle.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.hinge_angle.xml \
+     frameworks/native/data/etc/android.hardware.fingerprint.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.fingerprint.xml \
++    frameworks/native/data/etc/android.hardware.nfc.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.nfc.xml \
++    frameworks/native/data/etc/android.hardware.nfc.hce.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.nfc.hce.xml \
++    frameworks/native/data/etc/android.hardware.nfc.hcef.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.nfc.hcef.xml \
++    frameworks/native/data/etc/com.android.nfc_extras.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/com.android.nfc_extras.xml \
+     frameworks/native/data/etc/android.hardware.telephony.gsm.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.gsm.xml \
+     frameworks/native/data/etc/android.hardware.telephony.ims.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.ims.xml \
+     frameworks/native/data/etc/android.hardware.sensor.relative_humidity.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.relative_humidity.xml \

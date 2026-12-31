@@ -1,0 +1,34 @@
+From 0a76f224d4c7cd0d319c694c47b64208f04c10be Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:50:18 +0800
+Subject: [PATCH 05/20] blanc: ensure /dev/input exists with 0666 FIFOs in
+ hwcomposer.blanc
+
+---
+ hwcomposer_blanc/BlancHwc2.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/hwcomposer_blanc/BlancHwc2.cpp b/hwcomposer_blanc/BlancHwc2.cpp
+index 4319efc..29d6e08 100644
+--- a/hwcomposer_blanc/BlancHwc2.cpp
++++ b/hwcomposer_blanc/BlancHwc2.cpp
+@@ -176,9 +176,17 @@ void fillInputEvent(struct input_event& ev, const struct timespec& rt,
+ }
+ 
+ void ensureFifoNode(const char* path) {
+-    mkfifo(path, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
++    if (mkdir("/dev/input", 0775) != 0 && errno != EEXIST) {
++        ALOGW("mkdir(/dev/input) failed: %s", strerror(errno));
++    }
++    chmod("/dev/input", 0775);
++    if (mkfifo(path, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH) != 0 &&
++        errno != EEXIST) {
++        ALOGE("mkfifo(%s) failed: %s", path, strerror(errno));
++        return;
++    }
+     chown(path, 1000, 1000);
+-    chmod(path, 0660);
++    chmod(path, 0666);
+ }
+ 
+ uint32_t halFormatToDrm(const std::unordered_set<uint32_t>& supported, uint32_t halFormat) {

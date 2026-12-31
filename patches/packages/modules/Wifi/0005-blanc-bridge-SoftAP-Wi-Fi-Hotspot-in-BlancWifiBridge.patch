@@ -1,0 +1,598 @@
+From f3eb624185ba25eaded5735e714a51cb810beee9 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 20:21:28 +0800
+Subject: [PATCH 5/6] blanc: bridge SoftAP / Wi-Fi Hotspot in BlancWifiBridge
+ and WifiServiceImpl via hal.sock
+
+Change-Id: I025dfff33215480feaf02feefbcf227de3665fa3
+---
+ .../android/server/wifi/BlancWifiBridge.java  | 434 +++++++++++++++++-
+ .../android/server/wifi/WifiServiceImpl.java  |  42 ++
+ 2 files changed, 475 insertions(+), 1 deletion(-)
+
+diff --git a/service/java/com/android/server/wifi/BlancWifiBridge.java b/service/java/com/android/server/wifi/BlancWifiBridge.java
+index 3749a54..5222bf9 100644
+--- a/service/java/com/android/server/wifi/BlancWifiBridge.java
++++ b/service/java/com/android/server/wifi/BlancWifiBridge.java
+@@ -18,14 +18,21 @@ import android.net.ConnectivityManager;
+ import android.net.InetAddresses;
+ import android.net.LocalSocket;
+ import android.net.LocalSocketAddress;
++import android.net.MacAddress;
+ import android.net.Network;
+ import android.net.NetworkCapabilities;
+ import android.net.NetworkInfo;
++import android.net.TetheringManager;
+ import android.net.wifi.IActionListener;
+ import android.net.wifi.IScanResultsCallback;
+ import android.net.wifi.IWifiStateChangedListener;
+ import android.net.wifi.ScanResult;
++import android.net.wifi.SoftApCapability;
++import android.net.wifi.SoftApConfiguration;
++import android.net.wifi.SoftApInfo;
++import android.net.wifi.SoftApState;
+ import android.net.wifi.SupplicantState;
++import android.net.wifi.WifiClient;
+ import android.net.wifi.WifiConfiguration;
+ import android.net.wifi.WifiInfo;
+ import android.net.wifi.WifiManager;
+@@ -38,6 +45,7 @@ import android.os.SystemClock;
+ import android.os.UserHandle;
+ import android.text.TextUtils;
+ import android.util.Log;
++import android.util.SparseIntArray;
+ 
+ import org.json.JSONArray;
+ import org.json.JSONException;
+@@ -106,6 +114,31 @@ final class BlancWifiBridge {
+     private final Map<Integer, String> mNetIdToSsid = new HashMap<>();
+     private int mNextNetId = 1;
+ 
++    private static final String DEFAULT_AP_SSID = "Razr Fold";
++    private static final String DEFAULT_AP_IFACE = "wlp1s0";
++    private static final int[] SOFTAP_2G_CHANNELS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
++    private static final int[] SOFTAP_5G_CHANNELS = {36, 40, 44, 48, 149, 153, 157, 161, 165};
++
++    interface SoftApListener {
++        void onSoftApStateChanged(@NonNull SoftApState state);
++        void onSoftApClientsOrInfoChanged(@NonNull Map<String, SoftApInfo> infos,
++                @NonNull Map<String, List<WifiClient>> clients);
++    }
++
++    private volatile SoftApListener mSoftApListener;
++    private boolean mHasApState = false;
++    private int mApState = WifiManager.WIFI_AP_STATE_DISABLED;
++    private String mApSsid = DEFAULT_AP_SSID;
++    private String mApSecurity = "WPA2";
++    private String mApBand = "2.4GHz";
++    private int mApFrequencyMhz = 2437;
++    private int mApChannel = 6;
++    private boolean mApHidden = false;
++    private String mApInterface = DEFAULT_AP_IFACE;
++    private int mApClientCount = 0;
++    @Nullable
++    private TetheringManager.TetheringRequest mActiveTetheringRequest = null;
++
+     private final List<ApEntry> mCachedAps = new ArrayList<>();
+     private long mLastListFetchMs = 0L;
+ 
+@@ -167,6 +200,159 @@ final class BlancWifiBridge {
+         sub.start();
+     }
+ 
++    void setSoftApListener(@Nullable SoftApListener listener) {
++        mSoftApListener = listener;
++    }
++
++    @NonNull
++    SoftApCapability getSoftApCapability() {
++        long features = SoftApCapability.SOFTAP_FEATURE_ACS_OFFLOAD
++                | SoftApCapability.SOFTAP_FEATURE_WPA3_SAE
++                | SoftApCapability.SOFTAP_FEATURE_BAND_24G_SUPPORTED
++                | SoftApCapability.SOFTAP_FEATURE_BAND_5G_SUPPORTED;
++        SoftApCapability cap = new SoftApCapability(features);
++        cap.setMaxSupportedClients(16);
++        cap.setSupportedChannelList(SoftApConfiguration.BAND_2GHZ, SOFTAP_2G_CHANNELS);
++        cap.setSupportedChannelList(SoftApConfiguration.BAND_5GHZ, SOFTAP_5G_CHANNELS);
++        return cap;
++    }
++
++    int getWifiApEnabledState() {
++        ensureInitialApState();
++        synchronized (mLock) {
++            return mApState;
++        }
++    }
++
++    boolean startSoftAp(@Nullable SoftApConfiguration config,
++            @Nullable TetheringManager.TetheringRequest tetheringRequest) {
++        final String ssid;
++        final String password;
++        final String security;
++        final String band;
++        final boolean hidden;
++        final int channel;
++
++        if (config != null) {
++            String rawSsid = null;
++            if (config.getWifiSsid() != null) {
++                rawSsid = new String(config.getWifiSsid().getBytes(), StandardCharsets.UTF_8);
++            }
++            ssid = !TextUtils.isEmpty(rawSsid) ? stripQuotes(rawSsid) : DEFAULT_AP_SSID;
++            security = mapSoftApSecurity(config.getSecurityType());
++            String pass = config.getPassphrase();
++            password = ("Open".equals(security) || pass == null) ? "" : pass;
++            hidden = config.isHiddenSsid();
++            int explicitChan = extractSoftApChannel(config);
++            channel = explicitChan;
++            band = extractSoftApBand(config, explicitChan);
++        } else {
++            synchronized (mLock) {
++                ssid = !TextUtils.isEmpty(mApSsid) ? mApSsid : DEFAULT_AP_SSID;
++                security = !TextUtils.isEmpty(mApSecurity) ? mApSecurity : "WPA2";
++                band = !TextUtils.isEmpty(mApBand) ? mApBand : "2.4GHz";
++                hidden = mApHidden;
++            }
++            password = "";
++            channel = 0;
++        }
++
++        final int prevState;
++        final String iface;
++        synchronized (mLock) {
++            prevState = mApState;
++            mApState = WifiManager.WIFI_AP_STATE_ENABLING;
++            mHasApState = true;
++            mApSsid = ssid;
++            mApSecurity = security;
++            mApBand = band;
++            mApHidden = hidden;
++            mActiveTetheringRequest = tetheringRequest;
++            iface = !TextUtils.isEmpty(mApInterface) ? mApInterface : DEFAULT_AP_IFACE;
++        }
++        dispatchSoftApState(prevState, WifiManager.WIFI_AP_STATE_ENABLING, 0,
++                tetheringRequest, iface);
++
++        mExecutor.execute(() -> {
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 37);
++                req.put("cmd", "wifi_ap_start");
++                req.put("ssid", ssid);
++                if (!"Open".equals(security) && !TextUtils.isEmpty(password)) {
++                    req.put("password", password);
++                }
++                req.put("security", security);
++                req.put("band", band);
++                req.put("hidden", hidden);
++                req.put("channel", channel);
++
++                JSONObject resp = rpcCall(req, CONNECT_TIMEOUT_MS);
++                if (resp != null && resp.optBoolean("ok", false)) {
++                    if (!resp.has("state")) {
++                        resp.put("state", resp.optBoolean("active", true) ? "active" : "inactive");
++                    }
++                    applySoftApJson(resp, true);
++                } else {
++                    Log.w(TAG, "wifi_ap_start failed: resp=" + resp);
++                    failSoftApStart(WifiManager.SAP_START_FAILURE_GENERAL);
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "wifi_ap_start exception: " + e.getMessage());
++                failSoftApStart(WifiManager.SAP_START_FAILURE_GENERAL);
++            }
++        });
++        return true;
++    }
++
++    void stopSoftAp() {
++        final int prevState;
++        final TetheringManager.TetheringRequest reqSnapshot;
++        final String iface;
++        synchronized (mLock) {
++            prevState = mApState;
++            reqSnapshot = mActiveTetheringRequest;
++            iface = !TextUtils.isEmpty(mApInterface) ? mApInterface : DEFAULT_AP_IFACE;
++            if (prevState == WifiManager.WIFI_AP_STATE_DISABLED) {
++                return;
++            }
++            mApState = WifiManager.WIFI_AP_STATE_DISABLING;
++            mHasApState = true;
++        }
++        dispatchSoftApState(prevState, WifiManager.WIFI_AP_STATE_DISABLING, 0,
++                reqSnapshot, iface);
++
++        mExecutor.execute(() -> {
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 38);
++                req.put("cmd", "wifi_ap_stop");
++                JSONObject resp = rpcCall(req, CONNECT_TIMEOUT_MS);
++                if (resp != null && resp.optBoolean("ok", false)) {
++                    applySoftApJson(resp, true);
++                } else {
++                    forceSoftApDisabled();
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "wifi_ap_stop failed: " + e.getMessage());
++                forceSoftApDisabled();
++            }
++        });
++    }
++
++    void onSoftApConfigurationUpdated(@Nullable SoftApConfiguration config) {
++        if (config == null) return;
++        final boolean isActive;
++        final TetheringManager.TetheringRequest reqSnapshot;
++        synchronized (mLock) {
++            isActive = (mApState == WifiManager.WIFI_AP_STATE_ENABLED);
++            reqSnapshot = mActiveTetheringRequest;
++        }
++        if (isActive) {
++            startSoftAp(config, reqSnapshot);
++        }
++    }
++
+     int getWifiEnabledState() {
+         ensureInitialState();
+         synchronized (mLock) {
+@@ -494,8 +680,16 @@ final class BlancWifiBridge {
+         refreshStateFromHost(false);
+     }
+ 
++    private void ensureInitialApState() {
++        synchronized (mLock) {
++            if (mHasApState) return;
++        }
++        refreshSoftApStateFromHost(false);
++    }
++
+     private void subscriberLoop() {
+         refreshStateFromHost(true);
++        refreshSoftApStateFromHost(true);
+         if (!isInitialBroadcastSent()) {
+             // Retry sticky broadcast briefly in case ActivityManagerService was not yet ready
+             for (int i = 0; i < 10 && !isInitialBroadcastSent(); i++) {
+@@ -525,8 +719,11 @@ final class BlancWifiBridge {
+                     if (line.isEmpty()) continue;
+                     try {
+                         JSONObject obj = new JSONObject(line);
+-                        if ("wifi_changed".equals(obj.optString("event"))) {
++                        String event = obj.optString("event");
++                        if ("wifi_changed".equals(event)) {
+                             applyWifiJson(obj, true);
++                        } else if ("wifi_ap_changed".equals(event)) {
++                            applySoftApJson(obj, true);
+                         }
+                     } catch (JSONException ignored) {
+                     }
+@@ -545,6 +742,241 @@ final class BlancWifiBridge {
+         }
+     }
+ 
++    private boolean refreshSoftApStateFromHost(boolean notify) {
++        try {
++            JSONObject req = new JSONObject();
++            req.put("id", 36);
++            req.put("cmd", "wifi_ap_state");
++            JSONObject resp = rpcCall(req, RPC_TIMEOUT_MS);
++            if (resp != null && resp.optBoolean("ok", false)) {
++                applySoftApJson(resp, notify);
++                return true;
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "wifi_ap_state RPC failed: " + e.getMessage());
++        }
++        return false;
++    }
++
++    private void applySoftApJson(@NonNull JSONObject obj, boolean notify) {
++        final int prevState;
++        final int newState;
++        final boolean stateChanged;
++        final boolean infoChanged;
++        final String iface;
++        final int freqMhz;
++        final int clientCount;
++        final TetheringManager.TetheringRequest reqSnapshot;
++
++        synchronized (mLock) {
++            prevState = mApState;
++            int oldFreq = mApFrequencyMhz;
++            int oldClients = mApClientCount;
++
++            boolean active = obj.optBoolean("active", false);
++            String stateStr = obj.optString("state", active ? "active" : "inactive");
++            newState = mapHostApState(stateStr, active);
++
++            mApState = newState;
++            mHasApState = true;
++            String ssid = obj.optString("ssid", "");
++            if (!TextUtils.isEmpty(ssid)) mApSsid = ssid;
++            String sec = obj.optString("security", "");
++            if (!TextUtils.isEmpty(sec)) mApSecurity = sec;
++            String band = obj.optString("band", "");
++            if (!TextUtils.isEmpty(band)) mApBand = band;
++            int freq = obj.optInt("frequencyMhz", 0);
++            if (freq > 0) {
++                mApFrequencyMhz = freq;
++            } else {
++                mApFrequencyMhz = "5GHz".equalsIgnoreCase(mApBand) ? 5180 : 2437;
++            }
++            int ch = obj.optInt("channel", 0);
++            if (ch > 0) mApChannel = ch;
++            if (obj.has("hidden")) mApHidden = obj.optBoolean("hidden", mApHidden);
++            String rawIface = obj.optString("interface", "");
++            if (!TextUtils.isEmpty(rawIface)) mApInterface = rawIface;
++            mApClientCount = Math.max(0, obj.optInt("clientCount", 0));
++
++            iface = !TextUtils.isEmpty(mApInterface) ? mApInterface : DEFAULT_AP_IFACE;
++            freqMhz = mApFrequencyMhz;
++            clientCount = (newState == WifiManager.WIFI_AP_STATE_ENABLED) ? mApClientCount : 0;
++            reqSnapshot = mActiveTetheringRequest;
++            if (newState == WifiManager.WIFI_AP_STATE_DISABLED
++                    || newState == WifiManager.WIFI_AP_STATE_FAILED) {
++                mActiveTetheringRequest = null;
++            }
++
++            stateChanged = (prevState != newState);
++            infoChanged = stateChanged || (oldFreq != mApFrequencyMhz)
++                    || (oldClients != mApClientCount);
++        }
++
++        if (!notify) return;
++        if (stateChanged) {
++            dispatchSoftApState(prevState, newState, 0, reqSnapshot, iface);
++        }
++        if (infoChanged) {
++            dispatchSoftApInfoAndClients(newState == WifiManager.WIFI_AP_STATE_ENABLED,
++                    iface, freqMhz, clientCount);
++        }
++    }
++
++    private void failSoftApStart(int reason) {
++        final int prevState;
++        final TetheringManager.TetheringRequest reqSnapshot;
++        synchronized (mLock) {
++            prevState = mApState;
++            mApState = WifiManager.WIFI_AP_STATE_FAILED;
++            mHasApState = true;
++            reqSnapshot = mActiveTetheringRequest;
++            mActiveTetheringRequest = null;
++            mApClientCount = 0;
++        }
++        dispatchSoftApState(prevState, WifiManager.WIFI_AP_STATE_FAILED, reason,
++                reqSnapshot, null);
++        dispatchSoftApInfoAndClients(false, DEFAULT_AP_IFACE, 0, 0);
++    }
++
++    private void forceSoftApDisabled() {
++        final int prevState;
++        final TetheringManager.TetheringRequest reqSnapshot;
++        final String iface;
++        synchronized (mLock) {
++            prevState = mApState;
++            mApState = WifiManager.WIFI_AP_STATE_DISABLED;
++            mHasApState = true;
++            reqSnapshot = mActiveTetheringRequest;
++            mActiveTetheringRequest = null;
++            mApClientCount = 0;
++            iface = !TextUtils.isEmpty(mApInterface) ? mApInterface : DEFAULT_AP_IFACE;
++        }
++        dispatchSoftApState(prevState, WifiManager.WIFI_AP_STATE_DISABLED, 0,
++                reqSnapshot, iface);
++        dispatchSoftApInfoAndClients(false, iface, 0, 0);
++    }
++
++    private void dispatchSoftApState(int prevState, int newState, int failureReason,
++            @Nullable TetheringManager.TetheringRequest tetheringRequest,
++            @Nullable String iface) {
++        SoftApListener listener = mSoftApListener;
++        if (listener != null) {
++            SoftApState stateObj = new SoftApState(newState, failureReason,
++                    tetheringRequest, iface);
++            listener.onSoftApStateChanged(stateObj);
++        }
++        long ident = Binder.clearCallingIdentity();
++        try {
++            Intent intent = new Intent(WifiManager.WIFI_AP_STATE_CHANGED_ACTION);
++            intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT);
++            intent.putExtra(WifiManager.EXTRA_WIFI_AP_STATE, newState);
++            intent.putExtra(WifiManager.EXTRA_PREVIOUS_WIFI_AP_STATE, prevState);
++            if (newState == WifiManager.WIFI_AP_STATE_FAILED) {
++                intent.putExtra(WifiManager.EXTRA_WIFI_AP_FAILURE_REASON, failureReason);
++            }
++            if (!TextUtils.isEmpty(iface)) {
++                intent.putExtra(WifiManager.EXTRA_WIFI_AP_INTERFACE_NAME, iface);
++            }
++            intent.putExtra(WifiManager.EXTRA_WIFI_AP_MODE, WifiManager.IFACE_IP_MODE_TETHERED);
++            mContext.sendBroadcastAsUser(intent, UserHandle.ALL,
++                    android.Manifest.permission.ACCESS_WIFI_STATE);
++        } catch (Exception e) {
++            Log.w(TAG, "dispatchSoftApState broadcast failed: " + e.getMessage());
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
++    private void dispatchSoftApInfoAndClients(boolean enabled, @NonNull String iface,
++            int freqMhz, int clientCount) {
++        SoftApListener listener = mSoftApListener;
++        if (listener == null) return;
++
++        Map<String, SoftApInfo> infos = new HashMap<>();
++        Map<String, List<WifiClient>> clients = new HashMap<>();
++        if (enabled) {
++            SoftApInfo info = new SoftApInfo();
++            info.setApInstanceIdentifier(iface);
++            info.setFrequency(freqMhz > 0 ? freqMhz : 2437);
++            info.setBandwidth(freqMhz >= 5000
++                    ? SoftApInfo.CHANNEL_WIDTH_80MHZ
++                    : SoftApInfo.CHANNEL_WIDTH_20MHZ);
++            info.setWifiStandard(freqMhz >= 5000
++                    ? ScanResult.WIFI_STANDARD_11AC
++                    : ScanResult.WIFI_STANDARD_11N);
++            info.setBssid(MacAddress.fromString("02:00:00:00:01:00"));
++            infos.put(iface, info);
++
++            List<WifiClient> clientList = new ArrayList<>();
++            int capped = Math.min(clientCount, 16);
++            for (int i = 0; i < capped; i++) {
++                String macStr = String.format(Locale.US, "02:00:00:01:00:%02x", i + 1);
++                clientList.add(new WifiClient(MacAddress.fromString(macStr), iface));
++            }
++            clients.put(iface, clientList);
++        }
++        listener.onSoftApClientsOrInfoChanged(infos, clients);
++    }
++
++    private static int mapHostApState(@Nullable String stateStr, boolean active) {
++        if (stateStr != null) {
++            switch (stateStr.toLowerCase(Locale.US)) {
++                case "active":
++                    return WifiManager.WIFI_AP_STATE_ENABLED;
++                case "starting":
++                    return WifiManager.WIFI_AP_STATE_ENABLING;
++                case "stopping":
++                    return WifiManager.WIFI_AP_STATE_DISABLING;
++                case "inactive":
++                    return WifiManager.WIFI_AP_STATE_DISABLED;
++                default:
++                    break;
++            }
++        }
++        return active ? WifiManager.WIFI_AP_STATE_ENABLED : WifiManager.WIFI_AP_STATE_DISABLED;
++    }
++
++    private static String mapSoftApSecurity(int securityType) {
++        switch (securityType) {
++            case SoftApConfiguration.SECURITY_TYPE_OPEN:
++            case SoftApConfiguration.SECURITY_TYPE_WPA3_OWE:
++            case SoftApConfiguration.SECURITY_TYPE_WPA3_OWE_TRANSITION:
++                return "Open";
++            case SoftApConfiguration.SECURITY_TYPE_WPA3_SAE:
++                return "WPA3";
++            case SoftApConfiguration.SECURITY_TYPE_WPA3_SAE_TRANSITION:
++                return "WPA2/WPA3";
++            case SoftApConfiguration.SECURITY_TYPE_WPA2_PSK:
++            default:
++                return "WPA2";
++        }
++    }
++
++    private static int extractSoftApChannel(@NonNull SoftApConfiguration config) {
++        SparseIntArray channels = config.getChannels();
++        if (channels != null && channels.size() > 0) {
++            int ch = channels.valueAt(0);
++            if (ch > 0) return ch;
++        }
++        return 0;
++    }
++
++    private static String extractSoftApBand(@NonNull SoftApConfiguration config, int channel) {
++        if (channel > 14) return "5GHz";
++        if (channel >= 1 && channel <= 14) return "2.4GHz";
++        int[] bands = config.getBands();
++        if (bands != null && bands.length > 0) {
++            boolean has5 = false;
++            boolean has2 = false;
++            for (int b : bands) {
++                if ((b & SoftApConfiguration.BAND_5GHZ) != 0) has5 = true;
++                if ((b & SoftApConfiguration.BAND_2GHZ) != 0) has2 = true;
++            }
++            if (has5 && !has2) return "5GHz";
++        }
++        return "2.4GHz";
++    }
++
+     private boolean refreshStateFromHost(boolean notify) {
+         try {
+             JSONObject req = new JSONObject();
+diff --git a/service/java/com/android/server/wifi/WifiServiceImpl.java b/service/java/com/android/server/wifi/WifiServiceImpl.java
+index e125925..122f620 100644
+--- a/service/java/com/android/server/wifi/WifiServiceImpl.java
++++ b/service/java/com/android/server/wifi/WifiServiceImpl.java
+@@ -846,6 +846,26 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         }
+         mOpenNetworkNotifier = mWifiInjector.getOpenNetworkNotifier();
+         mBlancWifiBridge = new BlancWifiBridge(mContext);
++        if (mBlancWifiBridge.isActive()) {
++            mBlancWifiBridge.setSoftApListener(new BlancWifiBridge.SoftApListener() {
++                @Override
++                public void onSoftApStateChanged(@NonNull SoftApState state) {
++                    mWifiThreadRunner.post(
++                            () -> mTetheredSoftApTracker.onStateChanged(state),
++                            TAG + "#blancSoftApState");
++                }
++
++                @Override
++                public void onSoftApClientsOrInfoChanged(
++                        @NonNull Map<String, SoftApInfo> infos,
++                        @NonNull Map<String, List<WifiClient>> clients) {
++                    mWifiThreadRunner.post(
++                            () -> mTetheredSoftApTracker.onConnectedClientsOrInfoChanged(
++                                    infos, clients, false),
++                            TAG + "#blancSoftApClientsOrInfo");
++                }
++            });
++        }
+     }
+ 
+     /**
+@@ -2011,6 +2031,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         if (mVerboseLoggingEnabled) {
+             mLog.info("getWifiApEnabledState uid=%").c(Binder.getCallingUid()).flush();
+         }
++        if (mBlancWifiBridge.isActive()) {
++            return mBlancWifiBridge.getWifiApEnabledState();
++        }
+         return mTetheredSoftApTracker.getState().getState();
+     }
+ 
+@@ -2348,6 +2371,11 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         if (apConfig.getTargetMode() == IFACE_IP_MODE_TETHERED) {
+             mTetheredSoftApTracker.setRequestCallback(callback);
+         }
++        if (mBlancWifiBridge.isActive()) {
++            SoftApConfiguration effectiveConfig = softApConfig != null
++                    ? softApConfig : mWifiApConfigStore.getApConfiguration();
++            return mBlancWifiBridge.startSoftAp(effectiveConfig, apConfig.getTetheringRequest());
++        }
+         mActiveModeWarden.startSoftAp(apConfig, requestorWs);
+         return true;
+     }
+@@ -2389,6 +2417,13 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+     private void stopSoftApInternal(int mode) {
+         mLog.trace("stopSoftApInternal uid=% mode=%").c(Binder.getCallingUid()).c(mode).flush();
+ 
++        if (mBlancWifiBridge.isActive()) {
++            if (mode == WifiManager.IFACE_IP_MODE_TETHERED
++                    || mode == WifiManager.IFACE_IP_MODE_UNSPECIFIED) {
++                mBlancWifiBridge.stopSoftAp();
++            }
++            return;
++        }
+         mActiveModeWarden.stopSoftAp(mode);
+     }
+ 
+@@ -2687,6 +2722,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         }
+ 
+         public SoftApCapability getSoftApCapability() {
++            if (mBlancWifiBridge != null && mBlancWifiBridge.isActive()) {
++                return mBlancWifiBridge.getSoftApCapability();
++            }
+             synchronized (mLock) {
+                 if (mSoftApCapability == null) {
+                     mSoftApCapability = ApConfigUtil.updateCapabilityFromResource(mContext);
+@@ -3671,6 +3709,10 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         if (WifiApConfigStore.validateApWifiConfiguration(softApConfig, privileged, mContext,
+                 mWifiNative)) {
+             mWifiApConfigStore.setApConfiguration(softApConfig);
++            if (mBlancWifiBridge.isActive()) {
++                mBlancWifiBridge.onSoftApConfigurationUpdated(softApConfig);
++                return true;
++            }
+             // Send the message for AP config update after the save is done.
+             mActiveModeWarden.updateSoftApConfiguration(softApConfig);
+             return true;

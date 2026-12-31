@@ -1,0 +1,1694 @@
+From ae2ccbcc83b3d17b24733d0d3710448df1a682e4 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 15:18:58 +0800
+Subject: [PATCH 02/20] blanc: add AIDL Bluetooth HCI proxy HAL and AIDL Radio
+ ModemManager HAL
+
+---
+ bluetooth/Android.bp            |  20 ++
+ bluetooth/BlancBluetoothHci.cpp | 351 +++++++++++++++++++++++
+ bluetooth/bluetooth-blanc.rc    |   5 +
+ bluetooth/bluetooth-blanc.xml   |   7 +
+ radio/Android.bp                |  33 +++
+ radio/BlancRadioHals.cpp        | 492 ++++++++++++++++++++++++++++++++
+ radio/BlancRadioHals.h          | 115 ++++++++
+ radio/ModemBridge.cpp           | 356 +++++++++++++++++++++++
+ radio/ModemBridge.h             |  85 ++++++
+ radio/radio-blanc.rc            |   9 +
+ radio/radio-blanc.xml           |  27 ++
+ radio/service.cpp               |  89 ++++++
+ 12 files changed, 1589 insertions(+)
+ create mode 100644 bluetooth/Android.bp
+ create mode 100644 bluetooth/BlancBluetoothHci.cpp
+ create mode 100644 bluetooth/bluetooth-blanc.rc
+ create mode 100644 bluetooth/bluetooth-blanc.xml
+ create mode 100644 radio/Android.bp
+ create mode 100644 radio/BlancRadioHals.cpp
+ create mode 100644 radio/BlancRadioHals.h
+ create mode 100644 radio/ModemBridge.cpp
+ create mode 100644 radio/ModemBridge.h
+ create mode 100644 radio/radio-blanc.rc
+ create mode 100644 radio/radio-blanc.xml
+ create mode 100644 radio/service.cpp
+
+diff --git a/bluetooth/Android.bp b/bluetooth/Android.bp
+new file mode 100644
+index 0000000..614832e
+--- /dev/null
++++ b/bluetooth/Android.bp
+@@ -0,0 +1,20 @@
++cc_binary {
++    name: "android.hardware.bluetooth-service.blanc",
++    relative_install_path: "hw",
++    init_rc: ["bluetooth-blanc.rc"],
++    vintf_fragments: ["bluetooth-blanc.xml"],
++    vendor: true,
++    cflags: [
++        "-Wall",
++        "-Wextra",
++    ],
++    srcs: [
++        "BlancBluetoothHci.cpp",
++    ],
++    shared_libs: [
++        "android.hardware.bluetooth-V1-ndk",
++        "libbase",
++        "libbinder_ndk",
++        "liblog",
++    ],
++}
+diff --git a/bluetooth/BlancBluetoothHci.cpp b/bluetooth/BlancBluetoothHci.cpp
+new file mode 100644
+index 0000000..ca61b14
+--- /dev/null
++++ b/bluetooth/BlancBluetoothHci.cpp
+@@ -0,0 +1,351 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#define LOG_TAG "android.hardware.bluetooth-service.blanc"
++
++#include <aidl/android/hardware/bluetooth/BnBluetoothHci.h>
++#include <aidl/android/hardware/bluetooth/IBluetoothHciCallbacks.h>
++#include <aidl/android/hardware/bluetooth/Status.h>
++#include <android/binder_ibinder.h>
++#include <android/binder_manager.h>
++#include <android/binder_process.h>
++#include <log/log.h>
++
++#include <cerrno>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++namespace aidl::android::hardware::bluetooth::blanc {
++
++using ::ndk::ScopedAStatus;
++
++namespace {
++
++constexpr const char* kBtHciSocketPath = "/run/robot-bridge/bt-hci.sock";
++constexpr size_t kMaxHciFrameSize = 4096;
++
++constexpr uint8_t kH4Command = 0x01;
++constexpr uint8_t kH4AclData = 0x02;
++constexpr uint8_t kH4ScoData = 0x03;
++constexpr uint8_t kH4Event = 0x04;
++constexpr uint8_t kH4IsoData = 0x05;
++
++int connectBtHciProxy() {
++    for (int attempt = 0; attempt < 20; ++attempt) {
++        int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++        if (fd < 0) {
++            ALOGE("socket(AF_UNIX, SOCK_SEQPACKET) failed: %s", strerror(errno));
++            return -1;
++        }
++        struct sockaddr_un addr {};
++        addr.sun_family = AF_UNIX;
++        strncpy(addr.sun_path, kBtHciSocketPath, sizeof(addr.sun_path) - 1);
++
++        if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
++            ALOGI("Connected to %s on attempt %d (fd=%d)", kBtHciSocketPath, attempt + 1, fd);
++            return fd;
++        }
++        int err = errno;
++        ::close(fd);
++        if (attempt == 0 || attempt == 9 || attempt == 19) {
++            ALOGW("connect(%s) attempt %d failed: %s", kBtHciSocketPath, attempt + 1,
++                  strerror(err));
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(150));
++    }
++    return -1;
++}
++
++}  // namespace
++
++class BlancBluetoothHci : public BnBluetoothHci {
++  public:
++    BlancBluetoothHci()
++        : mDeathRecipient(AIBinder_DeathRecipient_new(&BlancBluetoothHci::onClientDied)) {}
++
++    ~BlancBluetoothHci() override {
++        closeInternal();
++        if (mDeathRecipient != nullptr) {
++            AIBinder_DeathRecipient_delete(mDeathRecipient);
++            mDeathRecipient = nullptr;
++        }
++    }
++
++    ScopedAStatus initialize(const std::shared_ptr<IBluetoothHciCallbacks>& callback) override {
++        ALOGI("initialize()");
++        if (callback == nullptr) {
++            ALOGE("initialize: null callback");
++            return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++        }
++
++        // Cleanly tear down any stale previous session before opening a new one.
++        closeInternal();
++
++        int sockFd = connectBtHciProxy();
++        if (sockFd < 0) {
++            ALOGE("initialize: unable to connect to %s", kBtHciSocketPath);
++            callback->initializationComplete(Status::UNABLE_TO_OPEN_INTERFACE);
++            return ScopedAStatus::ok();
++        }
++
++        int stopFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++        if (stopFd < 0) {
++            ALOGE("initialize: eventfd failed: %s", strerror(errno));
++            ::close(sockFd);
++            callback->initializationComplete(Status::UNABLE_TO_OPEN_INTERFACE);
++            return ScopedAStatus::ok();
++        }
++
++        {
++            std::lock_guard<std::mutex> lock(mStateMutex);
++            mSockFd = sockFd;
++            mStopFd = stopFd;
++            mCallback = callback;
++            mLinkedBinder = callback->asBinder().get();
++            if (mLinkedBinder != nullptr && mDeathRecipient != nullptr) {
++                AIBinder_linkToDeath(mLinkedBinder, mDeathRecipient, this);
++            }
++            mReaderThread = std::thread(&BlancBluetoothHci::readerLoop, this, sockFd, stopFd,
++                                        callback);
++        }
++
++        ALOGI("initialize: Qualcomm BT HCI proxy ready");
++        callback->initializationComplete(Status::SUCCESS);
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus close() override {
++        ALOGI("close()");
++        closeInternal();
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus sendHciCommand(const std::vector<uint8_t>& command) override {
++        return sendH4Packet(kH4Command, command);
++    }
++
++    ScopedAStatus sendAclData(const std::vector<uint8_t>& data) override {
++        return sendH4Packet(kH4AclData, data);
++    }
++
++    ScopedAStatus sendScoData(const std::vector<uint8_t>& data) override {
++        return sendH4Packet(kH4ScoData, data);
++    }
++
++    ScopedAStatus sendIsoData(const std::vector<uint8_t>& data) override {
++        return sendH4Packet(kH4IsoData, data);
++    }
++
++  private:
++    static void onClientDied(void* cookie) {
++        ALOGW("Bluetooth stack client died; closing HCI proxy session");
++        auto* self = static_cast<BlancBluetoothHci*>(cookie);
++        if (self != nullptr) {
++            self->closeInternal();
++        }
++    }
++
++    void closeInternal() {
++        std::thread readerToJoin;
++        int sockToClose = -1;
++        int stopToClose = -1;
++
++        {
++            std::lock_guard<std::mutex> lock(mStateMutex);
++            if (mLinkedBinder != nullptr && mDeathRecipient != nullptr) {
++                AIBinder_unlinkToDeath(mLinkedBinder, mDeathRecipient, this);
++                mLinkedBinder = nullptr;
++            }
++            if (mStopFd >= 0) {
++                uint64_t wake = 1;
++                (void)::write(mStopFd, &wake, sizeof(wake));
++                stopToClose = mStopFd;
++                mStopFd = -1;
++            }
++            if (mSockFd >= 0) {
++                ::shutdown(mSockFd, SHUT_RDWR);
++                sockToClose = mSockFd;
++                mSockFd = -1;
++            }
++            mCallback = nullptr;
++            if (mReaderThread.joinable()) {
++                readerToJoin = std::move(mReaderThread);
++            }
++        }
++
++        if (readerToJoin.joinable()) {
++            if (readerToJoin.get_id() == std::this_thread::get_id()) {
++                readerToJoin.detach();
++            } else {
++                readerToJoin.join();
++            }
++        }
++
++        // Serialize with in-flight writers before closing socket descriptor.
++        {
++            std::lock_guard<std::mutex> wlock(mWriteMutex);
++            if (sockToClose >= 0) {
++                ::close(sockToClose);
++            }
++        }
++        if (stopToClose >= 0) {
++            ::close(stopToClose);
++        }
++    }
++
++    ScopedAStatus sendH4Packet(uint8_t type, const std::vector<uint8_t>& payload) {
++        if (payload.empty()) {
++            ALOGW("sendH4Packet: ignoring empty packet type=0x%02x", type);
++            return ScopedAStatus::ok();
++        }
++        if (payload.size() + 1 > kMaxHciFrameSize) {
++            ALOGE("sendH4Packet: packet too large (%zu bytes) type=0x%02x", payload.size(), type);
++            return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++        }
++
++        uint8_t frame[kMaxHciFrameSize];
++        frame[0] = type;
++        std::memcpy(frame + 1, payload.data(), payload.size());
++        const size_t frameLen = payload.size() + 1;
++
++        std::lock_guard<std::mutex> wlock(mWriteMutex);
++        int fd = -1;
++        {
++            std::lock_guard<std::mutex> lock(mStateMutex);
++            fd = mSockFd;
++        }
++        if (fd < 0) {
++            ALOGW("sendH4Packet: HCI socket not open (type=0x%02x)", type);
++            return ScopedAStatus::ok();
++        }
++
++        ssize_t n;
++        do {
++            n = ::send(fd, frame, frameLen, MSG_NOSIGNAL);
++        } while (n < 0 && errno == EINTR);
++
++        if (n < 0) {
++            ALOGE("sendH4Packet(type=0x%02x, len=%zu) failed: %s", type, frameLen, strerror(errno));
++        } else if (static_cast<size_t>(n) != frameLen) {
++            ALOGW("sendH4Packet short write: %zd/%zu", n, frameLen);
++        }
++        return ScopedAStatus::ok();
++    }
++
++    void readerLoop(int sockFd, int stopFd, std::shared_ptr<IBluetoothHciCallbacks> cb) {
++        ALOGI("HCI reader loop started (sock=%d)", sockFd);
++        uint8_t buf[kMaxHciFrameSize];
++        struct pollfd fds[2];
++        fds[0].fd = sockFd;
++        fds[0].events = POLLIN;
++        fds[1].fd = stopFd;
++        fds[1].events = POLLIN;
++
++        while (true) {
++            fds[0].revents = 0;
++            fds[1].revents = 0;
++            int rc = ::poll(fds, 2, -1);
++            if (rc < 0) {
++                if (errno == EINTR) continue;
++                ALOGE("HCI poll error: %s", strerror(errno));
++                break;
++            }
++            if (fds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) {
++                break;
++            }
++            if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
++                ALOGW("HCI proxy socket closed/hung up (revents=0x%x)", fds[0].revents);
++                break;
++            }
++            if (!(fds[0].revents & POLLIN)) {
++                continue;
++            }
++
++            ssize_t n;
++            do {
++                n = ::recv(sockFd, buf, sizeof(buf), 0);
++            } while (n < 0 && errno == EINTR);
++
++            if (n <= 0) {
++                ALOGI("HCI proxy recv EOF/error (n=%zd, errno=%d)", n, errno);
++                break;
++            }
++
++            uint8_t h4Type = buf[0];
++            std::vector<uint8_t> payload(buf + 1, buf + n);
++
++            ScopedAStatus st = ScopedAStatus::ok();
++            switch (h4Type) {
++                case kH4Event:
++                    st = cb->hciEventReceived(payload);
++                    break;
++                case kH4AclData:
++                    st = cb->aclDataReceived(payload);
++                    break;
++                case kH4ScoData:
++                    st = cb->scoDataReceived(payload);
++                    break;
++                case kH4IsoData:
++                    st = cb->isoDataReceived(payload);
++                    break;
++                default:
++                    ALOGW("Unexpected H4 packet type from host proxy: 0x%02x (len=%zd)", h4Type, n);
++                    continue;
++            }
++            if (!st.isOk()) {
++                ALOGW("Callback delivery failed for type=0x%02x: %s", h4Type,
++                      st.getDescription().c_str());
++                break;
++            }
++        }
++        ALOGI("HCI reader loop exited");
++    }
++
++    std::mutex mStateMutex;
++    std::mutex mWriteMutex;
++    int mSockFd = -1;
++    int mStopFd = -1;
++    std::shared_ptr<IBluetoothHciCallbacks> mCallback;
++    AIBinder* mLinkedBinder = nullptr;
++    AIBinder_DeathRecipient* mDeathRecipient = nullptr;
++    std::thread mReaderThread;
++};
++
++}  // namespace aidl::android::hardware::bluetooth::blanc
++
++int main() {
++    ALOGI("Starting android.hardware.bluetooth-service.blanc");
++    ABinderProcess_setThreadPoolMaxThreadCount(4);
++    ABinderProcess_startThreadPool();
++
++    auto hal = ndk::SharedRefBase::make<
++            aidl::android::hardware::bluetooth::blanc::BlancBluetoothHci>();
++    const std::string instance =
++            std::string(aidl::android::hardware::bluetooth::IBluetoothHci::descriptor) + "/default";
++    binder_status_t status = AServiceManager_addService(hal->asBinder().get(), instance.c_str());
++    if (status != STATUS_OK) {
++        ALOGE("Failed to register %s: %d", instance.c_str(), status);
++        return 1;
++    }
++
++    ALOGI("Registered %s", instance.c_str());
++    ABinderProcess_joinThreadPool();
++    return 0;
++}
+diff --git a/bluetooth/bluetooth-blanc.rc b/bluetooth/bluetooth-blanc.rc
+new file mode 100644
+index 0000000..1a9b629
+--- /dev/null
++++ b/bluetooth/bluetooth-blanc.rc
+@@ -0,0 +1,5 @@
++service vendor.bluetooth-blanc /vendor/bin/hw/android.hardware.bluetooth-service.blanc
++    class hal
++    user bluetooth
++    group bluetooth
++    interface aidl android.hardware.bluetooth.IBluetoothHci/default
+diff --git a/bluetooth/bluetooth-blanc.xml b/bluetooth/bluetooth-blanc.xml
+new file mode 100644
+index 0000000..ad91d6a
+--- /dev/null
++++ b/bluetooth/bluetooth-blanc.xml
+@@ -0,0 +1,7 @@
++<manifest version="1.0" type="device">
++    <hal format="aidl">
++        <name>android.hardware.bluetooth</name>
++        <version>1</version>
++        <fqname>IBluetoothHci/default</fqname>
++    </hal>
++</manifest>
+diff --git a/radio/Android.bp b/radio/Android.bp
+new file mode 100644
+index 0000000..5ceb63c
+--- /dev/null
++++ b/radio/Android.bp
+@@ -0,0 +1,33 @@
++cc_binary {
++    name: "android.hardware.radio-service.blanc",
++    relative_install_path: "hw",
++    init_rc: ["radio-blanc.rc"],
++    vintf_fragments: ["radio-blanc.xml"],
++    vendor: true,
++    cflags: [
++        "-Wall",
++        "-Wextra",
++        "-Werror",
++        "-DANDROID_UTILS_REF_BASE_DISABLE_IMPLICIT_CONSTRUCTION",
++        "-D_LIBCPP_DISABLE_DEPRECATION_WARNINGS",
++    ],
++    static_libs: [
++        "android.hardware.radio-library.minradio",
++    ],
++    shared_libs: [
++        "android.hardware.radio.config-V4-ndk",
++        "android.hardware.radio.data-V4-ndk",
++        "android.hardware.radio.modem-V4-ndk",
++        "android.hardware.radio.network-V4-ndk",
++        "android.hardware.radio.sim-V4-ndk",
++        "libbase",
++        "libbinder_ndk",
++        "liblog",
++        "libutils",
++    ],
++    srcs: [
++        "ModemBridge.cpp",
++        "BlancRadioHals.cpp",
++        "service.cpp",
++    ],
++}
+diff --git a/radio/BlancRadioHals.cpp b/radio/BlancRadioHals.cpp
+new file mode 100644
+index 0000000..fb6b657
+--- /dev/null
++++ b/radio/BlancRadioHals.cpp
+@@ -0,0 +1,492 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#include "BlancRadioHals.h"
++
++#include <aidl/android/hardware/radio/RadioConst.h>
++#include <aidl/android/hardware/radio/RadioIndicationType.h>
++#include <aidl/android/hardware/radio/sim/CardStatus.h>
++#include <libminradio/debug.h>
++#include <libminradio/network/structs.h>
++#include <libminradio/response.h>
++#include <libminradio/sim/IccUtils.h>
++
++#include <algorithm>
++#include <cctype>
++
++#define RADIO_MODULE "BlancRadio"
++
++namespace android::hardware::radio::blanc {
++
++using namespace ::android::hardware::radio::minimal::binder_printing;
++using ::aidl::android::hardware::radio::AccessNetwork;
++using ::aidl::android::hardware::radio::RadioConst;
++using ::aidl::android::hardware::radio::RadioIndicationType;
++using ::aidl::android::hardware::radio::RadioTechnology;
++using ::android::hardware::radio::minimal::noError;
++using ::ndk::ScopedAStatus;
++
++namespace aidlConfig = ::aidl::android::hardware::radio::config;
++namespace aidlData = ::aidl::android::hardware::radio::data;
++namespace aidlModem = ::aidl::android::hardware::radio::modem;
++namespace aidlNet = ::aidl::android::hardware::radio::network;
++namespace aidlSim = ::aidl::android::hardware::radio::sim;
++
++namespace {
++
++constexpr auto ok = &ScopedAStatus::ok;
++
++std::string toLowerAscii(std::string s) {
++    for (char& c : s) {
++        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++    }
++    return s;
++}
++
++std::string digitsOnly(const std::string& in) {
++    std::string out;
++    out.reserve(in.size());
++    for (char c : in) {
++        if (std::isdigit(static_cast<unsigned char>(c))) {
++            out.push_back(c);
++        }
++    }
++    return out;
++}
++
++std::string effectiveIccid(const ModemSnapshot& snap) {
++    std::string d = digitsOnly(snap.simIccid);
++    if (d.size() >= 10 && d.size() <= 20) return d;
++    return "89860000000000000001";
++}
++
++std::string effectiveMcc(const ModemSnapshot& snap) {
++    std::string d = digitsOnly(snap.mcc);
++    if (d.size() == 3) return d;
++    std::string op = digitsOnly(snap.operatorCode);
++    if (op.size() >= 5) return op.substr(0, 3);
++    return "460";
++}
++
++std::string effectiveMnc(const ModemSnapshot& snap) {
++    std::string d = digitsOnly(snap.mnc);
++    if (d.size() == 2 || d.size() == 3) return d;
++    std::string op = digitsOnly(snap.operatorCode);
++    if (op.size() >= 5) return op.substr(3);
++    return "00";
++}
++
++std::string effectiveImsi(const ModemSnapshot& snap) {
++    std::string d = digitsOnly(snap.simImsi);
++    if (d.size() >= 14 && d.size() <= 15) return d;
++    std::string imsi = effectiveMcc(snap) + effectiveMnc(snap);
++    while (imsi.size() < 15) {
++        imsi.push_back('0');
++    }
++    imsi.back() = '1';
++    return imsi;
++}
++
++bool isSimAvailable(const ModemSnapshot& snap) {
++    if (!snap.valid) return true;  // Optimistic before first bridge response
++    return snap.simPresent || snap.simReady || !snap.operatorName.empty() || snap.dataConnected;
++}
++
++}  // namespace
++
++// --- BlancRadioConfig ---
++
++BlancRadioConfig::BlancRadioConfig(std::shared_ptr<ModemBridge> bridge)
++    : mBridge(std::move(bridge)) {}
++
++ScopedAStatus BlancRadioConfig::getSimSlotsStatus(int32_t serial) {
++    LOG_CALL;
++    ModemSnapshot snap = mBridge->getSnapshot();
++    bool simPresent = isSimAvailable(snap);
++    aidlConfig::SimSlotStatus slotStatus{
++            .cardState = simPresent ? aidlSim::CardStatus::STATE_PRESENT
++                                    : aidlSim::CardStatus::STATE_ABSENT,
++            .atr = "",
++            .eid = "",
++            .portInfo = {{
++                    .iccId = simPresent ? effectiveIccid(snap) : "",
++                    .logicalSlotId = 0,
++                    .portActive = true,
++            }},
++    };
++    respond()->getSimSlotsStatusResponse(noError(serial), {slotStatus});
++    return ok();
++}
++
++// --- BlancRadioModem ---
++
++BlancRadioModem::BlancRadioModem(std::shared_ptr<minimal::SlotContext> context,
++                                 std::shared_ptr<ModemBridge> bridge)
++    : minimal::RadioModem(
++              std::move(context),
++              {RadioTechnology::NR, RadioTechnology::LTE, RadioTechnology::HSPAP,
++               RadioTechnology::HSPA, RadioTechnology::UMTS, RadioTechnology::EDGE,
++               RadioTechnology::GSM}),
++      mBridge(std::move(bridge)) {}
++
++ScopedAStatus BlancRadioModem::getBasebandVersion(int32_t serial) {
++    LOG_CALL;
++    respond()->getBasebandVersionResponse(noError(serial), "blanc-SM8845-ModemManager");
++    return ok();
++}
++
++ScopedAStatus BlancRadioModem::getImei(int32_t serial) {
++    LOG_CALL;
++    ModemSnapshot snap = mBridge->getSnapshot();
++    std::string imei = digitsOnly(snap.imei);
++    if (imei.size() < 14) {
++        imei = "860000000000001";
++    }
++    aidlModem::ImeiInfo info{
++            .type = aidlModem::ImeiInfo::ImeiType::PRIMARY,
++            .imei = imei,
++            .svn = "01",
++    };
++    respond()->getImeiResponse(noError(serial), info);
++    return ok();
++}
++
++ScopedAStatus BlancRadioModem::setRadioPower(int32_t serial, bool powerOn, bool forEmergencyCall,
++                                             bool preferredForEmergencyCall) {
++    LOG_CALL << powerOn << ' ' << forEmergencyCall << ' ' << preferredForEmergencyCall;
++    if (mLastPowerOn.has_value() && *mLastPowerOn != powerOn) {
++        mBridge->setAirplaneMode(!powerOn);
++    }
++    mLastPowerOn = powerOn;
++    respond()->setRadioPowerResponse(noError(serial));
++    indicate()->radioStateChanged(RadioIndicationType::UNSOLICITED,
++                                  powerOn ? aidlModem::RadioState::ON
++                                          : aidlModem::RadioState::OFF);
++    return ok();
++}
++
++// --- BlancRadioSim ---
++
++BlancRadioSim::BlancRadioSim(std::shared_ptr<minimal::SlotContext> context,
++                             std::shared_ptr<ModemBridge> bridge)
++    : minimal::RadioSim(std::move(context)), mBridge(std::move(bridge)) {
++    syncSimMetadata(mBridge->getSnapshot());
++}
++
++void BlancRadioSim::syncSimMetadata(const ModemSnapshot& snap) {
++    std::string iccid = effectiveIccid(snap);
++    if (iccid != mLastIccid) {
++        setIccid(iccid);
++        mLastIccid = iccid;
++    }
++    if (!snap.phoneNumber.empty()) {
++        mFilesystem->write(minimal::sim::paths::msisdn,
++                           minimal::sim::encodeMsisdn(snap.phoneNumber));
++    }
++}
++
++void BlancRadioSim::onModemChanged(const ModemSnapshot& snap) {
++    syncSimMetadata(snap);
++    bool present = isSimAvailable(snap);
++    if (present != mLastSimPresent) {
++        mLastSimPresent = present;
++        indicate()->simStatusChanged(RadioIndicationType::UNSOLICITED);
++    }
++}
++
++ScopedAStatus BlancRadioSim::getIccCardStatus(int32_t serial) {
++    LOG_CALL;
++    ModemSnapshot snap = mBridge->getSnapshot();
++    syncSimMetadata(snap);
++    bool simPresent = isSimAvailable(snap);
++    mLastSimPresent = simPresent;
++
++    aidlSim::CardStatus cardStatus{
++            .cardState = simPresent ? aidlSim::CardStatus::STATE_PRESENT
++                                    : aidlSim::CardStatus::STATE_ABSENT,
++            .universalPinState = aidlSim::PinState::DISABLED,
++            .gsmUmtsSubscriptionAppIndex = simPresent ? 0 : -1,
++            .imsSubscriptionAppIndex = -1,
++            .applications = {},
++            .atr = "",
++            .iccid = simPresent ? getIccid().value_or(effectiveIccid(snap)) : "",
++            .eid = "",
++            .slotMap =
++                    {
++                            .physicalSlotId = 0,
++                            .portId = 0,
++                    },
++            .supportedMepMode = aidlConfig::MultipleEnabledProfilesMode::NONE,
++    };
++    if (simPresent) {
++        cardStatus.applications.push_back(aidlSim::AppStatus{
++                .appType = aidlSim::AppStatus::APP_TYPE_USIM,
++                .appState = aidlSim::AppStatus::APP_STATE_READY,
++                .persoSubstate = aidlSim::PersoSubstate::READY,
++        });
++    }
++    respond()->getIccCardStatusResponse(noError(serial), cardStatus);
++    return ok();
++}
++
++ScopedAStatus BlancRadioSim::getImsiForApp(int32_t serial, const std::string& aid) {
++    LOG_CALL << aid;
++    ModemSnapshot snap = mBridge->getSnapshot();
++    respond()->getImsiForAppResponse(noError(serial), effectiveImsi(snap));
++    return ok();
++}
++
++// --- BlancRadioNetwork ---
++
++BlancRadioNetwork::BlancRadioNetwork(std::shared_ptr<minimal::SlotContext> context,
++                                     std::shared_ptr<ModemBridge> bridge)
++    : minimal::RadioNetwork(std::move(context)), mBridge(std::move(bridge)) {}
++
++RadioTechnology BlancRadioNetwork::mapRat(const ModemSnapshot& snap) {
++    std::string code = toLowerAscii(snap.accessTechCode);
++    std::string tech = toLowerAscii(snap.accessTech);
++    if (code.find("5g") != std::string::npos || code == "nr" ||
++        tech.find("5g") != std::string::npos || tech.find("nr") != std::string::npos) {
++        return RadioTechnology::NR;
++    }
++    if (code.find("lte") != std::string::npos || tech.find("lte") != std::string::npos ||
++        tech.find("4g") != std::string::npos) {
++        return RadioTechnology::LTE;
++    }
++    if (code.find("umts") != std::string::npos || code.find("hspa") != std::string::npos ||
++        tech.find("umts") != std::string::npos || tech.find("3g") != std::string::npos) {
++        return RadioTechnology::UMTS;
++    }
++    if (code.find("gsm") != std::string::npos || code.find("edge") != std::string::npos ||
++        tech.find("gsm") != std::string::npos || tech.find("2g") != std::string::npos) {
++        return RadioTechnology::GSM;
++    }
++    return RadioTechnology::LTE;
++}
++
++aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const ModemSnapshot& snap) {
++    std::string reg = toLowerAscii(snap.registrationState);
++    aidlNet::RegState regState = aidlNet::RegState::NOT_REG_MT_NOT_SEARCHING_OP;
++    if (reg == "home") {
++        regState = aidlNet::RegState::REG_HOME;
++    } else if (reg == "roaming") {
++        regState = aidlNet::RegState::REG_ROAMING;
++    } else if (reg == "searching") {
++        regState = aidlNet::RegState::NOT_REG_MT_SEARCHING_OP;
++    } else if (snap.dataConnected || !snap.operatorName.empty() || snap.state == "connected" ||
++               snap.state == "registered") {
++        regState = snap.roaming ? aidlNet::RegState::REG_ROAMING : aidlNet::RegState::REG_HOME;
++    }
++
++    const bool registered = (regState == aidlNet::RegState::REG_HOME ||
++                             regState == aidlNet::RegState::REG_ROAMING);
++    const std::string mcc = effectiveMcc(snap);
++    const std::string mnc = effectiveMnc(snap);
++    const std::string plmn = mcc + mnc;
++    const std::string opName = !snap.operatorName.empty() ? snap.operatorName : plmn;
++
++    aidlNet::OperatorInfo opInfo{
++            .alphaLong = opName,
++            .alphaShort = opName,
++            .operatorNumeric = plmn,
++            .status = registered ? aidlNet::OperatorInfo::STATUS_CURRENT
++                                 : aidlNet::OperatorInfo::STATUS_UNKNOWN,
++    };
++
++    RadioTechnology rat = registered ? mapRat(snap) : RadioTechnology::UNKNOWN;
++    aidlNet::CellIdentity cellId;
++    aidlNet::AccessTechnologySpecificInfo techInfo;
++
++    if (rat == RadioTechnology::NR) {
++        aidlNet::CellIdentityNr nr{
++                .mcc = mcc,
++                .mnc = mnc,
++                .nci = 12345,
++                .pci = 101,
++                .tac = 1040,
++                .nrarfcn = 632628,
++                .operatorNames = opInfo,
++                .additionalPlmns = {},
++                .bands = {aidlNet::NgranBands::BAND_78},
++        };
++        cellId = nr;
++        aidlNet::NrVopsInfo vops{};
++        vops.vopsSupported = aidlNet::NrVopsInfo::VOPS_INDICATOR_VOPS_OVER_3GPP;
++        vops.emcSupported = aidlNet::NrVopsInfo::EMC_INDICATOR_NOT_SUPPORTED;
++        vops.emfSupported = aidlNet::NrVopsInfo::EMF_INDICATOR_NOT_SUPPORTED;
++        techInfo = vops;
++    } else if (rat == RadioTechnology::UMTS) {
++        aidlNet::CellIdentityWcdma wcdma{
++                .mcc = mcc,
++                .mnc = mnc,
++                .lac = 1040,
++                .cid = 12345,
++                .psc = 100,
++                .uarfcn = 10700,
++                .operatorNames = opInfo,
++                .additionalPlmns = {},
++                .csgInfo = std::nullopt,
++        };
++        cellId = wcdma;
++    } else if (rat == RadioTechnology::GSM) {
++        aidlNet::CellIdentityGsm gsm{
++                .mcc = mcc,
++                .mnc = mnc,
++                .lac = 1040,
++                .cid = 12345,
++                .arfcn = 50,
++                .bsic = 1,
++                .operatorNames = opInfo,
++                .additionalPlmns = {},
++        };
++        cellId = gsm;
++    } else {
++        aidlNet::CellIdentityLte lte{
++                .mcc = mcc,
++                .mnc = mnc,
++                .ci = 12345,
++                .pci = 102,
++                .tac = 1040,
++                .earfcn = 1850,
++                .operatorNames = opInfo,
++                .bandwidth = 20000,
++                .additionalPlmns = {},
++                .csgInfo = std::nullopt,
++                .bands = {aidlNet::EutranBands::BAND_3},
++        };
++        cellId = lte;
++        aidlNet::EutranRegistrationInfo eutran{};
++        eutran.lteAttachResultType = aidlNet::EutranRegistrationInfo::AttachResultType::COMBINED;
++        techInfo = eutran;
++    }
++
++    return aidlNet::RegStateResult{
++            .regState = regState,
++            .rat = rat,
++            .reasonForDenial = aidlNet::RegistrationFailCause::NONE,
++            .cellIdentity = cellId,
++            .registeredPlmn = registered ? plmn : "",
++            .accessTechnologySpecificInfo = techInfo,
++    };
++}
++
++aidlNet::SignalStrength BlancRadioNetwork::buildSignalStrength(const ModemSnapshot& snap) {
++    auto signal = minimal::structs::makeSignalStrength();
++
++    int32_t dbm = snap.signalDbm;
++    if (dbm > -44 || dbm < -140) {
++        int32_t q = std::clamp(snap.signalQuality, 0, 100);
++        dbm = -120 + (q * 60) / 100;  // 0% -> -120 dBm, 88% -> -67 dBm, 100% -> -60 dBm
++    }
++    int32_t rsrpPos = minimal::structs::validateRsrp(dbm);
++    int32_t asu = minimal::structs::rssiToSignalStrength(dbm);
++
++    RadioTechnology rat = mapRat(snap);
++    if (rat == RadioTechnology::NR) {
++        signal.nr.ssRsrp = rsrpPos;
++        signal.nr.ssRsrq = 10;
++        signal.nr.ssSinr = 15;
++        signal.nr.csiRsrp = rsrpPos;
++        signal.nr.csiRsrq = 10;
++        signal.nr.csiSinr = 15;
++    } else if (rat == RadioTechnology::UMTS) {
++        signal.wcdma.signalStrength = asu;
++        signal.wcdma.bitErrorRate = 0;
++        signal.wcdma.rscp = std::clamp(-dbm, 24, 120);
++        signal.wcdma.ecno = 8;
++    } else if (rat == RadioTechnology::GSM) {
++        signal.gsm.signalStrength = asu;
++        signal.gsm.bitErrorRate = 0;
++        signal.gsm.timingAdvance = RadioConst::VALUE_UNAVAILABLE;
++    } else {
++        signal.lte.signalStrength = asu;
++        signal.lte.rsrp = rsrpPos;
++        signal.lte.rsrq = 10;
++        signal.lte.rssnr = 150;
++        signal.lte.cqi = 12;
++        signal.lte.timingAdvance = RadioConst::VALUE_UNAVAILABLE;
++        signal.lte.cqiTableIndex = RadioConst::VALUE_UNAVAILABLE;
++    }
++    return signal;
++}
++
++void BlancRadioNetwork::onModemChanged(const ModemSnapshot& snap) {
++    indicate()->networkStateChanged(RadioIndicationType::UNSOLICITED);
++    indicate()->currentSignalStrength(RadioIndicationType::UNSOLICITED, buildSignalStrength(snap));
++    indicate()->cellInfoList(RadioIndicationType::UNSOLICITED, getCellInfoListBase());
++}
++
++ScopedAStatus BlancRadioNetwork::getDataRegistrationState(int32_t serial) {
++    LOG_CALL;
++    respond()->getDataRegistrationStateResponse(noError(serial),
++                                                buildRegState(mBridge->getSnapshot()));
++    return ok();
++}
++
++ScopedAStatus BlancRadioNetwork::getVoiceRegistrationState(int32_t serial) {
++    LOG_CALL;
++    respond()->getVoiceRegistrationStateResponse(noError(serial),
++                                                 buildRegState(mBridge->getSnapshot()));
++    return ok();
++}
++
++ScopedAStatus BlancRadioNetwork::getVoiceRadioTechnology(int32_t serial) {
++    LOG_CALL;
++    ModemSnapshot snap = mBridge->getSnapshot();
++    auto reg = buildRegState(snap);
++    respond()->getVoiceRadioTechnologyResponse(noError(serial), reg.rat);
++    return ok();
++}
++
++ScopedAStatus BlancRadioNetwork::getSignalStrength(int32_t serial) {
++    LOG_CALL;
++    respond()->getSignalStrengthResponse(noError(serial),
++                                         buildSignalStrength(mBridge->getSnapshot()));
++    return ok();
++}
++
++// --- BlancRadioData ---
++
++BlancRadioData::BlancRadioData(std::shared_ptr<minimal::SlotContext> context,
++                               std::shared_ptr<ModemBridge> bridge)
++    : minimal::RadioData(std::move(context)), mBridge(std::move(bridge)) {}
++
++ScopedAStatus BlancRadioData::setDataAllowed(int32_t serial, bool allow) {
++    LOG_CALL << allow;
++    mBridge->setDataEnabled(allow);
++    respond()->setDataAllowedResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioData::setupDataCall(
++        int32_t serial, AccessNetwork accessNetwork, const aidlData::DataProfileInfo& dataProfileInfo,
++        bool roamingAllowed, aidlData::DataRequestReason reason,
++        const std::vector<aidlData::LinkAddress>& addresses, const std::vector<std::string>& dnses,
++        int32_t pduSessId, const std::optional<aidlData::SliceInfo>& sliceInfo,
++        bool matchAllRuleAllowed) {
++    LOG_CALL << accessNetwork << " profile=" << dataProfileInfo.profileId
++             << " roaming=" << roamingAllowed << " reason=" << reason
++             << " addrs=" << addresses.size() << " dns=" << dnses.size()
++             << " pdu=" << pduSessId << " slice=" << sliceInfo.has_value()
++             << " matchAll=" << matchAllRuleAllowed;
++    // Container IP routing is owned by waydroid0/eth0 while the Linux host routes
++    // seamlessly over wlp1s0 or rmnet_ipa0; do not create a competing netdev in LXC.
++    aidlData::SetupDataCallResult result{};
++    result.cause = aidlData::DataCallFailCause::SERVICE_OPTION_NOT_SUBSCRIBED;
++    result.suggestedRetryTime = RadioConst::VALUE_UNAVAILABLE_LONG;
++    result.cid = -1;
++    result.active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
++    result.type = aidlData::PdpProtocolType::IP;
++    result.handoverFailureMode = aidlData::SetupDataCallResult::HANDOVER_FAILURE_MODE_LEGACY;
++    respond()->setupDataCallResponse(noError(serial), result);
++    return ok();
++}
++
++}  // namespace android::hardware::radio::blanc
+diff --git a/radio/BlancRadioHals.h b/radio/BlancRadioHals.h
+new file mode 100644
+index 0000000..29adc90
+--- /dev/null
++++ b/radio/BlancRadioHals.h
+@@ -0,0 +1,115 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#pragma once
++
++#include "ModemBridge.h"
++
++#include <libminradio/config/RadioConfig.h>
++#include <libminradio/data/RadioData.h>
++#include <libminradio/modem/RadioModem.h>
++#include <libminradio/network/RadioNetwork.h>
++#include <libminradio/sim/RadioSim.h>
++
++#include <memory>
++#include <optional>
++
++namespace android::hardware::radio::blanc {
++
++class BlancRadioConfig : public minimal::RadioConfig {
++  public:
++    explicit BlancRadioConfig(std::shared_ptr<ModemBridge> bridge);
++
++  protected:
++    ::ndk::ScopedAStatus getSimSlotsStatus(int32_t serial) override;
++
++  private:
++    std::shared_ptr<ModemBridge> mBridge;
++};
++
++class BlancRadioModem : public minimal::RadioModem {
++  public:
++    BlancRadioModem(std::shared_ptr<minimal::SlotContext> context,
++                    std::shared_ptr<ModemBridge> bridge);
++
++  protected:
++    ::ndk::ScopedAStatus getBasebandVersion(int32_t serial) override;
++    ::ndk::ScopedAStatus getImei(int32_t serial) override;
++    ::ndk::ScopedAStatus setRadioPower(int32_t serial, bool powerOn, bool forEmergencyCall,
++                                       bool preferredForEmergencyCall) override;
++
++  private:
++    std::shared_ptr<ModemBridge> mBridge;
++    std::optional<bool> mLastPowerOn;
++};
++
++class BlancRadioSim : public minimal::RadioSim {
++  public:
++    BlancRadioSim(std::shared_ptr<minimal::SlotContext> context,
++                  std::shared_ptr<ModemBridge> bridge);
++
++    void onModemChanged(const ModemSnapshot& snap);
++
++  protected:
++    ::ndk::ScopedAStatus getIccCardStatus(int32_t serial) override;
++    ::ndk::ScopedAStatus getImsiForApp(int32_t serial, const std::string& aid) override;
++
++  private:
++    void syncSimMetadata(const ModemSnapshot& snap);
++
++    std::shared_ptr<ModemBridge> mBridge;
++    bool mLastSimPresent = false;
++    std::string mLastIccid;
++};
++
++class BlancRadioNetwork : public minimal::RadioNetwork {
++  public:
++    BlancRadioNetwork(std::shared_ptr<minimal::SlotContext> context,
++                      std::shared_ptr<ModemBridge> bridge);
++
++    void onModemChanged(const ModemSnapshot& snap);
++
++  protected:
++    ::ndk::ScopedAStatus getDataRegistrationState(int32_t serial) override;
++    ::ndk::ScopedAStatus getVoiceRegistrationState(int32_t serial) override;
++    ::ndk::ScopedAStatus getVoiceRadioTechnology(int32_t serial) override;
++    ::ndk::ScopedAStatus getSignalStrength(int32_t serial) override;
++
++  private:
++    static ::aidl::android::hardware::radio::RadioTechnology mapRat(const ModemSnapshot& snap);
++    static ::aidl::android::hardware::radio::network::RegStateResult buildRegState(
++            const ModemSnapshot& snap);
++    static ::aidl::android::hardware::radio::network::SignalStrength buildSignalStrength(
++            const ModemSnapshot& snap);
++
++    std::shared_ptr<ModemBridge> mBridge;
++};
++
++class BlancRadioData : public minimal::RadioData {
++  public:
++    BlancRadioData(std::shared_ptr<minimal::SlotContext> context,
++                   std::shared_ptr<ModemBridge> bridge);
++
++  protected:
++    ::ndk::ScopedAStatus setDataAllowed(int32_t serial, bool allow) override;
++    ::ndk::ScopedAStatus setupDataCall(
++            int32_t serial, ::aidl::android::hardware::radio::AccessNetwork accessNetwork,
++            const ::aidl::android::hardware::radio::data::DataProfileInfo& dataProfileInfo,
++            bool roamingAllowed, ::aidl::android::hardware::radio::data::DataRequestReason reason,
++            const std::vector<::aidl::android::hardware::radio::data::LinkAddress>& addresses,
++            const std::vector<std::string>& dnses, int32_t pduSessId,
++            const std::optional<::aidl::android::hardware::radio::data::SliceInfo>& sliceInfo,
++            bool matchAllRuleAllowed) override;
++
++  private:
++    std::shared_ptr<ModemBridge> mBridge;
++};
++
++}  // namespace android::hardware::radio::blanc
+diff --git a/radio/ModemBridge.cpp b/radio/ModemBridge.cpp
+new file mode 100644
+index 0000000..8b3aff6
+--- /dev/null
++++ b/radio/ModemBridge.cpp
+@@ -0,0 +1,356 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#define LOG_TAG "android.hardware.radio-service.blanc"
++
++#include "ModemBridge.h"
++
++#include <log/log.h>
++
++#include <cctype>
++#include <cerrno>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace android::hardware::radio::blanc {
++
++namespace {
++
++constexpr const char* kHalSocketPath = "/run/robot-bridge/hal.sock";
++
++bool findJsonValuePos(const std::string& json, const char* key, size_t& valPos) {
++    std::string needle = std::string("\"") + key + "\"";
++    size_t pos = 0;
++    while (true) {
++        pos = json.find(needle, pos);
++        if (pos == std::string::npos) return false;
++        size_t afterKey = pos + needle.size();
++        while (afterKey < json.size() && std::isspace(static_cast<unsigned char>(json[afterKey]))) {
++            ++afterKey;
++        }
++        if (afterKey < json.size() && json[afterKey] == ':') {
++            size_t v = afterKey + 1;
++            while (v < json.size() && std::isspace(static_cast<unsigned char>(json[v]))) {
++                ++v;
++            }
++            if (v < json.size()) {
++                valPos = v;
++                return true;
++            }
++        }
++        pos = afterKey;
++    }
++}
++
++bool jsonGetBool(const std::string& json, const char* key, bool& out) {
++    size_t p = 0;
++    if (!findJsonValuePos(json, key, p)) return false;
++    if (json.compare(p, 4, "true") == 0) {
++        out = true;
++        return true;
++    }
++    if (json.compare(p, 5, "false") == 0) {
++        out = false;
++        return true;
++    }
++    return false;
++}
++
++bool jsonGetInt(const std::string& json, const char* key, int32_t& out) {
++    size_t p = 0;
++    if (!findJsonValuePos(json, key, p)) return false;
++    char* end = nullptr;
++    long v = std::strtol(json.c_str() + p, &end, 10);
++    if (end == json.c_str() + p) return false;
++    out = static_cast<int32_t>(v);
++    return true;
++}
++
++bool jsonGetString(const std::string& json, const char* key, std::string& out) {
++    size_t p = 0;
++    if (!findJsonValuePos(json, key, p)) return false;
++    if (json[p] != '"') return false;
++    ++p;
++    std::string res;
++    while (p < json.size()) {
++        char c = json[p++];
++        if (c == '"') {
++            out = std::move(res);
++            return true;
++        }
++        if (c == '\\' && p < json.size()) {
++            char esc = json[p++];
++            switch (esc) {
++                case '"': res.push_back('"'); break;
++                case '\\': res.push_back('\\'); break;
++                case '/': res.push_back('/'); break;
++                case 'n': res.push_back('\n'); break;
++                case 'r': res.push_back('\r'); break;
++                case 't': res.push_back('\t'); break;
++                default: res.push_back(esc); break;
++            }
++        } else {
++            res.push_back(c);
++        }
++    }
++    return false;
++}
++
++}  // namespace
++
++ModemBridge::ModemBridge() = default;
++
++ModemBridge::~ModemBridge() {
++    stop();
++}
++
++void ModemBridge::start(ChangeCallback cb) {
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        mCallback = std::move(cb);
++    }
++    refreshNow();
++    if (!mRunning.exchange(true)) {
++        mSubThread = std::thread(&ModemBridge::subscriberLoop, this);
++    }
++}
++
++void ModemBridge::stop() {
++    mRunning.store(false);
++    if (mSubThread.joinable()) {
++        mSubThread.join();
++    }
++}
++
++int ModemBridge::connectHalSocket(int timeoutMs) {
++    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) return -1;
++
++    if (timeoutMs > 0) {
++        struct timeval tv {};
++        tv.tv_sec = timeoutMs / 1000;
++        tv.tv_usec = (timeoutMs % 1000) * 1000;
++        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    }
++
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    std::strncpy(addr.sun_path, kHalSocketPath, sizeof(addr.sun_path) - 1);
++    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++        ::close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++bool ModemBridge::sendLine(int fd, const std::string& line) {
++    size_t off = 0;
++    while (off < line.size()) {
++        ssize_t n = ::send(fd, line.data() + off, line.size() - off, MSG_NOSIGNAL);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (n == 0) return false;
++        off += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++bool ModemBridge::readLine(int fd, std::string& out) {
++    out.clear();
++    char ch = 0;
++    while (out.size() < 65536) {
++        ssize_t n = ::recv(fd, &ch, 1, 0);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (n == 0) return !out.empty();
++        if (ch == '\n') return true;
++        if (ch != '\r') out.push_back(ch);
++    }
++    return true;
++}
++
++bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
++    ModemSnapshot s = out;
++    bool any = false;
++    any |= jsonGetBool(json, "available", s.available);
++    any |= jsonGetBool(json, "present", s.present);
++    any |= jsonGetBool(json, "simPresent", s.simPresent);
++    any |= jsonGetBool(json, "simReady", s.simReady);
++    any |= jsonGetBool(json, "roaming", s.roaming);
++    any |= jsonGetBool(json, "dataEnabled", s.dataEnabled);
++    any |= jsonGetBool(json, "dataConnected", s.dataConnected);
++
++    any |= jsonGetInt(json, "signalQuality", s.signalQuality);
++    any |= jsonGetInt(json, "signalDbm", s.signalDbm);
++    any |= jsonGetInt(json, "signalLevel", s.signalLevel);
++
++    any |= jsonGetString(json, "state", s.state);
++    any |= jsonGetString(json, "simState", s.simState);
++    any |= jsonGetString(json, "simIccid", s.simIccid);
++    any |= jsonGetString(json, "simImsi", s.simImsi);
++    any |= jsonGetString(json, "operator", s.operatorName);
++    any |= jsonGetString(json, "operatorCode", s.operatorCode);
++    any |= jsonGetString(json, "mcc", s.mcc);
++    any |= jsonGetString(json, "mnc", s.mnc);
++    any |= jsonGetString(json, "registrationState", s.registrationState);
++    any |= jsonGetString(json, "accessTech", s.accessTech);
++    any |= jsonGetString(json, "accessTechCode", s.accessTechCode);
++    any |= jsonGetString(json, "apn", s.apn);
++    any |= jsonGetString(json, "ipv4", s.ipv4);
++    any |= jsonGetString(json, "interface", s.interfaceName);
++    any |= jsonGetString(json, "phoneNumber", s.phoneNumber);
++    any |= jsonGetString(json, "imei", s.imei);
++
++    if (s.mcc.empty() && s.operatorCode.size() >= 5) {
++        s.mcc = s.operatorCode.substr(0, 3);
++        s.mnc = s.operatorCode.substr(3);
++    }
++    if (s.operatorCode.empty() && !s.mcc.empty() && !s.mnc.empty()) {
++        s.operatorCode = s.mcc + s.mnc;
++    }
++    if (any) {
++        s.valid = true;
++        out = std::move(s);
++    }
++    return any;
++}
++
++bool ModemBridge::refreshNow() {
++    int fd = connectHalSocket(1500);
++    if (fd < 0) return false;
++    bool ok = sendLine(fd, "{\"id\":1,\"cmd\":\"modem_state\"}\n");
++    std::string line;
++    if (ok) ok = readLine(fd, line);
++    ::close(fd);
++    if (!ok) return false;
++
++    bool rpcOk = false;
++    if (!jsonGetBool(line, "ok", rpcOk) || !rpcOk) return false;
++
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    return parseModemJson(line, mSnapshot);
++}
++
++ModemSnapshot ModemBridge::getSnapshot() {
++    ModemSnapshot snap;
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        snap = mSnapshot;
++    }
++    if (!snap.valid) {
++        refreshNow();
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        snap = mSnapshot;
++    }
++    return snap;
++}
++
++bool ModemBridge::setDataEnabled(bool enabled) {
++    int fd = connectHalSocket(2000);
++    if (fd < 0) return false;
++    std::string req = std::string("{\"id\":1,\"cmd\":\"modem_set_data_enabled\",\"enabled\":") +
++                      (enabled ? "true" : "false") + "}\n";
++    bool ok = sendLine(fd, req);
++    std::string line;
++    if (ok) ok = readLine(fd, line);
++    ::close(fd);
++    if (ok) {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        mSnapshot.dataEnabled = enabled;
++    }
++    return ok;
++}
++
++bool ModemBridge::setAirplaneMode(bool enabled) {
++    int fd = connectHalSocket(2000);
++    if (fd < 0) return false;
++    std::string req = std::string("{\"id\":1,\"cmd\":\"airplane_set\",\"enabled\":") +
++                      (enabled ? "true" : "false") + "}\n";
++    bool ok = sendLine(fd, req);
++    std::string line;
++    if (ok) ok = readLine(fd, line);
++    ::close(fd);
++    return ok;
++}
++
++void ModemBridge::subscriberLoop() {
++    while (mRunning.load()) {
++        int fd = connectHalSocket(0);
++        if (fd < 0) {
++            std::this_thread::sleep_for(std::chrono::seconds(2));
++            continue;
++        }
++        // Set a modest receive timeout so shutdown checks remain responsive,
++        // while keeping the subscription socket alive across idle periods.
++        struct timeval tv {};
++        tv.tv_sec = 5;
++        tv.tv_usec = 0;
++        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++        if (!sendLine(fd, "{\"id\":1,\"cmd\":\"subscribe\",\"topics\":[\"network\"]}\n")) {
++            ::close(fd);
++            std::this_thread::sleep_for(std::chrono::seconds(2));
++            continue;
++        }
++
++        ALOGI("Subscribed to hal.sock network events");
++        std::string buf;
++        char chunk[2048];
++        while (mRunning.load()) {
++            ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
++            if (n < 0) {
++                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
++                    continue;
++                }
++                break;
++            }
++            if (n == 0) break;
++            buf.append(chunk, static_cast<size_t>(n));
++            size_t nl = 0;
++            while ((nl = buf.find('\n')) != std::string::npos) {
++                std::string line = buf.substr(0, nl);
++                buf.erase(0, nl + 1);
++                if (line.empty()) continue;
++
++                std::string ev;
++                if (jsonGetString(line, "event", ev) && ev == "modem_changed") {
++                    ModemSnapshot updated;
++                    ChangeCallback cb;
++                    {
++                        std::lock_guard<std::mutex> lock(mStateMutex);
++                        if (parseModemJson(line, mSnapshot)) {
++                            updated = mSnapshot;
++                            cb = mCallback;
++                        }
++                    }
++                    if (cb && updated.valid) {
++                        cb(updated);
++                    }
++                }
++            }
++        }
++        ::close(fd);
++        if (mRunning.load()) {
++            std::this_thread::sleep_for(std::chrono::seconds(2));
++        }
++    }
++}
++
++}  // namespace android::hardware::radio::blanc
+diff --git a/radio/ModemBridge.h b/radio/ModemBridge.h
+new file mode 100644
+index 0000000..783dee1
+--- /dev/null
++++ b/radio/ModemBridge.h
+@@ -0,0 +1,85 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <thread>
++
++namespace android::hardware::radio::blanc {
++
++struct ModemSnapshot {
++    bool valid = false;
++    bool available = false;
++    bool present = false;
++    bool simPresent = false;
++    bool simReady = false;
++    bool roaming = false;
++    bool dataEnabled = true;
++    bool dataConnected = false;
++
++    int32_t signalQuality = 0;   // 0..100
++    int32_t signalDbm = -113;    // negative dBm (e.g. -58)
++    int32_t signalLevel = 0;     // 0..4
++
++    std::string state;              // "connected", "registered", etc.
++    std::string simState;           // "ready", "absent", etc.
++    std::string simIccid;
++    std::string simImsi;
++    std::string operatorName;       // e.g. "CHINA MOBILE"
++    std::string operatorCode;       // e.g. "46000"
++    std::string mcc;                // e.g. "460"
++    std::string mnc;                // e.g. "00"
++    std::string registrationState;  // "home", "roaming", "searching", "idle", ...
++    std::string accessTech;         // "LTE", "5G NR", ...
++    std::string accessTechCode;     // "5gnr", "lte", "umts", "gsm"
++    std::string apn;
++    std::string ipv4;
++    std::string interfaceName;
++    std::string phoneNumber;
++    std::string imei;
++};
++
++class ModemBridge {
++  public:
++    using ChangeCallback = std::function<void(const ModemSnapshot&)>;
++
++    ModemBridge();
++    ~ModemBridge();
++
++    void start(ChangeCallback cb);
++    void stop();
++
++    ModemSnapshot getSnapshot();
++    bool refreshNow();
++    bool setDataEnabled(bool enabled);
++    bool setAirplaneMode(bool enabled);
++
++  private:
++    static int connectHalSocket(int timeoutMs);
++    static bool sendLine(int fd, const std::string& line);
++    static bool readLine(int fd, std::string& out);
++    static bool parseModemJson(const std::string& json, ModemSnapshot& out);
++
++    void subscriberLoop();
++
++    std::mutex mStateMutex;
++    ModemSnapshot mSnapshot;
++    ChangeCallback mCallback;
++
++    std::atomic<bool> mRunning{false};
++    std::thread mSubThread;
++};
++
++}  // namespace android::hardware::radio::blanc
+diff --git a/radio/radio-blanc.rc b/radio/radio-blanc.rc
+new file mode 100644
+index 0000000..2b227c2
+--- /dev/null
++++ b/radio/radio-blanc.rc
+@@ -0,0 +1,9 @@
++service vendor.radio-blanc /vendor/bin/hw/android.hardware.radio-service.blanc
++    class main
++    user radio
++    group radio inet
++    interface aidl android.hardware.radio.config.IRadioConfig/default
++    interface aidl android.hardware.radio.data.IRadioData/slot1
++    interface aidl android.hardware.radio.modem.IRadioModem/slot1
++    interface aidl android.hardware.radio.network.IRadioNetwork/slot1
++    interface aidl android.hardware.radio.sim.IRadioSim/slot1
+diff --git a/radio/radio-blanc.xml b/radio/radio-blanc.xml
+new file mode 100644
+index 0000000..3ef129e
+--- /dev/null
++++ b/radio/radio-blanc.xml
+@@ -0,0 +1,27 @@
++<manifest version="1.0" type="device">
++    <hal format="aidl">
++        <name>android.hardware.radio.config</name>
++        <fqname>IRadioConfig/default</fqname>
++        <version>4</version>
++    </hal>
++    <hal format="aidl">
++        <name>android.hardware.radio.data</name>
++        <fqname>IRadioData/slot1</fqname>
++        <version>4</version>
++    </hal>
++    <hal format="aidl">
++        <name>android.hardware.radio.modem</name>
++        <fqname>IRadioModem/slot1</fqname>
++        <version>4</version>
++    </hal>
++    <hal format="aidl">
++        <name>android.hardware.radio.network</name>
++        <fqname>IRadioNetwork/slot1</fqname>
++        <version>4</version>
++    </hal>
++    <hal format="aidl">
++        <name>android.hardware.radio.sim</name>
++        <fqname>IRadioSim/slot1</fqname>
++        <version>4</version>
++    </hal>
++</manifest>
+diff --git a/radio/service.cpp b/radio/service.cpp
+new file mode 100644
+index 0000000..21671b1
+--- /dev/null
++++ b/radio/service.cpp
+@@ -0,0 +1,89 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#include "BlancRadioHals.h"
++#include "ModemBridge.h"
++
++#include <android-base/logging.h>
++#include <android/binder_manager.h>
++#include <android/binder_process.h>
++
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace android::hardware::radio::blanc {
++
++using namespace std::string_literals;
++
++static std::vector<std::shared_ptr<ndk::ICInterface>> gPublishedHals;
++
++static void publishRadioConfig(const std::shared_ptr<ModemBridge>& bridge) {
++    const auto instance = BlancRadioConfig::descriptor + "/default"s;
++    LOG(INFO) << "Publishing " << instance;
++    auto aidlHal = ndk::SharedRefBase::make<BlancRadioConfig>(bridge);
++    gPublishedHals.push_back(aidlHal);
++    const auto status = AServiceManager_addService(aidlHal->asBinder().get(), instance.c_str());
++    CHECK_EQ(status, STATUS_OK);
++}
++
++template <typename T>
++static std::shared_ptr<T> publishRadioHal(const std::string& slot,
++                                          std::shared_ptr<minimal::SlotContext> context,
++                                          const std::shared_ptr<ModemBridge>& bridge) {
++    const auto instance = T::descriptor + "/"s + slot;
++    if (!AServiceManager_isDeclared(instance.c_str())) {
++        LOG(WARNING) << instance << " is not declared in VINTF";
++        return nullptr;
++    }
++    LOG(INFO) << "Publishing " << instance;
++    auto aidlHal = ndk::SharedRefBase::make<T>(context, bridge);
++    gPublishedHals.push_back(aidlHal);
++    context->addHal(aidlHal);
++    const auto status = AServiceManager_addService(aidlHal->asBinder().get(), instance.c_str());
++    CHECK_EQ(status, STATUS_OK);
++    return aidlHal;
++}
++
++void runService() {
++    base::InitLogging(nullptr, base::LogdLogger(base::RADIO));
++    base::SetDefaultTag("blanc-radio");
++    base::SetMinimumLogSeverity(base::INFO);
++    LOG(INFO) << "Blanc Radio AIDL HAL service starting...";
++
++    ABinderProcess_setThreadPoolMaxThreadCount(4);
++    ABinderProcess_startThreadPool();
++
++    auto bridge = std::make_shared<ModemBridge>();
++    auto slot1Context = std::make_shared<minimal::SlotContext>(1);
++
++    publishRadioConfig(bridge);
++    publishRadioHal<BlancRadioData>("slot1", slot1Context, bridge);
++    publishRadioHal<BlancRadioModem>("slot1", slot1Context, bridge);
++    auto netHal = publishRadioHal<BlancRadioNetwork>("slot1", slot1Context, bridge);
++    auto simHal = publishRadioHal<BlancRadioSim>("slot1", slot1Context, bridge);
++
++    bridge->start([netHal, simHal](const ModemSnapshot& snap) {
++        if (simHal) simHal->onModemChanged(snap);
++        if (netHal) netHal->onModemChanged(snap);
++    });
++
++    slot1Context->setConnected();
++    LOG(INFO) << "Blanc Radio AIDL HAL service is operational";
++    ABinderProcess_joinThreadPool();
++    bridge->stop();
++}
++
++}  // namespace android::hardware::radio::blanc
++
++int main() {
++    android::hardware::radio::blanc::runService();
++    return EXIT_FAILURE;
++}

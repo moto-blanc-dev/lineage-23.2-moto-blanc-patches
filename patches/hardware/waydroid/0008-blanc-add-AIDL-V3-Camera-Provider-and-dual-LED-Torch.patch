@@ -1,0 +1,4607 @@
+From 24a32daa7210057f13be65271e54796ca4ac3d70 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 20:21:28 +0800
+Subject: [PATCH 08/20] blanc: add AIDL V3 Camera Provider and dual-LED Torch
+ HAL over camera.sock
+
+---
+ camera/Android.bp                   |   50 +
+ camera/BlancCameraDevice.cpp        |  736 ++++++++++++
+ camera/BlancCameraDevice.h          |  125 ++
+ camera/BlancCameraDeviceSession.cpp | 1693 +++++++++++++++++++++++++++
+ camera/BlancCameraDeviceSession.h   |  220 ++++
+ camera/BlancCameraProvider.cpp      |  471 ++++++++
+ camera/BlancCameraProvider.h        |  117 ++
+ camera/BridgeCameraClient.cpp       |  903 ++++++++++++++
+ camera/BridgeCameraClient.h         |  125 ++
+ camera/camera-blanc.rc              |    8 +
+ camera/camera-blanc.xml             |   10 +
+ camera/service.cpp                  |   44 +
+ 12 files changed, 4502 insertions(+)
+ create mode 100644 camera/Android.bp
+ create mode 100644 camera/BlancCameraDevice.cpp
+ create mode 100644 camera/BlancCameraDevice.h
+ create mode 100644 camera/BlancCameraDeviceSession.cpp
+ create mode 100644 camera/BlancCameraDeviceSession.h
+ create mode 100644 camera/BlancCameraProvider.cpp
+ create mode 100644 camera/BlancCameraProvider.h
+ create mode 100644 camera/BridgeCameraClient.cpp
+ create mode 100644 camera/BridgeCameraClient.h
+ create mode 100644 camera/camera-blanc.rc
+ create mode 100644 camera/camera-blanc.xml
+ create mode 100644 camera/service.cpp
+
+diff --git a/camera/Android.bp b/camera/Android.bp
+new file mode 100644
+index 0000000..4f8011c
+--- /dev/null
++++ b/camera/Android.bp
+@@ -0,0 +1,50 @@
++// Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++// SPDX-License-Identifier: Apache-2.0
++
++cc_binary {
++    name: "android.hardware.camera.provider-service.blanc",
++    relative_install_path: "hw",
++    init_rc: ["camera-blanc.rc"],
++    vintf_fragments: ["camera-blanc.xml"],
++    vendor: true,
++    compile_multilib: "first",
++    cflags: [
++        "-Wall",
++        "-Wextra",
++        "-Werror",
++        // Required for AOSP system/libfmq/include/fmq/MessageQueueBase.h:274 MemRegion
++        "-Wno-deprecated-copy",
++    ],
++    srcs: [
++        "BridgeCameraClient.cpp",
++        "BlancCameraDeviceSession.cpp",
++        "BlancCameraDevice.cpp",
++        "BlancCameraProvider.cpp",
++        "service.cpp",
++    ],
++    shared_libs: [
++        "libbase",
++        "libbinder_ndk",
++        "libcamera_metadata",
++        "libcutils",
++        "libexif",
++        "libfmq",
++        "libgralloctypes",
++        "libhardware",
++        "libjpeg",
++        "liblog",
++        "libsync",
++        "libui",
++        "libutils",
++    ],
++    static_libs: [
++        "android.hardware.camera.common-V1-ndk",
++        "android.hardware.camera.common-helper",
++        "android.hardware.camera.device-V3-ndk",
++        "android.hardware.camera.provider-V3-ndk",
++        "android.hardware.common-V2-ndk",
++        "android.hardware.common.fmq-V1-ndk",
++        "libaidlcommonsupport",
++        "libyuv_static",
++    ],
++}
+diff --git a/camera/BlancCameraDevice.cpp b/camera/BlancCameraDevice.cpp
+new file mode 100644
+index 0000000..f21cc4a
+--- /dev/null
++++ b/camera/BlancCameraDevice.cpp
+@@ -0,0 +1,736 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "blanc-camera-device"
++
++#include "BlancCameraDevice.h"
++#include "BlancCameraDeviceSession.h"
++#include "BlancCameraProvider.h"
++
++#include <aidl/android/hardware/camera/device/StreamConfigurationMode.h>
++#include <aidl/android/hardware/camera/device/StreamRotation.h>
++#include <aidl/android/hardware/camera/device/StreamType.h>
++#include <aidl/android/hardware/graphics/common/Dataspace.h>
++#include <aidl/android/hardware/graphics/common/PixelFormat.h>
++#include <log/log.h>
++#include <system/camera_metadata.h>
++#include <system/graphics.h>
++
++#include <algorithm>
++#include <cstdio>
++
++namespace aidl::android::hardware::camera::blanc {
++
++using ::aidl::android::hardware::camera::common::CameraResourceCost;
++using ::aidl::android::hardware::camera::common::Status;
++using ::aidl::android::hardware::camera::device::CameraMetadata;
++using ::aidl::android::hardware::camera::device::ICameraDeviceCallback;
++using ::aidl::android::hardware::camera::device::ICameraDeviceSession;
++using ::aidl::android::hardware::camera::device::ICameraInjectionSession;
++using ::aidl::android::hardware::camera::device::RequestTemplate;
++using ::aidl::android::hardware::camera::device::StreamConfiguration;
++using ::aidl::android::hardware::camera::device::StreamConfigurationMode;
++using ::aidl::android::hardware::camera::device::StreamRotation;
++using ::aidl::android::hardware::camera::device::StreamType;
++using ::aidl::android::hardware::graphics::common::Dataspace;
++using ::aidl::android::hardware::graphics::common::PixelFormat;
++using ::ndk::ScopedAStatus;
++using HelperMetadata = ::android::hardware::camera::common::helper::CameraMetadata;
++
++namespace {
++
++constexpr int32_t kMaxProcessedStreams = 3;
++constexpr int32_t kMaxStallStreams = 1;
++constexpr int64_t kMinFrameDurationNs = 33'333'333LL;   // 30 fps
++constexpr int64_t kMaxFrameDurationNs = 100'000'000LL;  // 10 fps
++constexpr int64_t kJpegStallDurationNs = 300'000'000LL; // 300 ms
++
++ScopedAStatus fromStatus(Status status) {
++    if (status == Status::OK) {
++        return ScopedAStatus::ok();
++    }
++    return ScopedAStatus::fromServiceSpecificError(static_cast<int32_t>(status));
++}
++
++void helperToAidlMetadata(const HelperMetadata& src, CameraMetadata* dst) {
++    dst->metadata.clear();
++    const camera_metadata_t* raw = src.getAndLock();
++    if (raw != nullptr) {
++        const size_t size = get_camera_metadata_size(raw);
++        const auto* begin = reinterpret_cast<const uint8_t*>(raw);
++        dst->metadata.assign(begin, begin + size);
++        src.unlock(raw);
++    }
++}
++
++}  // namespace
++
++const std::vector<Resolution>& BlancCameraDevice::supportedResolutions() {
++    static const std::vector<Resolution> kResolutions = {
++            {1920, 1080},
++            {1600, 1200},
++            {1440, 1080},
++            {1280, 960},
++            {1280, 720},
++            {800, 600},
++            {640, 480},
++            {352, 288},
++            {320, 240},
++    };
++    return kResolutions;
++}
++
++Status BlancCameraDevice::validateStreamConfiguration(const StreamConfiguration& config) {
++    if (config.multiResolutionInputImage) {
++        return Status::OPERATION_NOT_SUPPORTED;
++    }
++    if (config.operationMode != StreamConfigurationMode::NORMAL_MODE) {
++        return Status::ILLEGAL_ARGUMENT;
++    }
++    if (config.streams.empty()) {
++        return Status::ILLEGAL_ARGUMENT;
++    }
++
++    int32_t numProcessed = 0;
++    int32_t numStall = 0;
++    for (const auto& s : config.streams) {
++        if (s.streamType != StreamType::OUTPUT) {
++            return Status::ILLEGAL_ARGUMENT;
++        }
++        if (s.width <= 0 || s.height <= 0 || (s.width & 1) != 0 || (s.height & 1) != 0) {
++            return Status::ILLEGAL_ARGUMENT;
++        }
++        if (s.width > kActiveArrayWidth || s.height > kActiveArrayHeight) {
++            return Status::ILLEGAL_ARGUMENT;
++        }
++        if (s.rotation != StreamRotation::ROTATION_0) {
++            return Status::ILLEGAL_ARGUMENT;
++        }
++
++        switch (s.format) {
++            case PixelFormat::IMPLEMENTATION_DEFINED:
++            case PixelFormat::YCBCR_420_888:
++            case PixelFormat::RGBA_8888:
++            case PixelFormat::YV12:
++                ++numProcessed;
++                break;
++            case PixelFormat::BLOB:
++                if (s.dataSpace != Dataspace::JFIF && s.dataSpace != Dataspace::UNKNOWN &&
++                    s.dataSpace != Dataspace::SRGB) {
++                    return Status::ILLEGAL_ARGUMENT;
++                }
++                ++numStall;
++                break;
++            default:
++                return Status::ILLEGAL_ARGUMENT;
++        }
++    }
++
++    if (numProcessed > kMaxProcessedStreams || numStall > kMaxStallStreams) {
++        return Status::ILLEGAL_ARGUMENT;
++    }
++    if (numProcessed + numStall == 0) {
++        return Status::ILLEGAL_ARGUMENT;
++    }
++    return Status::OK;
++}
++
++BlancCameraDevice::BlancCameraDevice(std::weak_ptr<BlancCameraProvider> provider,
++                                     const std::string& deviceName,
++                                     const std::string& cameraId,
++                                     const BridgeCameraInfo& bridgeInfo,
++                                     bool hasFlash)
++    : mProvider(std::move(provider)),
++      mDeviceName(deviceName),
++      mCameraId(cameraId),
++      mBridgeInfo(bridgeInfo),
++      mHasFlash(hasFlash) {
++    buildStaticCharacteristics();
++    buildDefaultRequestTemplates();
++}
++
++BlancCameraDevice::~BlancCameraDevice() = default;
++
++void BlancCameraDevice::buildStaticCharacteristics() {
++    HelperMetadata md;
++    std::vector<int32_t> characteristicKeys;
++
++    auto updateU8 = [&](uint32_t tag, const std::vector<uint8_t>& vals) {
++        if (md.update(tag, vals.data(), vals.size()) == ::android::OK) {
++            characteristicKeys.push_back(static_cast<int32_t>(tag));
++        }
++    };
++    auto updateI32 = [&](uint32_t tag, const std::vector<int32_t>& vals) {
++        if (md.update(tag, vals.data(), vals.size()) == ::android::OK) {
++            characteristicKeys.push_back(static_cast<int32_t>(tag));
++        }
++    };
++    auto updateI64 = [&](uint32_t tag, const std::vector<int64_t>& vals) {
++        if (md.update(tag, vals.data(), vals.size()) == ::android::OK) {
++            characteristicKeys.push_back(static_cast<int32_t>(tag));
++        }
++    };
++    auto updateFloat = [&](uint32_t tag, const std::vector<float>& vals) {
++        if (md.update(tag, vals.data(), vals.size()) == ::android::OK) {
++            characteristicKeys.push_back(static_cast<int32_t>(tag));
++        }
++    };
++    auto updateRational = [&](uint32_t tag, const std::vector<camera_metadata_rational_t>& vals) {
++        if (md.update(tag, vals.data(), vals.size()) == ::android::OK) {
++            characteristicKeys.push_back(static_cast<int32_t>(tag));
++        }
++    };
++
++    // Hardware level: LIMITED (standard internal Camera2 + Camera1 compatibility).
++    updateU8(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL,
++             {ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED});
++
++    // Color correction
++    updateU8(ANDROID_COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES,
++             {ANDROID_COLOR_CORRECTION_ABERRATION_MODE_OFF});
++
++    // Control (AE / AWB / AF)
++    updateU8(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES,
++             {ANDROID_CONTROL_AE_ANTIBANDING_MODE_OFF,
++              ANDROID_CONTROL_AE_ANTIBANDING_MODE_50HZ,
++              ANDROID_CONTROL_AE_ANTIBANDING_MODE_60HZ,
++              ANDROID_CONTROL_AE_ANTIBANDING_MODE_AUTO});
++
++    if (mHasFlash) {
++        updateU8(ANDROID_CONTROL_AE_AVAILABLE_MODES,
++                 {ANDROID_CONTROL_AE_MODE_OFF,
++                  ANDROID_CONTROL_AE_MODE_ON,
++                  ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH,
++                  ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH});
++    } else {
++        updateU8(ANDROID_CONTROL_AE_AVAILABLE_MODES,
++                 {ANDROID_CONTROL_AE_MODE_OFF, ANDROID_CONTROL_AE_MODE_ON});
++    }
++
++    updateI32(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, {15, 15, 15, 30, 30, 30});
++    updateI32(ANDROID_CONTROL_AE_COMPENSATION_RANGE, {0, 0});
++    updateRational(ANDROID_CONTROL_AE_COMPENSATION_STEP, {{0, 1}});
++    updateU8(ANDROID_CONTROL_AE_LOCK_AVAILABLE, {ANDROID_CONTROL_AE_LOCK_AVAILABLE_FALSE});
++
++    updateU8(ANDROID_CONTROL_AF_AVAILABLE_MODES,
++             {ANDROID_CONTROL_AF_MODE_OFF,
++              ANDROID_CONTROL_AF_MODE_AUTO,
++              ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE,
++              ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO});
++
++    updateU8(ANDROID_CONTROL_AVAILABLE_EFFECTS, {ANDROID_CONTROL_EFFECT_MODE_OFF});
++    updateU8(ANDROID_CONTROL_AVAILABLE_MODES,
++             {ANDROID_CONTROL_MODE_OFF, ANDROID_CONTROL_MODE_AUTO});
++    updateU8(ANDROID_CONTROL_AVAILABLE_SCENE_MODES, {ANDROID_CONTROL_SCENE_MODE_DISABLED});
++    updateU8(ANDROID_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
++             {ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF});
++    updateU8(ANDROID_CONTROL_AWB_AVAILABLE_MODES,
++             {ANDROID_CONTROL_AWB_MODE_OFF, ANDROID_CONTROL_AWB_MODE_AUTO});
++    updateU8(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, {ANDROID_CONTROL_AWB_LOCK_AVAILABLE_FALSE});
++    updateI32(ANDROID_CONTROL_MAX_REGIONS, {0, 0, 0});
++    updateFloat(ANDROID_CONTROL_ZOOM_RATIO_RANGE, {1.0f, 1.0f});
++
++    // Distortion / Edge / HotPixel / NoiseReduction / Shading
++    updateU8(ANDROID_DISTORTION_CORRECTION_AVAILABLE_MODES,
++             {ANDROID_DISTORTION_CORRECTION_MODE_OFF});
++    updateU8(ANDROID_EDGE_AVAILABLE_EDGE_MODES, {ANDROID_EDGE_MODE_OFF});
++    updateU8(ANDROID_HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES, {ANDROID_HOT_PIXEL_MODE_OFF});
++    updateU8(ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
++             {ANDROID_NOISE_REDUCTION_MODE_OFF});
++    updateU8(ANDROID_SHADING_AVAILABLE_MODES, {ANDROID_SHADING_MODE_OFF});
++
++    // Flash / Torch
++    updateU8(ANDROID_FLASH_INFO_AVAILABLE,
++             {static_cast<uint8_t>(mHasFlash ? ANDROID_FLASH_INFO_AVAILABLE_TRUE
++                                             : ANDROID_FLASH_INFO_AVAILABLE_FALSE)});
++    if (mHasFlash) {
++        updateI32(ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL,
++                  {BlancCameraProvider::kTorchMaxStrengthLevel});
++        updateI32(ANDROID_FLASH_INFO_STRENGTH_DEFAULT_LEVEL,
++                  {BlancCameraProvider::kTorchDefaultStrengthLevel});
++    }
++
++    // JPEG
++    updateI32(ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES, {0, 0, 176, 144, 240, 180, 320, 240});
++    updateI32(ANDROID_JPEG_MAX_SIZE, {kMaxJpegBufferSize});
++
++    // Lens
++    uint8_t facing = ANDROID_LENS_FACING_BACK;
++    if (mBridgeInfo.facing == "front") {
++        facing = ANDROID_LENS_FACING_FRONT;
++    } else if (mBridgeInfo.facing == "external") {
++        facing = ANDROID_LENS_FACING_EXTERNAL;
++    }
++    updateU8(ANDROID_LENS_FACING, {facing});
++    updateFloat(ANDROID_LENS_INFO_AVAILABLE_APERTURES, {facing == ANDROID_LENS_FACING_FRONT ? 2.2f : 1.8f});
++    updateFloat(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
++                {facing == ANDROID_LENS_FACING_FRONT ? 2.8f : 4.2f});
++    updateU8(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
++             {ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF});
++    updateFloat(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, {0.5f});
++    updateFloat(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, {0.0f});
++    updateU8(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION,
++             {ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED});
++
++    // Request capabilities
++    updateU8(ANDROID_REQUEST_AVAILABLE_CAPABILITIES,
++             {ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE});
++    updateI32(ANDROID_REQUEST_MAX_NUM_INPUT_STREAMS, {0});
++    updateI32(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS, {0, kMaxProcessedStreams, kMaxStallStreams});
++    updateI32(ANDROID_REQUEST_PARTIAL_RESULT_COUNT, {1});
++    updateU8(ANDROID_REQUEST_PIPELINE_MAX_DEPTH, {4});
++
++    // Scaler & Stream configurations
++    updateFloat(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, {1.0f});
++    updateU8(ANDROID_SCALER_CROPPING_TYPE, {ANDROID_SCALER_CROPPING_TYPE_CENTER_ONLY});
++
++    const std::vector<int32_t> kHalFormats = {
++            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED,
++            HAL_PIXEL_FORMAT_YCbCr_420_888,
++            HAL_PIXEL_FORMAT_RGBA_8888,
++            HAL_PIXEL_FORMAT_BLOB,
++    };
++    std::vector<int32_t> streamConfigs;
++    std::vector<int64_t> minFrameDurations;
++    std::vector<int64_t> stallDurations;
++    for (const auto& res : supportedResolutions()) {
++        for (int32_t fmt : kHalFormats) {
++            streamConfigs.push_back(fmt);
++            streamConfigs.push_back(res.width);
++            streamConfigs.push_back(res.height);
++            streamConfigs.push_back(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT);
++
++            minFrameDurations.push_back(fmt);
++            minFrameDurations.push_back(res.width);
++            minFrameDurations.push_back(res.height);
++            minFrameDurations.push_back(kMinFrameDurationNs);
++
++            stallDurations.push_back(fmt);
++            stallDurations.push_back(res.width);
++            stallDurations.push_back(res.height);
++            stallDurations.push_back(fmt == HAL_PIXEL_FORMAT_BLOB ? kJpegStallDurationNs : 0LL);
++        }
++    }
++    updateI32(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, streamConfigs);
++    updateI64(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, minFrameDurations);
++    updateI64(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS, stallDurations);
++
++    // Sensor
++    updateI32(ANDROID_SENSOR_AVAILABLE_TEST_PATTERN_MODES, {ANDROID_SENSOR_TEST_PATTERN_MODE_OFF});
++    updateI32(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE,
++              {0, 0, kActiveArrayWidth, kActiveArrayHeight});
++    updateI32(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE,
++              {0, 0, kActiveArrayWidth, kActiveArrayHeight});
++    updateI32(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, {kActiveArrayWidth, kActiveArrayHeight});
++    updateFloat(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, {4.8f, 3.6f});
++    updateI64(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, {kMaxFrameDurationNs});
++    updateU8(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE,
++             {ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME});
++    updateU8(ANDROID_SENSOR_READOUT_TIMESTAMP, {ANDROID_SENSOR_READOUT_TIMESTAMP_NOT_SUPPORTED});
++    updateI32(ANDROID_SENSOR_ORIENTATION, {mBridgeInfo.rotation});
++
++    // Statistics & Sync
++    updateU8(ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES,
++             {ANDROID_STATISTICS_FACE_DETECT_MODE_OFF});
++    updateI32(ANDROID_STATISTICS_INFO_MAX_FACE_COUNT, {0});
++    updateU8(ANDROID_STATISTICS_INFO_AVAILABLE_HOT_PIXEL_MAP_MODES,
++             {ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE_OFF});
++    updateU8(ANDROID_STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES,
++             {ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF});
++    updateI32(ANDROID_SYNC_MAX_LATENCY, {ANDROID_SYNC_MAX_LATENCY_UNKNOWN});
++
++    // Advertise request / result / characteristics keys
++    const std::vector<int32_t> requestKeys = {
++            ANDROID_COLOR_CORRECTION_ABERRATION_MODE,
++            ANDROID_CONTROL_AE_ANTIBANDING_MODE,
++            ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
++            ANDROID_CONTROL_AE_LOCK,
++            ANDROID_CONTROL_AE_MODE,
++            ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
++            ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
++            ANDROID_CONTROL_AF_MODE,
++            ANDROID_CONTROL_AF_TRIGGER,
++            ANDROID_CONTROL_AWB_LOCK,
++            ANDROID_CONTROL_AWB_MODE,
++            ANDROID_CONTROL_CAPTURE_INTENT,
++            ANDROID_CONTROL_EFFECT_MODE,
++            ANDROID_CONTROL_MODE,
++            ANDROID_CONTROL_SCENE_MODE,
++            ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
++            ANDROID_CONTROL_ZOOM_RATIO,
++            ANDROID_DISTORTION_CORRECTION_MODE,
++            ANDROID_EDGE_MODE,
++            ANDROID_FLASH_MODE,
++            ANDROID_HOT_PIXEL_MODE,
++            ANDROID_JPEG_ORIENTATION,
++            ANDROID_JPEG_QUALITY,
++            ANDROID_JPEG_THUMBNAIL_QUALITY,
++            ANDROID_JPEG_THUMBNAIL_SIZE,
++            ANDROID_LENS_APERTURE,
++            ANDROID_LENS_FOCAL_LENGTH,
++            ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
++            ANDROID_NOISE_REDUCTION_MODE,
++            ANDROID_SCALER_CROP_REGION,
++            ANDROID_SENSOR_TEST_PATTERN_MODE,
++            ANDROID_SHADING_MODE,
++            ANDROID_STATISTICS_FACE_DETECT_MODE,
++            ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE,
++    };
++    updateI32(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, requestKeys);
++
++    std::vector<int32_t> resultKeys = requestKeys;
++    const std::vector<int32_t> extraResultKeys = {
++            ANDROID_CONTROL_AE_STATE,
++            ANDROID_CONTROL_AF_STATE,
++            ANDROID_CONTROL_AWB_STATE,
++            ANDROID_FLASH_STATE,
++            ANDROID_LENS_STATE,
++            ANDROID_REQUEST_PIPELINE_DEPTH,
++            ANDROID_SENSOR_TIMESTAMP,
++            ANDROID_STATISTICS_LENS_SHADING_MAP_MODE,
++            ANDROID_STATISTICS_SCENE_FLICKER,
++    };
++    resultKeys.insert(resultKeys.end(), extraResultKeys.begin(), extraResultKeys.end());
++    updateI32(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, resultKeys);
++
++    std::sort(characteristicKeys.begin(), characteristicKeys.end());
++    md.update(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, characteristicKeys.data(),
++              characteristicKeys.size());
++    md.sort();
++
++    mCharacteristics = std::move(md);
++}
++
++CameraMetadata BlancCameraDevice::makeDefaultRequest(RequestTemplate type) const {
++    HelperMetadata md;
++
++    const uint8_t u8Off = 0;
++    const uint8_t aberration = ANDROID_COLOR_CORRECTION_ABERRATION_MODE_OFF;
++    md.update(ANDROID_COLOR_CORRECTION_ABERRATION_MODE, &aberration, 1);
++
++    const uint8_t antibanding = ANDROID_CONTROL_AE_ANTIBANDING_MODE_AUTO;
++    md.update(ANDROID_CONTROL_AE_ANTIBANDING_MODE, &antibanding, 1);
++
++    const int32_t aeComp = 0;
++    md.update(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &aeComp, 1);
++
++    const uint8_t aeLock = ANDROID_CONTROL_AE_LOCK_OFF;
++    md.update(ANDROID_CONTROL_AE_LOCK, &aeLock, 1);
++
++    const uint8_t aeMode = (type == RequestTemplate::MANUAL) ? ANDROID_CONTROL_AE_MODE_OFF
++                                                             : ANDROID_CONTROL_AE_MODE_ON;
++    md.update(ANDROID_CONTROL_AE_MODE, &aeMode, 1);
++
++    const uint8_t aePrecap = ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
++    md.update(ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, &aePrecap, 1);
++
++    const int32_t fpsRange[2] = {
++            (type == RequestTemplate::VIDEO_RECORD || type == RequestTemplate::VIDEO_SNAPSHOT) ? 30
++                                                                                               : 15,
++            30,
++    };
++    md.update(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, fpsRange, 2);
++
++    uint8_t afMode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
++    switch (type) {
++        case RequestTemplate::VIDEO_RECORD:
++        case RequestTemplate::VIDEO_SNAPSHOT:
++            afMode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
++            break;
++        case RequestTemplate::MANUAL:
++            afMode = ANDROID_CONTROL_AF_MODE_OFF;
++            break;
++        default:
++            afMode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
++            break;
++    }
++    md.update(ANDROID_CONTROL_AF_MODE, &afMode, 1);
++
++    const uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
++    md.update(ANDROID_CONTROL_AF_TRIGGER, &afTrigger, 1);
++
++    const uint8_t awbLock = ANDROID_CONTROL_AWB_LOCK_OFF;
++    md.update(ANDROID_CONTROL_AWB_LOCK, &awbLock, 1);
++
++    const uint8_t awbMode = (type == RequestTemplate::MANUAL) ? ANDROID_CONTROL_AWB_MODE_OFF
++                                                              : ANDROID_CONTROL_AWB_MODE_AUTO;
++    md.update(ANDROID_CONTROL_AWB_MODE, &awbMode, 1);
++
++    uint8_t intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
++    switch (type) {
++        case RequestTemplate::PREVIEW:
++            intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
++            break;
++        case RequestTemplate::STILL_CAPTURE:
++            intent = ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE;
++            break;
++        case RequestTemplate::VIDEO_RECORD:
++            intent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD;
++            break;
++        case RequestTemplate::VIDEO_SNAPSHOT:
++            intent = ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT;
++            break;
++        case RequestTemplate::ZERO_SHUTTER_LAG:
++            intent = ANDROID_CONTROL_CAPTURE_INTENT_ZERO_SHUTTER_LAG;
++            break;
++        case RequestTemplate::MANUAL:
++            intent = ANDROID_CONTROL_CAPTURE_INTENT_MANUAL;
++            break;
++        default:
++            intent = ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW;
++            break;
++    }
++    md.update(ANDROID_CONTROL_CAPTURE_INTENT, &intent, 1);
++
++    const uint8_t effect = ANDROID_CONTROL_EFFECT_MODE_OFF;
++    md.update(ANDROID_CONTROL_EFFECT_MODE, &effect, 1);
++
++    const uint8_t controlMode = (type == RequestTemplate::MANUAL) ? ANDROID_CONTROL_MODE_OFF
++                                                                  : ANDROID_CONTROL_MODE_AUTO;
++    md.update(ANDROID_CONTROL_MODE, &controlMode, 1);
++
++    const uint8_t scene = ANDROID_CONTROL_SCENE_MODE_DISABLED;
++    md.update(ANDROID_CONTROL_SCENE_MODE, &scene, 1);
++
++    const uint8_t stab = ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
++    md.update(ANDROID_CONTROL_VIDEO_STABILIZATION_MODE, &stab, 1);
++
++    const float zoom = 1.0f;
++    md.update(ANDROID_CONTROL_ZOOM_RATIO, &zoom, 1);
++
++    md.update(ANDROID_DISTORTION_CORRECTION_MODE, &u8Off, 1);
++    md.update(ANDROID_EDGE_MODE, &u8Off, 1);
++
++    const uint8_t flashMode = ANDROID_FLASH_MODE_OFF;
++    md.update(ANDROID_FLASH_MODE, &flashMode, 1);
++
++    md.update(ANDROID_HOT_PIXEL_MODE, &u8Off, 1);
++
++    const int32_t jpegOrientation = 0;
++    md.update(ANDROID_JPEG_ORIENTATION, &jpegOrientation, 1);
++    const uint8_t jpegQuality = 90;
++    md.update(ANDROID_JPEG_QUALITY, &jpegQuality, 1);
++    md.update(ANDROID_JPEG_THUMBNAIL_QUALITY, &jpegQuality, 1);
++    const int32_t thumbSize[2] = {240, 180};
++    md.update(ANDROID_JPEG_THUMBNAIL_SIZE, thumbSize, 2);
++
++    const float aperture = (mBridgeInfo.facing == "front") ? 2.2f : 1.8f;
++    md.update(ANDROID_LENS_APERTURE, &aperture, 1);
++    const float focalLen = (mBridgeInfo.facing == "front") ? 2.8f : 4.2f;
++    md.update(ANDROID_LENS_FOCAL_LENGTH, &focalLen, 1);
++
++    const uint8_t ois = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
++    md.update(ANDROID_LENS_OPTICAL_STABILIZATION_MODE, &ois, 1);
++
++    const uint8_t nr = ANDROID_NOISE_REDUCTION_MODE_OFF;
++    md.update(ANDROID_NOISE_REDUCTION_MODE, &nr, 1);
++
++    const int32_t cropRegion[4] = {0, 0, kActiveArrayWidth, kActiveArrayHeight};
++    md.update(ANDROID_SCALER_CROP_REGION, cropRegion, 4);
++
++    const int32_t testPattern = ANDROID_SENSOR_TEST_PATTERN_MODE_OFF;
++    md.update(ANDROID_SENSOR_TEST_PATTERN_MODE, &testPattern, 1);
++
++    md.update(ANDROID_SHADING_MODE, &u8Off, 1);
++    md.update(ANDROID_STATISTICS_FACE_DETECT_MODE, &u8Off, 1);
++    md.update(ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE, &u8Off, 1);
++    md.sort();
++
++    CameraMetadata out;
++    helperToAidlMetadata(md, &out);
++    return out;
++}
++
++void BlancCameraDevice::buildDefaultRequestTemplates() {
++    const RequestTemplate kTemplates[] = {
++            RequestTemplate::PREVIEW,
++            RequestTemplate::STILL_CAPTURE,
++            RequestTemplate::VIDEO_RECORD,
++            RequestTemplate::VIDEO_SNAPSHOT,
++            RequestTemplate::ZERO_SHUTTER_LAG,
++            RequestTemplate::MANUAL,
++    };
++    for (RequestTemplate tpl : kTemplates) {
++        mDefaultRequests.emplace(tpl, makeDefaultRequest(tpl));
++    }
++}
++
++ScopedAStatus BlancCameraDevice::getCameraCharacteristics(CameraMetadata* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    helperToAidlMetadata(mCharacteristics, _aidl_return);
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDevice::getPhysicalCameraCharacteristics(
++        const std::string& /*in_physicalCameraId*/, CameraMetadata* _aidl_return) {
++    if (_aidl_return != nullptr) {
++        _aidl_return->metadata.clear();
++    }
++    return fromStatus(Status::ILLEGAL_ARGUMENT);
++}
++
++ScopedAStatus BlancCameraDevice::getResourceCost(CameraResourceCost* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    _aidl_return->resourceCost = 100;
++    _aidl_return->conflictingDevices.clear();
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDevice::isStreamCombinationSupported(
++        const StreamConfiguration& in_streams, bool* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    *_aidl_return = (validateStreamConfiguration(in_streams) == Status::OK);
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDevice::isStreamCombinationWithSettingsSupported(
++        const StreamConfiguration& in_streams, bool* _aidl_return) {
++    return isStreamCombinationSupported(in_streams, _aidl_return);
++}
++
++ScopedAStatus BlancCameraDevice::getSessionCharacteristics(
++        const StreamConfiguration& in_sessionConfig, CameraMetadata* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    if (validateStreamConfiguration(in_sessionConfig) != Status::OK) {
++        _aidl_return->metadata.clear();
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++
++    HelperMetadata md;
++    const float zoomRange[2] = {1.0f, 1.0f};
++    const float maxZoom = 1.0f;
++    md.update(ANDROID_CONTROL_ZOOM_RATIO_RANGE, zoomRange, 2);
++    md.update(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, &maxZoom, 1);
++    md.sort();
++    helperToAidlMetadata(md, _aidl_return);
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDevice::constructDefaultRequestSettings(
++        RequestTemplate in_type, CameraMetadata* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    auto it = mDefaultRequests.find(in_type);
++    if (it == mDefaultRequests.end()) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    *_aidl_return = it->second;
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDevice::open(
++        const std::shared_ptr<ICameraDeviceCallback>& in_callback,
++        std::shared_ptr<ICameraDeviceSession>* _aidl_return) {
++    if (in_callback == nullptr || _aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    *_aidl_return = nullptr;
++
++    std::shared_ptr<BlancCameraDeviceSession> session;
++    {
++        std::lock_guard<std::mutex> lk(mSessionLock);
++        auto existing = mActiveSession.lock();
++        if (existing != nullptr && !existing->isClosed()) {
++            ALOGW("open(%s): camera already in use", mDeviceName.c_str());
++            return fromStatus(Status::CAMERA_IN_USE);
++        }
++
++        session = ndk::SharedRefBase::make<BlancCameraDeviceSession>(
++                ref<BlancCameraDevice>(), in_callback);
++        if (session == nullptr || session->isInitFailed()) {
++            ALOGE("open(%s): failed to initialize session", mDeviceName.c_str());
++            return fromStatus(Status::INTERNAL_ERROR);
++        }
++        mActiveSession = session;
++    }
++
++    if (auto provider = mProvider.lock()) {
++        provider->onDeviceOpened(mDeviceName, mHasFlash);
++    }
++
++    ALOGI("Opened camera %s (pw='%s')", mDeviceName.c_str(), mBridgeInfo.id.c_str());
++    *_aidl_return = std::move(session);
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDevice::openInjectionSession(
++        const std::shared_ptr<ICameraDeviceCallback>& /*in_callback*/,
++        std::shared_ptr<ICameraInjectionSession>* _aidl_return) {
++    if (_aidl_return != nullptr) {
++        *_aidl_return = nullptr;
++    }
++    return fromStatus(Status::OPERATION_NOT_SUPPORTED);
++}
++
++ScopedAStatus BlancCameraDevice::setTorchMode(bool in_on) {
++    if (!mHasFlash) {
++        return fromStatus(Status::OPERATION_NOT_SUPPORTED);
++    }
++    auto provider = mProvider.lock();
++    if (!provider) {
++        return fromStatus(Status::INTERNAL_ERROR);
++    }
++    return fromStatus(provider->setTorchMode(mDeviceName, in_on));
++}
++
++ScopedAStatus BlancCameraDevice::turnOnTorchWithStrengthLevel(int32_t in_torchStrength) {
++    if (!mHasFlash) {
++        return fromStatus(Status::OPERATION_NOT_SUPPORTED);
++    }
++    auto provider = mProvider.lock();
++    if (!provider) {
++        return fromStatus(Status::INTERNAL_ERROR);
++    }
++    return fromStatus(provider->turnOnTorchWithStrengthLevel(mDeviceName, in_torchStrength));
++}
++
++ScopedAStatus BlancCameraDevice::getTorchStrengthLevel(int32_t* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    if (!mHasFlash) {
++        return fromStatus(Status::OPERATION_NOT_SUPPORTED);
++    }
++    auto provider = mProvider.lock();
++    if (!provider) {
++        return fromStatus(Status::INTERNAL_ERROR);
++    }
++    return fromStatus(provider->getTorchStrengthLevel(mDeviceName, _aidl_return));
++}
++
++void BlancCameraDevice::onSessionClosed() {
++    {
++        std::lock_guard<std::mutex> lk(mSessionLock);
++        mActiveSession.reset();
++    }
++    if (auto provider = mProvider.lock()) {
++        provider->onDeviceClosed(mDeviceName, mHasFlash);
++    }
++}
++
++binder_status_t BlancCameraDevice::dump(int fd, const char** args, uint32_t numArgs) {
++    std::shared_ptr<BlancCameraDeviceSession> session;
++    {
++        std::lock_guard<std::mutex> lk(mSessionLock);
++        session = mActiveSession.lock();
++    }
++    dprintf(fd, "  Device %s (pw='%s', session=%s)\n", mDeviceName.c_str(),
++            mBridgeInfo.id.c_str(), (session && !session->isClosed()) ? "open" : "closed");
++    if (session && !session->isClosed()) {
++        session->dump(fd, args, numArgs);
++    }
++    return STATUS_OK;
++}
++
++}  // namespace aidl::android::hardware::camera::blanc
+diff --git a/camera/BlancCameraDevice.h b/camera/BlancCameraDevice.h
+new file mode 100644
+index 0000000..b26153b
+--- /dev/null
++++ b/camera/BlancCameraDevice.h
+@@ -0,0 +1,125 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#pragma once
++
++#include "BridgeCameraClient.h"
++
++#include <CameraMetadata.h>
++#include <aidl/android/hardware/camera/common/CameraResourceCost.h>
++#include <aidl/android/hardware/camera/common/Status.h>
++#include <aidl/android/hardware/camera/device/BnCameraDevice.h>
++#include <aidl/android/hardware/camera/device/CameraMetadata.h>
++#include <aidl/android/hardware/camera/device/ICameraDeviceCallback.h>
++#include <aidl/android/hardware/camera/device/ICameraDeviceSession.h>
++#include <aidl/android/hardware/camera/device/ICameraInjectionSession.h>
++#include <aidl/android/hardware/camera/device/RequestTemplate.h>
++#include <aidl/android/hardware/camera/device/StreamConfiguration.h>
++
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace aidl::android::hardware::camera::blanc {
++
++class BlancCameraProvider;
++class BlancCameraDeviceSession;
++
++struct Resolution {
++    int32_t width = 0;
++    int32_t height = 0;
++};
++
++class BlancCameraDevice final
++    : public ::aidl::android::hardware::camera::device::BnCameraDevice {
++  public:
++    static constexpr int32_t kActiveArrayWidth = 1920;
++    static constexpr int32_t kActiveArrayHeight = 1440;
++    static constexpr int32_t kMaxJpegBufferSize = 4 * 1024 * 1024;  // 4 MiB
++
++    BlancCameraDevice(std::weak_ptr<BlancCameraProvider> provider,
++                      const std::string& deviceName,
++                      const std::string& cameraId,
++                      const BridgeCameraInfo& bridgeInfo,
++                      bool hasFlash);
++    ~BlancCameraDevice() override;
++
++    // ICameraDevice V3 interface
++    ::ndk::ScopedAStatus getCameraCharacteristics(
++            ::aidl::android::hardware::camera::device::CameraMetadata* _aidl_return) override;
++    ::ndk::ScopedAStatus getPhysicalCameraCharacteristics(
++            const std::string& in_physicalCameraId,
++            ::aidl::android::hardware::camera::device::CameraMetadata* _aidl_return) override;
++    ::ndk::ScopedAStatus getResourceCost(
++            ::aidl::android::hardware::camera::common::CameraResourceCost* _aidl_return) override;
++    ::ndk::ScopedAStatus isStreamCombinationSupported(
++            const ::aidl::android::hardware::camera::device::StreamConfiguration& in_streams,
++            bool* _aidl_return) override;
++    ::ndk::ScopedAStatus open(
++            const std::shared_ptr<
++                    ::aidl::android::hardware::camera::device::ICameraDeviceCallback>& in_callback,
++            std::shared_ptr<::aidl::android::hardware::camera::device::ICameraDeviceSession>*
++                    _aidl_return) override;
++    ::ndk::ScopedAStatus openInjectionSession(
++            const std::shared_ptr<
++                    ::aidl::android::hardware::camera::device::ICameraDeviceCallback>& in_callback,
++            std::shared_ptr<::aidl::android::hardware::camera::device::ICameraInjectionSession>*
++                    _aidl_return) override;
++    ::ndk::ScopedAStatus setTorchMode(bool in_on) override;
++    ::ndk::ScopedAStatus turnOnTorchWithStrengthLevel(int32_t in_torchStrength) override;
++    ::ndk::ScopedAStatus getTorchStrengthLevel(int32_t* _aidl_return) override;
++    ::ndk::ScopedAStatus constructDefaultRequestSettings(
++            ::aidl::android::hardware::camera::device::RequestTemplate in_type,
++            ::aidl::android::hardware::camera::device::CameraMetadata* _aidl_return) override;
++    ::ndk::ScopedAStatus isStreamCombinationWithSettingsSupported(
++            const ::aidl::android::hardware::camera::device::StreamConfiguration& in_streams,
++            bool* _aidl_return) override;
++    ::ndk::ScopedAStatus getSessionCharacteristics(
++            const ::aidl::android::hardware::camera::device::StreamConfiguration& in_sessionConfig,
++            ::aidl::android::hardware::camera::device::CameraMetadata* _aidl_return) override;
++
++    binder_status_t dump(int fd, const char** args, uint32_t numArgs) override;
++
++    // Helpers used by BlancCameraDeviceSession
++    const std::string& deviceName() const { return mDeviceName; }
++    const std::string& cameraId() const { return mCameraId; }
++    const BridgeCameraInfo& bridgeInfo() const { return mBridgeInfo; }
++    bool hasFlash() const { return mHasFlash; }
++    const ::android::hardware::camera::common::helper::CameraMetadata& characteristics() const {
++        return mCharacteristics;
++    }
++
++    static const std::vector<Resolution>& supportedResolutions();
++    static ::aidl::android::hardware::camera::common::Status validateStreamConfiguration(
++            const ::aidl::android::hardware::camera::device::StreamConfiguration& config);
++
++    void onSessionClosed();
++
++  private:
++    void buildStaticCharacteristics();
++    void buildDefaultRequestTemplates();
++    ::aidl::android::hardware::camera::device::CameraMetadata makeDefaultRequest(
++            ::aidl::android::hardware::camera::device::RequestTemplate type) const;
++
++    std::weak_ptr<BlancCameraProvider> mProvider;
++    const std::string mDeviceName;
++    const std::string mCameraId;
++    const BridgeCameraInfo mBridgeInfo;
++    const bool mHasFlash;
++
++    ::android::hardware::camera::common::helper::CameraMetadata mCharacteristics;
++    std::unordered_map<::aidl::android::hardware::camera::device::RequestTemplate,
++                       ::aidl::android::hardware::camera::device::CameraMetadata>
++            mDefaultRequests;
++
++    std::mutex mSessionLock;
++    std::weak_ptr<BlancCameraDeviceSession> mActiveSession;
++};
++
++}  // namespace aidl::android::hardware::camera::blanc
+diff --git a/camera/BlancCameraDeviceSession.cpp b/camera/BlancCameraDeviceSession.cpp
+new file mode 100644
+index 0000000..0702024
+--- /dev/null
++++ b/camera/BlancCameraDeviceSession.cpp
+@@ -0,0 +1,1693 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "blanc-camera-session"
++
++#include "BlancCameraDeviceSession.h"
++#include "BlancCameraDevice.h"
++
++#include <Exif.h>
++#include <aidl/android/hardware/camera/device/BufferStatus.h>
++#include <aidl/android/hardware/camera/device/CameraBlob.h>
++#include <aidl/android/hardware/camera/device/CameraBlobId.h>
++#include <aidl/android/hardware/camera/device/ErrorCode.h>
++#include <aidl/android/hardware/camera/device/ErrorMsg.h>
++#include <aidl/android/hardware/camera/device/NotifyMsg.h>
++#include <aidl/android/hardware/camera/device/ShutterMsg.h>
++#include <aidlcommonsupport/NativeHandle.h>
++#include <libyuv/convert.h>
++#include <libyuv/convert_from.h>
++#include <libyuv/planar_functions.h>
++#include <libyuv/scale.h>
++#include <log/log.h>
++#include <sync/sync.h>
++#include <system/camera_metadata.h>
++#include <ui/GraphicBufferMapper.h>
++#include <ui/Rect.h>
++
++extern "C" {
++#include <jpeglib.h>
++}
++
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <cmath>
++#include <csetjmp>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <fcntl.h>
++#include <unistd.h>
++
++namespace aidl::android::hardware::camera::blanc {
++
++using ::aidl::android::hardware::camera::common::Status;
++using ::aidl::android::hardware::camera::device::BufferCache;
++using ::aidl::android::hardware::camera::device::BufferStatus;
++using ::aidl::android::hardware::camera::device::CameraBlob;
++using ::aidl::android::hardware::camera::device::CameraBlobId;
++using ::aidl::android::hardware::camera::device::CameraMetadata;
++using ::aidl::android::hardware::camera::device::CameraOfflineSessionInfo;
++using ::aidl::android::hardware::camera::device::CaptureRequest;
++using ::aidl::android::hardware::camera::device::CaptureResult;
++using ::aidl::android::hardware::camera::device::ConfigureStreamsRet;
++using ::aidl::android::hardware::camera::device::ErrorCode;
++using ::aidl::android::hardware::camera::device::ErrorMsg;
++using ::aidl::android::hardware::camera::device::HalStream;
++using ::aidl::android::hardware::camera::device::ICameraDeviceCallback;
++using ::aidl::android::hardware::camera::device::ICameraOfflineSession;
++using ::aidl::android::hardware::camera::device::NotifyMsg;
++using ::aidl::android::hardware::camera::device::RequestTemplate;
++using ::aidl::android::hardware::camera::device::ShutterMsg;
++using ::aidl::android::hardware::camera::device::StreamBuffer;
++using ::aidl::android::hardware::camera::device::StreamConfiguration;
++using ::aidl::android::hardware::common::NativeHandle;
++using ::aidl::android::hardware::common::fmq::MQDescriptor;
++using ::aidl::android::hardware::common::fmq::SynchronizedReadWrite;
++using ::aidl::android::hardware::graphics::common::BufferUsage;
++using ::aidl::android::hardware::graphics::common::Dataspace;
++using ::aidl::android::hardware::graphics::common::PixelFormat;
++using ::android::GraphicBufferMapper;
++using ::android::hardware::camera::common::helper::ExifUtils;
++using ::ndk::ScopedAStatus;
++using HelperMetadata = ::android::hardware::camera::common::helper::CameraMetadata;
++
++static_assert(sizeof(CameraBlob) == 8, "AIDL CameraBlob trailer must be 8 bytes");
++
++namespace {
++
++constexpr size_t kMetadataQueueBytes = 256 * 1024;
++constexpr int kAcquireFenceTimeoutMs = 500;
++constexpr int kFrameWaitTimeoutMs = 300;
++constexpr int kJpegMcuSize = 16;
++
++ScopedAStatus fromStatus(Status status) {
++    if (status == Status::OK) {
++        return ScopedAStatus::ok();
++    }
++    return ScopedAStatus::fromServiceSpecificError(static_cast<int32_t>(status));
++}
++
++constexpr BufferUsage usageOr(BufferUsage a, BufferUsage b) {
++    return static_cast<BufferUsage>(static_cast<uint64_t>(a) | static_cast<uint64_t>(b));
++}
++
++constexpr bool usageHas(BufferUsage flags, BufferUsage mask) {
++    return (static_cast<uint64_t>(flags) & static_cast<uint64_t>(mask)) != 0;
++}
++
++bool convertAidlToHelperMetadata(const CameraMetadata& src, HelperMetadata* dst,
++                                 bool* hadMetadata) {
++    if (hadMetadata) *hadMetadata = false;
++    if (src.metadata.empty()) {
++        return true;
++    }
++    const auto* raw = reinterpret_cast<const camera_metadata_t*>(src.metadata.data());
++    size_t expectedSize = src.metadata.size();
++    int res = validate_camera_metadata_structure(raw, &expectedSize);
++    if (res != ::android::OK && res != CAMERA_METADATA_VALIDATION_SHIFTED) {
++        ALOGE("Corrupt CameraMetadata structure (size=%zu, res=%d)", src.metadata.size(), res);
++        return false;
++    }
++    *dst = raw;
++    if (hadMetadata) *hadMetadata = true;
++    return true;
++}
++
++bool importFenceFd(const NativeHandle& nh, ::android::base::unique_fd* outFd) {
++    outFd->reset();
++    if (nh.fds.empty()) {
++        return true;
++    }
++    if (nh.fds.size() != 1) {
++        ALOGE("Unexpected fence handle fd count: %zu", nh.fds.size());
++        return false;
++    }
++    int srcFd = nh.fds[0].get();
++    if (srcFd < 0) {
++        return true;
++    }
++    int dupFd = ::fcntl(srcFd, F_DUPFD_CLOEXEC, 0);
++    if (dupFd < 0) {
++        ALOGE("fcntl(F_DUPFD_CLOEXEC) failed on fence fd %d: %s", srcFd, strerror(errno));
++        return false;
++    }
++    outFd->reset(dupFd);
++    return true;
++}
++
++NativeHandle moveFenceToAidl(::android::base::unique_fd fence) {
++    if (!fence.ok()) {
++        return {};
++    }
++    alignas(native_handle_t) char buf[sizeof(native_handle_t) + sizeof(int)] = {};
++    native_handle_t* nh = native_handle_init(buf, 1, 0);
++    nh->data[0] = fence.release();
++    // makeToAidl takes ownership of nh->data[0] into ndk::ScopedFileDescriptor.
++    return ::android::makeToAidl(nh);
++}
++
++// =========================================================================
++// Planar I420 Image Buffer + Conversion & Aspect-Preserving Crop/Scale
++// =========================================================================
++
++struct I420Image {
++    int width = 0;
++    int height = 0;
++    int yStride = 0;
++    int uvStride = 0;
++    std::vector<uint8_t> storage;
++
++    uint8_t* yPlane() { return storage.data(); }
++    const uint8_t* yPlane() const { return storage.data(); }
++    uint8_t* uPlane() { return storage.data() + static_cast<size_t>(yStride) * height; }
++    const uint8_t* uPlane() const {
++        return storage.data() + static_cast<size_t>(yStride) * height;
++    }
++    uint8_t* vPlane() {
++        return uPlane() + static_cast<size_t>(uvStride) * ((height + 1) / 2);
++    }
++    const uint8_t* vPlane() const {
++        return uPlane() + static_cast<size_t>(uvStride) * ((height + 1) / 2);
++    }
++
++    void allocate(int w, int h) {
++        width = w;
++        height = h;
++        yStride = (w + 1) & ~1;
++        uvStride = (yStride + 1) / 2;
++        size_t ySize = static_cast<size_t>(yStride) * static_cast<size_t>(h);
++        size_t uvSize = static_cast<size_t>(uvStride) * static_cast<size_t>((h + 1) / 2);
++        storage.resize(ySize + 2 * uvSize);
++    }
++};
++
++bool convertBridgeFrameToI420(const BridgeFrame& frame, I420Image* out) {
++    if (frame.width <= 0 || frame.height <= 0 || frame.data.empty()) {
++        return false;
++    }
++    const int w = frame.width & ~1;
++    const int h = frame.height & ~1;
++    if (w <= 0 || h <= 0) {
++        return false;
++    }
++
++    out->allocate(w, h);
++
++    if (frame.format == "NV12") {
++        const int yStride = std::max(frame.stride, (frame.width + 3) & ~3);
++        const int uvStride = (frame.uvStride > 0) ? frame.uvStride : yStride;
++        const size_t defaultUvOffset =
++                static_cast<size_t>(yStride) * static_cast<size_t>((frame.height + 1) & ~1);
++        const size_t uvOffset =
++                (frame.uvOffset > 0) ? static_cast<size_t>(frame.uvOffset) : defaultUvOffset;
++        const size_t uvBytes = static_cast<size_t>(uvStride) * static_cast<size_t>((h + 1) / 2);
++        if (uvOffset + uvBytes > frame.data.size()) {
++            // Fallback for tightly packed non-aligned heights if host reported tighter buffer.
++            const size_t tightOffset = static_cast<size_t>(yStride) * static_cast<size_t>(h);
++            if (tightOffset + uvBytes > frame.data.size()) {
++                ALOGE("NV12 frame truncated: size=%zu need=%zu (%dx%d stride=%d)",
++                      frame.data.size(), tightOffset + uvBytes, w, h, yStride);
++                return false;
++            }
++            return libyuv::NV12ToI420(frame.data.data(), yStride, frame.data.data() + tightOffset,
++                                      uvStride, out->yPlane(), out->yStride, out->uPlane(),
++                                      out->uvStride, out->vPlane(), out->uvStride, w, h) == 0;
++        }
++        return libyuv::NV12ToI420(frame.data.data(), yStride, frame.data.data() + uvOffset,
++                                  uvStride, out->yPlane(), out->yStride, out->uPlane(),
++                                  out->uvStride, out->vPlane(), out->uvStride, w, h) == 0;
++    }
++
++    if (frame.format == "RGBA") {
++        const int rgbaStride = std::max(frame.stride, frame.width * 4);
++        if (static_cast<size_t>(rgbaStride) * static_cast<size_t>(h) > frame.data.size()) {
++            ALOGE("RGBA frame truncated: size=%zu need=%zu", frame.data.size(),
++                  static_cast<size_t>(rgbaStride) * static_cast<size_t>(h));
++            return false;
++        }
++        // GStreamer RGBA bytes in memory are [R, G, B, A], which libyuv names ABGR (little-endian).
++        return libyuv::ABGRToI420(frame.data.data(), rgbaStride, out->yPlane(), out->yStride,
++                                  out->uPlane(), out->uvStride, out->vPlane(), out->uvStride, w,
++                                  h) == 0;
++    }
++
++    if (frame.format == "YUY2") {
++        const int yuy2Stride = std::max(frame.stride, frame.width * 2);
++        if (static_cast<size_t>(yuy2Stride) * static_cast<size_t>(h) > frame.data.size()) {
++            ALOGE("YUY2 frame truncated: size=%zu need=%zu", frame.data.size(),
++                  static_cast<size_t>(yuy2Stride) * static_cast<size_t>(h));
++            return false;
++        }
++        return libyuv::YUY2ToI420(frame.data.data(), yuy2Stride, out->yPlane(), out->yStride,
++                                  out->uPlane(), out->uvStride, out->vPlane(), out->uvStride, w,
++                                  h) == 0;
++    }
++
++    ALOGE("Unsupported bridge pixel format '%s'", frame.format.c_str());
++    return false;
++}
++
++bool cropAndScaleI420(const I420Image& src, int dstW, int dstH, I420Image* dst) {
++    if (dstW <= 0 || dstH <= 0 || src.width <= 0 || src.height <= 0) {
++        return false;
++    }
++
++    int cropW = src.width;
++    int cropH = src.height;
++    const int64_t lhs = static_cast<int64_t>(src.width) * dstH;
++    const int64_t rhs = static_cast<int64_t>(dstW) * src.height;
++    if (lhs > rhs) {
++        cropW = static_cast<int>((static_cast<int64_t>(src.height) * dstW) / dstH) & ~1;
++    } else if (lhs < rhs) {
++        cropH = static_cast<int>((static_cast<int64_t>(src.width) * dstH) / dstW) & ~1;
++    }
++    cropW = std::clamp(cropW, 2, src.width);
++    cropH = std::clamp(cropH, 2, src.height);
++    const int cropX = ((src.width - cropW) / 2) & ~1;
++    const int cropY = ((src.height - cropH) / 2) & ~1;
++
++    dst->allocate(dstW, dstH);
++
++    const uint8_t* srcY =
++            src.yPlane() + static_cast<size_t>(cropY) * src.yStride + cropX;
++    const uint8_t* srcU =
++            src.uPlane() + static_cast<size_t>(cropY / 2) * src.uvStride + (cropX / 2);
++    const uint8_t* srcV =
++            src.vPlane() + static_cast<size_t>(cropY / 2) * src.uvStride + (cropX / 2);
++
++    if (cropW == dstW && cropH == dstH) {
++        return libyuv::I420Copy(srcY, src.yStride, srcU, src.uvStride, srcV, src.uvStride,
++                                dst->yPlane(), dst->yStride, dst->uPlane(), dst->uvStride,
++                                dst->vPlane(), dst->uvStride, dstW, dstH) == 0;
++    }
++
++    return libyuv::I420Scale(srcY, src.yStride, srcU, src.uvStride, srcV, src.uvStride, cropW,
++                             cropH, dst->yPlane(), dst->yStride, dst->uPlane(), dst->uvStride,
++                             dst->vPlane(), dst->uvStride, dstW, dstH,
++                             libyuv::kFilterBilinear) == 0;
++}
++
++// =========================================================================
++// Safe libjpeg I420 Encoder (setjmp recovery + 16px MCU horizontal/vertical pad)
++// =========================================================================
++
++struct SafeJpegErrorMgr {
++    jpeg_error_mgr pub;
++    jmp_buf jumpBuf;
++};
++
++struct SafeJpegDestMgr {
++    jpeg_destination_mgr pub;
++    JOCTET* buffer = nullptr;
++    size_t capacity = 0;
++    size_t encodedSize = 0;
++    bool overflow = false;
++};
++
++void jpegErrorExit(j_common_ptr cinfo) {
++    char msg[JMSG_LENGTH_MAX];
++    (*cinfo->err->format_message)(cinfo, msg);
++    ALOGE("libjpeg fatal error: %s", msg);
++    auto* err = reinterpret_cast<SafeJpegErrorMgr*>(cinfo->err);
++    longjmp(err->jumpBuf, 1);
++}
++
++void jpegOutputMessage(j_common_ptr cinfo) {
++    char msg[JMSG_LENGTH_MAX];
++    (*cinfo->err->format_message)(cinfo, msg);
++    ALOGW("libjpeg warning: %s", msg);
++}
++
++void jpegInitDest(j_compress_ptr cinfo) {
++    auto* dest = reinterpret_cast<SafeJpegDestMgr*>(cinfo->dest);
++    dest->pub.next_output_byte = dest->buffer;
++    dest->pub.free_in_buffer = dest->capacity;
++    dest->encodedSize = 0;
++    dest->overflow = false;
++}
++
++boolean jpegEmptyOutputBuffer(j_compress_ptr cinfo) {
++    auto* dest = reinterpret_cast<SafeJpegDestMgr*>(cinfo->dest);
++    dest->overflow = true;
++    return FALSE;
++}
++
++void jpegTermDest(j_compress_ptr cinfo) {
++    auto* dest = reinterpret_cast<SafeJpegDestMgr*>(cinfo->dest);
++    dest->encodedSize = dest->capacity - dest->pub.free_in_buffer;
++}
++
++bool encodeI420ToJpeg(const I420Image& img, int quality, const uint8_t* app1Data, size_t app1Size,
++                      uint8_t* outBuf, size_t maxOutSize, size_t* actualSizeOut) {
++    if (!outBuf || maxOutSize == 0 || !actualSizeOut || img.width <= 0 || img.height <= 0) {
++        return false;
++    }
++
++    const int clampedQuality = std::clamp(quality, 1, 100);
++    const int alignedW = (img.width + kJpegMcuSize - 1) & ~(kJpegMcuSize - 1);
++    const int alignedUvW = alignedW / 2;
++    const int uvW = (img.width + 1) / 2;
++    const int uvH = (img.height + 1) / 2;
++    const bool needHorizPad = (alignedW != img.width);
++
++    // Allocate scratch padding vectors BEFORE setjmp so their destructors always run on longjmp.
++    std::vector<uint8_t> padY;
++    std::vector<uint8_t> padU;
++    std::vector<uint8_t> padV;
++    if (needHorizPad) {
++        padY.resize(static_cast<size_t>(alignedW) * kJpegMcuSize);
++        padU.resize(static_cast<size_t>(alignedUvW) * (kJpegMcuSize / 2));
++        padV.resize(static_cast<size_t>(alignedUvW) * (kJpegMcuSize / 2));
++    }
++
++    jpeg_compress_struct cinfo {};
++    SafeJpegErrorMgr jerr {};
++    SafeJpegDestMgr jdest {};
++
++    cinfo.err = jpeg_std_error(&jerr.pub);
++    jerr.pub.error_exit = jpegErrorExit;
++    jerr.pub.output_message = jpegOutputMessage;
++
++    if (setjmp(jerr.jumpBuf) != 0) {
++        jpeg_destroy_compress(&cinfo);
++        return false;
++    }
++
++    jpeg_create_compress(&cinfo);
++
++    jdest.buffer = static_cast<JOCTET*>(outBuf);
++    jdest.capacity = maxOutSize;
++    jdest.pub.init_destination = jpegInitDest;
++    jdest.pub.empty_output_buffer = jpegEmptyOutputBuffer;
++    jdest.pub.term_destination = jpegTermDest;
++    cinfo.dest = reinterpret_cast<jpeg_destination_mgr*>(&jdest);
++
++    cinfo.image_width = static_cast<JDIMENSION>(img.width);
++    cinfo.image_height = static_cast<JDIMENSION>(img.height);
++    cinfo.input_components = 3;
++    cinfo.in_color_space = JCS_YCbCr;
++
++    jpeg_set_defaults(&cinfo);
++    jpeg_set_quality(&cinfo, clampedQuality, TRUE);
++    jpeg_set_colorspace(&cinfo, JCS_YCbCr);
++    cinfo.raw_data_in = TRUE;
++    cinfo.dct_method = JDCT_IFAST;
++
++    cinfo.comp_info[0].h_samp_factor = 2;
++    cinfo.comp_info[0].v_samp_factor = 2;
++    cinfo.comp_info[1].h_samp_factor = 1;
++    cinfo.comp_info[1].v_samp_factor = 1;
++    cinfo.comp_info[2].h_samp_factor = 1;
++    cinfo.comp_info[2].v_samp_factor = 1;
++
++    jpeg_start_compress(&cinfo, TRUE);
++
++    if (app1Data != nullptr && app1Size > 0 && app1Size <= 65533) {
++        jpeg_write_marker(&cinfo, JPEG_APP0 + 1, app1Data, static_cast<unsigned int>(app1Size));
++    }
++
++    JSAMPROW yRows[kJpegMcuSize];
++    JSAMPROW uRows[kJpegMcuSize / 2];
++    JSAMPROW vRows[kJpegMcuSize / 2];
++    JSAMPARRAY planes[3] = {yRows, uRows, vRows};
++
++    while (cinfo.next_scanline < cinfo.image_height) {
++        const int baseRow = static_cast<int>(cinfo.next_scanline);
++        for (int r = 0; r < kJpegMcuSize; ++r) {
++            const int srcRow = std::min(baseRow + r, img.height - 1);
++            const uint8_t* srcYRow = img.yPlane() + static_cast<size_t>(srcRow) * img.yStride;
++            if (needHorizPad) {
++                uint8_t* dstRow = padY.data() + static_cast<size_t>(r) * alignedW;
++                std::memcpy(dstRow, srcYRow, static_cast<size_t>(img.width));
++                std::memset(dstRow + img.width, srcYRow[img.width - 1],
++                            static_cast<size_t>(alignedW - img.width));
++                yRows[r] = dstRow;
++            } else {
++                yRows[r] = const_cast<JSAMPROW>(srcYRow);
++            }
++
++            if ((r & 1) == 0) {
++                const int crIdx = r / 2;
++                const int srcUvRow = std::min((baseRow + r) / 2, uvH - 1);
++                const uint8_t* srcURow =
++                        img.uPlane() + static_cast<size_t>(srcUvRow) * img.uvStride;
++                const uint8_t* srcVRow =
++                        img.vPlane() + static_cast<size_t>(srcUvRow) * img.uvStride;
++                if (needHorizPad) {
++                    uint8_t* dstURow = padU.data() + static_cast<size_t>(crIdx) * alignedUvW;
++                    uint8_t* dstVRow = padV.data() + static_cast<size_t>(crIdx) * alignedUvW;
++                    std::memcpy(dstURow, srcURow, static_cast<size_t>(uvW));
++                    std::memset(dstURow + uvW, srcURow[uvW - 1],
++                                static_cast<size_t>(alignedUvW - uvW));
++                    std::memcpy(dstVRow, srcVRow, static_cast<size_t>(uvW));
++                    std::memset(dstVRow + uvW, srcVRow[uvW - 1],
++                                static_cast<size_t>(alignedUvW - uvW));
++                    uRows[crIdx] = dstURow;
++                    vRows[crIdx] = dstVRow;
++                } else {
++                    uRows[crIdx] = const_cast<JSAMPROW>(srcURow);
++                    vRows[crIdx] = const_cast<JSAMPROW>(srcVRow);
++                }
++            }
++        }
++
++        JDIMENSION written = jpeg_write_raw_data(&cinfo, planes, kJpegMcuSize);
++        if (written != kJpegMcuSize || jdest.overflow) {
++            jpeg_destroy_compress(&cinfo);
++            return false;
++        }
++    }
++
++    jpeg_finish_compress(&cinfo);
++    const size_t encoded = jdest.encodedSize;
++    const bool overflow = jdest.overflow;
++    jpeg_destroy_compress(&cinfo);
++
++    if (overflow || encoded == 0 || encoded > maxOutSize) {
++        return false;
++    }
++    *actualSizeOut = encoded;
++    return true;
++}
++
++bool buildExifApp1(const I420Image& mainImg, const HelperMetadata& settings, bool hasFlash,
++                   bool flashFired, bool isFront, std::vector<uint8_t>* app1Out) {
++    app1Out->clear();
++    std::unique_ptr<ExifUtils> exif(ExifUtils::create());
++    if (!exif || !exif->initialize()) {
++        return false;
++    }
++
++    exif->setImageWidth(static_cast<uint32_t>(mainImg.width));
++    exif->setImageHeight(static_cast<uint32_t>(mainImg.height));
++    exif->setMake("Motorola");
++    exif->setModel("Razr Fold");
++    exif->setWhiteBalance(0);  // Auto WB
++
++    // EXIF Flash tag: 0x20 = no flash function, 0x09 = fired, 0x10 = compulsory off
++    uint16_t exifFlash = !hasFlash ? 0x20 : (flashFired ? 0x09 : 0x10);
++    exif->setFlash(exifFlash);
++
++    struct timespec tp {};
++    struct tm localTm {};
++    if (clock_gettime(CLOCK_REALTIME, &tp) == 0 && localtime_r(&tp.tv_sec, &localTm) != nullptr) {
++        exif->setDateTime(localTm);
++        char subsec[8];
++        std::snprintf(subsec, sizeof(subsec), "%03ld", tp.tv_nsec / 1'000'000L);
++        exif->setSubsecTime(subsec);
++    }
++
++    float focal = isFront ? 2.8f : 4.2f;
++    camera_metadata_ro_entry entry = settings.find(ANDROID_LENS_FOCAL_LENGTH);
++    if (entry.count >= 1 && entry.data.f[0] > 0.0f) {
++        focal = entry.data.f[0];
++    }
++    exif->setFocalLength(static_cast<uint32_t>(std::lround(focal * 10000.0f)), 10000);
++
++    float aperture = isFront ? 2.2f : 1.8f;
++    entry = settings.find(ANDROID_LENS_APERTURE);
++    if (entry.count >= 1 && entry.data.f[0] > 0.0f) {
++        aperture = entry.data.f[0];
++    }
++    exif->setFNumber(static_cast<uint32_t>(std::lround(aperture * 10000.0f)), 10000);
++
++    entry = settings.find(ANDROID_JPEG_ORIENTATION);
++    if (entry.count >= 1) {
++        exif->setOrientation(static_cast<uint16_t>(entry.data.i32[0]));
++    } else {
++        exif->setOrientation(0);
++    }
++
++    entry = settings.find(ANDROID_JPEG_GPS_COORDINATES);
++    if (entry.count >= 3) {
++        exif->setGpsLatitude(entry.data.d[0]);
++        exif->setGpsLongitude(entry.data.d[1]);
++        exif->setGpsAltitude(entry.data.d[2]);
++    }
++    entry = settings.find(ANDROID_JPEG_GPS_TIMESTAMP);
++    if (entry.count >= 1) {
++        time_t ts = static_cast<time_t>(entry.data.i64[0]);
++        struct tm utcTm {};
++        if (gmtime_r(&ts, &utcTm) != nullptr) {
++            exif->setGpsTimestamp(utcTm);
++        }
++    }
++    entry = settings.find(ANDROID_JPEG_GPS_PROCESSING_METHOD);
++    if (entry.count >= 1) {
++        std::string method(reinterpret_cast<const char*>(entry.data.u8),
++                           strnlen(reinterpret_cast<const char*>(entry.data.u8), entry.count));
++        if (!method.empty()) {
++            exif->setGpsProcessingMethod(method);
++        }
++    }
++
++    // Optional JPEG thumbnail inside EXIF APP1.
++    std::vector<uint8_t> thumbJpeg;
++    size_t thumbJpegSize = 0;
++    entry = settings.find(ANDROID_JPEG_THUMBNAIL_SIZE);
++    if (entry.count >= 2 && entry.data.i32[0] > 0 && entry.data.i32[1] > 0) {
++        int tw = entry.data.i32[0] & ~1;
++        int th = entry.data.i32[1] & ~1;
++        if (tw >= 16 && th >= 16 && tw <= 640 && th <= 480) {
++            int thumbQuality = 85;
++            camera_metadata_ro_entry qEntry = settings.find(ANDROID_JPEG_THUMBNAIL_QUALITY);
++            if (qEntry.count >= 1) {
++                thumbQuality = static_cast<int>(qEntry.data.u8[0]);
++            }
++            I420Image thumbI420;
++            if (cropAndScaleI420(mainImg, tw, th, &thumbI420)) {
++                thumbJpeg.resize(60 * 1024);
++                if (!encodeI420ToJpeg(thumbI420, thumbQuality, nullptr, 0, thumbJpeg.data(),
++                                      thumbJpeg.size(), &thumbJpegSize)) {
++                    thumbJpegSize = 0;
++                }
++            }
++        }
++    }
++
++    if (!exif->generateApp1(thumbJpegSize > 0 ? thumbJpeg.data() : nullptr,
++                            static_cast<uint32_t>(thumbJpegSize))) {
++        return false;
++    }
++
++    const uint8_t* buf = exif->getApp1Buffer();
++    const unsigned int len = exif->getApp1Length();
++    if (!buf || len == 0) {
++        return false;
++    }
++    app1Out->assign(buf, buf + len);
++    return true;
++}
++
++bool writeI420ToYCbCrGralloc(const I420Image& img, const android_ycbcr& ycbcr) {
++    if (!ycbcr.y || !ycbcr.cb || !ycbcr.cr) {
++        return false;
++    }
++
++    const auto* cbAddr = reinterpret_cast<const uint8_t*>(ycbcr.cb);
++    const auto* crAddr = reinterpret_cast<const uint8_t*>(ycbcr.cr);
++    const int yStride = static_cast<int>(ycbcr.ystride);
++    const int cStride = static_cast<int>(ycbcr.cstride);
++
++    if (ycbcr.chroma_step == 2 && std::abs(cbAddr - crAddr) == 1) {
++        if (cbAddr < crAddr) {
++            // NV12 (minigbm_gbm_mesa default for YCBCR_420_888)
++            return libyuv::I420ToNV12(img.yPlane(), img.yStride, img.uPlane(), img.uvStride,
++                                      img.vPlane(), img.uvStride, static_cast<uint8_t*>(ycbcr.y),
++                                      yStride, static_cast<uint8_t*>(ycbcr.cb), cStride, img.width,
++                                      img.height) == 0;
++        } else {
++            // NV21
++            return libyuv::I420ToNV21(img.yPlane(), img.yStride, img.uPlane(), img.uvStride,
++                                      img.vPlane(), img.uvStride, static_cast<uint8_t*>(ycbcr.y),
++                                      yStride, static_cast<uint8_t*>(ycbcr.cr), cStride, img.width,
++                                      img.height) == 0;
++        }
++    }
++
++    if (ycbcr.chroma_step == 1) {
++        // Planar I420 or YV12 (cb and cr pointers already reflect plane order)
++        return libyuv::I420Copy(img.yPlane(), img.yStride, img.uPlane(), img.uvStride, img.vPlane(),
++                                img.uvStride, static_cast<uint8_t*>(ycbcr.y), yStride,
++                                static_cast<uint8_t*>(ycbcr.cb), cStride,
++                                static_cast<uint8_t*>(ycbcr.cr), cStride, img.width,
++                                img.height) == 0;
++    }
++
++    // Generic flexible YCbCr fallback for arbitrary chroma_step.
++    auto* dstY = static_cast<uint8_t*>(ycbcr.y);
++    for (int row = 0; row < img.height; ++row) {
++        std::memcpy(dstY + static_cast<size_t>(row) * ycbcr.ystride,
++                    img.yPlane() + static_cast<size_t>(row) * img.yStride,
++                    static_cast<size_t>(img.width));
++    }
++    const int uvW = (img.width + 1) / 2;
++    const int uvH = (img.height + 1) / 2;
++    auto* dstCb = static_cast<uint8_t*>(ycbcr.cb);
++    auto* dstCr = static_cast<uint8_t*>(ycbcr.cr);
++    for (int row = 0; row < uvH; ++row) {
++        const uint8_t* srcU = img.uPlane() + static_cast<size_t>(row) * img.uvStride;
++        const uint8_t* srcV = img.vPlane() + static_cast<size_t>(row) * img.uvStride;
++        uint8_t* outCb = dstCb + static_cast<size_t>(row) * ycbcr.cstride;
++        uint8_t* outCr = dstCr + static_cast<size_t>(row) * ycbcr.cstride;
++        for (int col = 0; col < uvW; ++col) {
++            outCb[static_cast<size_t>(col) * ycbcr.chroma_step] = srcU[col];
++            outCr[static_cast<size_t>(col) * ycbcr.chroma_step] = srcV[col];
++        }
++    }
++    return true;
++}
++
++}  // namespace
++
++// =========================================================================
++// BlancCameraDeviceSession
++// =========================================================================
++
++BlancCameraDeviceSession::BlancCameraDeviceSession(
++        std::shared_ptr<BlancCameraDevice> device,
++        std::shared_ptr<ICameraDeviceCallback> callback)
++    : mDevice(std::move(device)), mCallback(std::move(callback)) {
++    GraphicBufferMapper::preloadHal();
++
++    mRequestQueue = std::make_unique<MetadataQueue>(kMetadataQueueBytes, false);
++    mResultQueue = std::make_unique<MetadataQueue>(kMetadataQueueBytes, false);
++    if (!mRequestQueue->isValid() || !mResultQueue->isValid()) {
++        ALOGE("Failed to initialize AIDL metadata FMQs");
++        mInitFailed = true;
++        return;
++    }
++
++    mWorkerThread = std::thread(&BlancCameraDeviceSession::workerLoop, this);
++}
++
++BlancCameraDeviceSession::~BlancCameraDeviceSession() {
++    closeImpl();
++}
++
++ScopedAStatus BlancCameraDeviceSession::close() {
++    closeImpl();
++    return fromStatus(Status::OK);
++}
++
++void BlancCameraDeviceSession::closeImpl() {
++    bool shouldNotifyClosed = false;
++    {
++        std::lock_guard<std::mutex> clk(mCloseMutex);
++        if (mClosed.exchange(true)) {
++            return;
++        }
++        shouldNotifyClosed = true;
++
++        // Immediately interrupt any blocked frame wait before waiting on mInterfaceMutex.
++        mFlushing = true;
++        mBridgeStream.interruptWaiters();
++        mQueueCv.notify_all();
++
++        // Wait for any in-flight processCaptureRequest / configureStreams / flush call to exit;
++        // because mClosed is already true, no new requests can be enqueued afterwards.
++        {
++            std::lock_guard<std::mutex> ilk(mInterfaceMutex);
++            flushImpl();
++
++            {
++                std::lock_guard<std::mutex> qlk(mQueueMutex);
++                mStopWorker = true;
++            }
++            mQueueCv.notify_all();
++
++            if (mWorkerThread.joinable()) {
++                mWorkerThread.join();
++            }
++
++            {
++                std::lock_guard<std::mutex> slk(mStreamMutex);
++                mBridgeStream.stop();
++                mStreamReqWidth = 0;
++                mStreamReqHeight = 0;
++            }
++
++            if (mSessionTorchOn) {
++                (void)bridgeSetFlashlight(false, 0.0f);
++                mSessionTorchOn = false;
++            }
++
++            {
++                std::lock_guard<std::mutex> lk(mStateMutex);
++                freeAllBuffersLocked();
++                mStreams.clear();
++            }
++        }
++    }
++
++    if (shouldNotifyClosed && mDevice) {
++        mDevice->onSessionClosed();
++    }
++    ALOGI("Closed camera session for %s", mDevice ? mDevice->deviceName().c_str() : "unknown");
++}
++
++void BlancCameraDeviceSession::flushImpl() {
++    mFlushing = true;
++    mBridgeStream.interruptWaiters();
++    mQueueCv.notify_all();
++
++    std::unique_lock<std::mutex> qlk(mQueueMutex);
++    mIdleCv.wait(qlk, [this]() { return mRequestQueueList.empty() && !mWorkerBusy; });
++    mFlushing = false;
++}
++
++ScopedAStatus BlancCameraDeviceSession::flush() {
++    if (mClosed.load()) {
++        return fromStatus(Status::INTERNAL_ERROR);
++    }
++    // Interrupt active frame waits immediately before acquiring mInterfaceMutex.
++    mFlushing = true;
++    mBridgeStream.interruptWaiters();
++    mQueueCv.notify_all();
++
++    std::lock_guard<std::mutex> ilk(mInterfaceMutex);
++    if (mClosed.load()) {
++        mFlushing = false;
++        return fromStatus(Status::INTERNAL_ERROR);
++    }
++    flushImpl();
++    return fromStatus(Status::OK);
++}
++
++void BlancCameraDeviceSession::removeBufferCachesLocked(
++        const std::vector<BufferCache>& cachesToRemove) {
++    for (const auto& bc : cachesToRemove) {
++        auto sit = mBufferCache.find(bc.streamId);
++        if (sit == mBufferCache.end()) continue;
++        auto bit = sit->second.find(bc.bufferId);
++        if (bit == sit->second.end()) continue;
++        if (bit->second != nullptr) {
++            GraphicBufferMapper::get().freeBuffer(bit->second);
++        }
++        sit->second.erase(bit);
++    }
++}
++
++void BlancCameraDeviceSession::freeStreamBuffersLocked(int32_t streamId) {
++    auto sit = mBufferCache.find(streamId);
++    if (sit == mBufferCache.end()) return;
++    for (auto& [bufId, handle] : sit->second) {
++        (void)bufId;
++        if (handle != nullptr) {
++            GraphicBufferMapper::get().freeBuffer(handle);
++        }
++    }
++    mBufferCache.erase(sit);
++}
++
++void BlancCameraDeviceSession::freeAllBuffersLocked() {
++    for (auto& [streamId, bufMap] : mBufferCache) {
++        (void)streamId;
++        for (auto& [bufId, handle] : bufMap) {
++            (void)bufId;
++            if (handle != nullptr) {
++                GraphicBufferMapper::get().freeBuffer(handle);
++            }
++        }
++    }
++    mBufferCache.clear();
++}
++
++ScopedAStatus BlancCameraDeviceSession::configureStreams(
++        const StreamConfiguration& in_requestedConfiguration,
++        std::vector<HalStream>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    _aidl_return->clear();
++
++    std::lock_guard<std::mutex> ilk(mInterfaceMutex);
++    if (mClosed.load() || mInitFailed) {
++        return fromStatus(Status::INTERNAL_ERROR);
++    }
++
++    Status valid = BlancCameraDevice::validateStreamConfiguration(in_requestedConfiguration);
++    if (valid != Status::OK) {
++        ALOGW("configureStreams: unsupported configuration (streams=%zu, mode=%d)",
++              in_requestedConfiguration.streams.size(),
++              static_cast<int>(in_requestedConfiguration.operationMode));
++        return fromStatus(valid);
++    }
++
++    // Ensure no requests remain in flight before reconfiguring.
++    {
++        std::unique_lock<std::mutex> qlk(mQueueMutex);
++        if (!mRequestQueueList.empty() || mWorkerBusy) {
++            ALOGE("configureStreams called while requests are still in flight");
++            return fromStatus(Status::INTERNAL_ERROR);
++        }
++    }
++
++    constexpr BufferUsage kExtraUsage =
++            usageOr(BufferUsage::CAMERA_OUTPUT, BufferUsage::CPU_WRITE_OFTEN);
++
++    std::vector<HalStream> halStreams;
++    halStreams.reserve(in_requestedConfiguration.streams.size());
++    std::unordered_map<int32_t, ConfiguredStream> newStreams;
++
++    int targetWidth = 0;
++    int targetHeight = 0;
++
++    for (const auto& s : in_requestedConfiguration.streams) {
++        HalStream hs;
++        hs.id = s.id;
++        hs.consumerUsage = static_cast<BufferUsage>(0);
++        hs.physicalCameraId = s.physicalCameraId;
++        hs.supportOffline = false;
++        hs.enableHalBufferManager = false;
++
++        switch (s.format) {
++            case PixelFormat::IMPLEMENTATION_DEFINED:
++                if (usageHas(s.usage, BufferUsage::VIDEO_ENCODER)) {
++                    hs.overrideFormat = PixelFormat::YCBCR_420_888;
++                    hs.overrideDataSpace = Dataspace::JFIF;
++                    hs.maxBuffers = 6;
++                } else {
++                    // Override SurfaceView/TextureView preview to RGBA_8888 so Mesa +
++                    // minigbm_gbm_mesa + hwcomposer.blanc composite cleanly without YUV quirks.
++                    hs.overrideFormat = PixelFormat::RGBA_8888;
++                    hs.overrideDataSpace = Dataspace::UNKNOWN;
++                    hs.maxBuffers = 4;
++                }
++                break;
++
++            case PixelFormat::YCBCR_420_888:
++            case PixelFormat::YV12:
++                hs.overrideFormat = s.format;
++                hs.overrideDataSpace = s.dataSpace;
++                hs.maxBuffers = usageHas(s.usage, BufferUsage::VIDEO_ENCODER) ? 6 : 4;
++                break;
++
++            case PixelFormat::RGBA_8888:
++                hs.overrideFormat = PixelFormat::RGBA_8888;
++                hs.overrideDataSpace = s.dataSpace;
++                hs.maxBuffers = 4;
++                break;
++
++            case PixelFormat::BLOB:
++                hs.overrideFormat = PixelFormat::BLOB;
++                hs.overrideDataSpace = s.dataSpace;
++                hs.maxBuffers = 2;
++                break;
++
++            default:
++                return fromStatus(Status::ILLEGAL_ARGUMENT);
++        }
++
++        hs.producerUsage = usageOr(s.usage, kExtraUsage);
++
++        ConfiguredStream cs;
++        cs.id = s.id;
++        cs.width = s.width;
++        cs.height = s.height;
++        cs.bufferSize = s.bufferSize;
++        cs.requestedFormat = s.format;
++        cs.overrideFormat = hs.overrideFormat;
++        cs.producerUsage = hs.producerUsage;
++        cs.dataSpace = hs.overrideDataSpace;
++
++        if (static_cast<int64_t>(s.width) * s.height >
++            static_cast<int64_t>(targetWidth) * targetHeight) {
++            targetWidth = s.width;
++            targetHeight = s.height;
++        }
++
++        newStreams.emplace(s.id, cs);
++        halStreams.push_back(std::move(hs));
++    }
++
++    if (targetWidth <= 0 || targetHeight <= 0) {
++        targetWidth = 1280;
++        targetHeight = 720;
++    }
++
++    // Start (or restart if dimensions changed) the host PipeWire camera stream.
++    {
++        std::lock_guard<std::mutex> slk(mStreamMutex);
++        if (!mBridgeStream.isRunning() || mStreamReqWidth != targetWidth ||
++            mStreamReqHeight != targetHeight) {
++            if (!mBridgeStream.start(mDevice->bridgeInfo().id, targetWidth, targetHeight, 30,
++                                     "NV12")) {
++                ALOGE("configureStreams: failed to start PipeWire camera stream for %s (%dx%d)",
++                      mDevice->bridgeInfo().id.c_str(), targetWidth, targetHeight);
++                return fromStatus(Status::INTERNAL_ERROR);
++            }
++            mStreamReqWidth = targetWidth;
++            mStreamReqHeight = targetHeight;
++            mLastDeliveredSeq = 0;
++        }
++    }
++
++    // Update stream map and release buffers belonging to removed streams.
++    {
++        std::lock_guard<std::mutex> lk(mStateMutex);
++        for (const auto& [oldId, unused] : mStreams) {
++            (void)unused;
++            if (newStreams.find(oldId) == newStreams.end()) {
++                freeStreamBuffersLocked(oldId);
++            }
++        }
++        mStreams = std::move(newStreams);
++        mLastStreamConfigCounter = in_requestedConfiguration.streamConfigCounter;
++        mFirstRequest = true;
++    }
++
++    ALOGI("configureStreams(%s): configured %zu stream(s), target=%dx%d, negotiated=%dx%d (%s)",
++          mDevice->deviceName().c_str(), halStreams.size(), targetWidth, targetHeight,
++          mBridgeStream.negotiatedWidth(), mBridgeStream.negotiatedHeight(),
++          mBridgeStream.negotiatedFormat().c_str());
++
++    *_aidl_return = std::move(halStreams);
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDeviceSession::configureStreamsV2(
++        const StreamConfiguration& in_requestedConfiguration,
++        ConfigureStreamsRet* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    return configureStreams(in_requestedConfiguration, &_aidl_return->halStreams);
++}
++
++ScopedAStatus BlancCameraDeviceSession::constructDefaultRequestSettings(
++        RequestTemplate in_type, CameraMetadata* _aidl_return) {
++    if (mClosed.load() || mInitFailed) {
++        return fromStatus(Status::INTERNAL_ERROR);
++    }
++    return mDevice->constructDefaultRequestSettings(in_type, _aidl_return);
++}
++
++ScopedAStatus BlancCameraDeviceSession::getCaptureRequestMetadataQueue(
++        MQDescriptor<int8_t, SynchronizedReadWrite>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    if (mClosed.load() || !mRequestQueue) {
++        return fromStatus(Status::INTERNAL_ERROR);
++    }
++    *_aidl_return = mRequestQueue->dupeDesc();
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDeviceSession::getCaptureResultMetadataQueue(
++        MQDescriptor<int8_t, SynchronizedReadWrite>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    if (mClosed.load() || !mResultQueue) {
++        return fromStatus(Status::INTERNAL_ERROR);
++    }
++    *_aidl_return = mResultQueue->dupeDesc();
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDeviceSession::isReconfigurationRequired(
++        const CameraMetadata& /*in_oldSessionParams*/,
++        const CameraMetadata& /*in_newSessionParams*/,
++        bool* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    *_aidl_return = false;
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDeviceSession::processCaptureRequest(
++        const std::vector<CaptureRequest>& in_requests,
++        const std::vector<BufferCache>& in_cachesToRemove,
++        int32_t* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    *_aidl_return = 0;
++
++    std::lock_guard<std::mutex> ilk(mInterfaceMutex);
++    // Per AIDL spec: always remove buffer caches even if request processing fails.
++    {
++        std::lock_guard<std::mutex> lk(mStateMutex);
++        removeBufferCachesLocked(in_cachesToRemove);
++    }
++
++    if (mClosed.load() || mInitFailed) {
++        return fromStatus(Status::INTERNAL_ERROR);
++    }
++
++    int32_t processed = 0;
++    Status status = Status::OK;
++    for (const auto& req : in_requests) {
++        status = processOneRequestLocked(req);
++        if (status != Status::OK) {
++            break;
++        }
++        ++processed;
++    }
++
++    *_aidl_return = processed;
++    return fromStatus(status);
++}
++
++Status BlancCameraDeviceSession::processOneRequestLocked(const CaptureRequest& request) {
++    if (request.inputBuffer.streamId != -1 ||
++        !::android::isAidlNativeHandleEmpty(request.inputBuffer.buffer) ||
++        request.inputWidth != 0 || request.inputHeight != 0) {
++        ALOGE("Reprocessing input buffers are not supported");
++        return Status::ILLEGAL_ARGUMENT;
++    }
++
++    if (!request.physicalCameraSettings.empty()) {
++        ALOGE("Physical camera settings are not supported");
++        return Status::ILLEGAL_ARGUMENT;
++    }
++
++    if (request.outputBuffers.empty()) {
++        ALOGE("CaptureRequest frame %d has 0 output buffers", request.frameNumber);
++        return Status::ILLEGAL_ARGUMENT;
++    }
++
++    if (request.fmqSettingsSize < 0) {
++        return Status::ILLEGAL_ARGUMENT;
++    }
++
++    CameraMetadata fmqSettings;
++    const CameraMetadata* settingsSrc = &request.settings;
++    if (request.fmqSettingsSize > 0) {
++        fmqSettings.metadata.resize(static_cast<size_t>(request.fmqSettingsSize));
++        if (!mRequestQueue->read(reinterpret_cast<int8_t*>(fmqSettings.metadata.data()),
++                                 static_cast<size_t>(request.fmqSettingsSize))) {
++            ALOGE("Failed to read %lld bytes from request metadata FMQ",
++                  static_cast<long long>(request.fmqSettingsSize));
++            return Status::INTERNAL_ERROR;
++        }
++        settingsSrc = &fmqSettings;
++    }
++
++    QueuedRequest qreq;
++    qreq.frameNumber = request.frameNumber;
++
++    {
++        std::lock_guard<std::mutex> lk(mStateMutex);
++
++        HelperMetadata parsedSettings;
++        bool hasNewSettings = false;
++        if (!convertAidlToHelperMetadata(*settingsSrc, &parsedSettings, &hasNewSettings)) {
++            return Status::ILLEGAL_ARGUMENT;
++        }
++        if (hasNewSettings) {
++            mLastRequestSettings = parsedSettings;
++        } else if (mFirstRequest || mLastRequestSettings.isEmpty()) {
++            ALOGE("First CaptureRequest frame %d missing settings", request.frameNumber);
++            return Status::ILLEGAL_ARGUMENT;
++        }
++        qreq.settings = mLastRequestSettings;
++
++        // Validate all stream IDs & buffer IDs up front before mutating caches.
++        for (const auto& ob : request.outputBuffers) {
++            if (mStreams.find(ob.streamId) == mStreams.end()) {
++                ALOGE("Unknown streamId %d in CaptureRequest frame %d", ob.streamId,
++                      request.frameNumber);
++                return Status::ILLEGAL_ARGUMENT;
++            }
++            if (ob.bufferId == 0) {
++                ALOGE("Invalid bufferId 0 in CaptureRequest frame %d stream %d",
++                      request.frameNumber, ob.streamId);
++                return Status::ILLEGAL_ARGUMENT;
++            }
++            if (ob.acquireFence.fds.size() > 1) {
++                ALOGE("Invalid acquireFence fd count %zu in frame %d stream %d",
++                      ob.acquireFence.fds.size(), request.frameNumber, ob.streamId);
++                return Status::ILLEGAL_ARGUMENT;
++            }
++            auto sit = mBufferCache.find(ob.streamId);
++            bool cached = (sit != mBufferCache.end() &&
++                           sit->second.find(ob.bufferId) != sit->second.end());
++            if (!cached && ::android::isAidlNativeHandleEmpty(ob.buffer)) {
++                ALOGE("Uncached bufferId %lld has empty handle (stream %d)",
++                      static_cast<long long>(ob.bufferId), ob.streamId);
++                return Status::ILLEGAL_ARGUMENT;
++            }
++        }
++
++        qreq.buffers.reserve(request.outputBuffers.size());
++        for (const auto& ob : request.outputBuffers) {
++            auto& streamBufMap = mBufferCache[ob.streamId];
++            auto bit = streamBufMap.find(ob.bufferId);
++            buffer_handle_t handle = nullptr;
++            if (bit == streamBufMap.end()) {
++                native_handle_t* rawHandle = ::android::makeFromAidl(ob.buffer);
++                if (!rawHandle) {
++                    return Status::INTERNAL_ERROR;
++                }
++                buffer_handle_t imported = nullptr;
++                ::android::status_t err =
++                        GraphicBufferMapper::get().importBufferNoValidate(rawHandle, &imported);
++                // makeFromAidl does not dup FDs; delete wrapper struct only.
++                native_handle_delete(rawHandle);
++                if (err != ::android::OK || imported == nullptr) {
++                    ALOGE("importBufferNoValidate failed for stream %d buf %lld: %d",
++                          ob.streamId, static_cast<long long>(ob.bufferId), err);
++                    return Status::INTERNAL_ERROR;
++                }
++                streamBufMap.emplace(ob.bufferId, imported);
++                handle = imported;
++            } else {
++                handle = bit->second;
++            }
++
++            QueuedBuffer qb;
++            qb.streamId = ob.streamId;
++            qb.bufferId = ob.bufferId;
++            qb.handle = handle;
++            qb.stream = mStreams.at(ob.streamId);
++            if (!importFenceFd(ob.acquireFence, &qb.acquireFence)) {
++                return Status::ILLEGAL_ARGUMENT;
++            }
++            qreq.buffers.push_back(std::move(qb));
++        }
++
++        mFirstRequest = false;
++    }
++
++    {
++        std::lock_guard<std::mutex> qlk(mQueueMutex);
++        mRequestQueueList.push_back(std::move(qreq));
++    }
++    mQueueCv.notify_one();
++    return Status::OK;
++}
++
++ScopedAStatus BlancCameraDeviceSession::signalStreamFlush(
++        const std::vector<int32_t>& /*in_streamIds*/, int32_t in_streamConfigCounter) {
++    std::lock_guard<std::mutex> lk(mStateMutex);
++    if (in_streamConfigCounter < mLastStreamConfigCounter) {
++        return fromStatus(Status::OK);
++    }
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraDeviceSession::switchToOffline(
++        const std::vector<int32_t>& /*in_streamsToKeep*/,
++        CameraOfflineSessionInfo* /*out_offlineSessionInfo*/,
++        std::shared_ptr<ICameraOfflineSession>* _aidl_return) {
++    if (_aidl_return != nullptr) {
++        *_aidl_return = nullptr;
++    }
++    return fromStatus(Status::OPERATION_NOT_SUPPORTED);
++}
++
++ScopedAStatus BlancCameraDeviceSession::repeatingRequestEnd(
++        int32_t /*in_frameNumber*/, const std::vector<int32_t>& /*in_streamIds*/) {
++    return fromStatus(Status::OK);
++}
++
++// =========================================================================
++// Worker Thread & Frame Processing
++// =========================================================================
++
++void BlancCameraDeviceSession::workerLoop() {
++    while (true) {
++        QueuedRequest req;
++        {
++            std::unique_lock<std::mutex> qlk(mQueueMutex);
++            mQueueCv.wait(qlk, [this]() {
++                return !mRequestQueueList.empty() || mStopWorker.load();
++            });
++            if (mRequestQueueList.empty()) {
++                if (mStopWorker.load()) {
++                    mIdleCv.notify_all();
++                    break;
++                }
++                continue;
++            }
++            req = std::move(mRequestQueueList.front());
++            mRequestQueueList.pop_front();
++            mWorkerBusy = true;
++        }
++
++        if (mFlushing.load() || mClosed.load()) {
++            abortQueuedRequest(req);
++        } else {
++            processQueuedRequest(req);
++        }
++
++        {
++            std::lock_guard<std::mutex> qlk(mQueueMutex);
++            mWorkerBusy = false;
++            if (mRequestQueueList.empty()) {
++                mIdleCv.notify_all();
++            }
++        }
++    }
++}
++
++void BlancCameraDeviceSession::abortQueuedRequest(QueuedRequest& req) {
++    notifyError(req.frameNumber, -1, ErrorCode::ERROR_REQUEST);
++
++    std::vector<StreamBuffer> outBufs;
++    outBufs.reserve(req.buffers.size());
++    for (auto& qb : req.buffers) {
++        StreamBuffer sb;
++        sb.streamId = qb.streamId;
++        sb.bufferId = qb.bufferId;
++        sb.status = BufferStatus::ERROR;
++        sb.releaseFence = moveFenceToAidl(std::move(qb.acquireFence));
++        outBufs.push_back(std::move(sb));
++    }
++
++    sendCaptureResult(req.frameNumber, nullptr, std::move(outBufs));
++}
++
++void BlancCameraDeviceSession::updateSessionFlash(const HelperMetadata& settings,
++                                                  bool hasStillCapture,
++                                                  uint8_t* flashStateOut) {
++    if (!mDevice->hasFlash()) {
++        *flashStateOut = ANDROID_FLASH_STATE_UNAVAILABLE;
++        return;
++    }
++
++    uint8_t flashMode = ANDROID_FLASH_MODE_OFF;
++    camera_metadata_ro_entry fmEntry = settings.find(ANDROID_FLASH_MODE);
++    if (fmEntry.count >= 1) {
++        flashMode = fmEntry.data.u8[0];
++    }
++
++    uint8_t aeMode = ANDROID_CONTROL_AE_MODE_ON;
++    camera_metadata_ro_entry aeEntry = settings.find(ANDROID_CONTROL_AE_MODE);
++    if (aeEntry.count >= 1) {
++        aeMode = aeEntry.data.u8[0];
++    }
++
++    bool wantTorch = (flashMode == ANDROID_FLASH_MODE_TORCH);
++    bool wantSingleFlash = hasStillCapture &&
++                           (flashMode == ANDROID_FLASH_MODE_SINGLE ||
++                            aeMode == ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH);
++
++    if (wantTorch || wantSingleFlash) {
++        if (!mSessionTorchOn) {
++            if (bridgeSetFlashlight(true, 0.8f, 1000)) {
++                mSessionTorchOn = true;
++            }
++        }
++        *flashStateOut = mSessionTorchOn ? ANDROID_FLASH_STATE_FIRED : ANDROID_FLASH_STATE_READY;
++    } else {
++        if (mSessionTorchOn) {
++            (void)bridgeSetFlashlight(false, 0.0f, 1000);
++            mSessionTorchOn = false;
++        }
++        *flashStateOut = ANDROID_FLASH_STATE_READY;
++    }
++}
++
++void BlancCameraDeviceSession::processQueuedRequest(QueuedRequest& req) {
++    bool hasStillCapture = false;
++    for (const auto& qb : req.buffers) {
++        if (qb.stream.overrideFormat == PixelFormat::BLOB) {
++            hasStillCapture = true;
++            break;
++        }
++    }
++
++    uint8_t flashState = ANDROID_FLASH_STATE_UNAVAILABLE;
++    updateSessionFlash(req.settings, hasStillCapture, &flashState);
++
++    BridgeFrame frame;
++    bool gotFrame = false;
++    {
++        std::lock_guard<std::mutex> slk(mStreamMutex);
++        if (!mBridgeStream.isRunning() && mStreamReqWidth > 0 && mStreamReqHeight > 0 &&
++            !mFlushing.load() && !mClosed.load()) {
++            ALOGW("PipeWire stream disconnected; attempting reconnect for %s",
++                  mDevice->bridgeInfo().id.c_str());
++            if (mBridgeStream.start(mDevice->bridgeInfo().id, mStreamReqWidth, mStreamReqHeight,
++                                    30, "NV12")) {
++                mLastDeliveredSeq = 0;
++            }
++        }
++        if (mBridgeStream.isRunning()) {
++            gotFrame = mBridgeStream.waitForFrame(mLastDeliveredSeq, kFrameWaitTimeoutMs,
++                                                  /*allowStale=*/true, &frame);
++            if (gotFrame && frame.seq > mLastDeliveredSeq) {
++                mLastDeliveredSeq = frame.seq;
++            }
++        }
++    }
++
++    if (mFlushing.load() || mClosed.load()) {
++        abortQueuedRequest(req);
++        return;
++    }
++
++    if (!gotFrame) {
++        ALOGE("Failed to obtain frame from PipeWire bridge for frame %d", req.frameNumber);
++        abortQueuedRequest(req);
++        return;
++    }
++
++    int64_t shutterTsNs = frame.timestampNs;
++    if (shutterTsNs <= mLastShutterTsNs) {
++        shutterTsNs = mLastShutterTsNs + 1;
++    }
++    mLastShutterTsNs = shutterTsNs;
++
++    // Emit SHUTTER notification before delivering buffers/results.
++    notifyShutter(req.frameNumber, shutterTsNs);
++
++    std::vector<StreamBuffer> outBufs;
++    outBufs.reserve(req.buffers.size());
++    for (auto& qb : req.buffers) {
++        ::android::base::unique_fd releaseFence;
++        bool ok = fillOutputBuffer(frame, req.settings, qb, &releaseFence);
++        StreamBuffer sb;
++        sb.streamId = qb.streamId;
++        sb.bufferId = qb.bufferId;
++        sb.status = ok ? BufferStatus::OK : BufferStatus::ERROR;
++        sb.releaseFence = moveFenceToAidl(std::move(releaseFence));
++        outBufs.push_back(std::move(sb));
++    }
++
++    // Turn off single-shot still flash right after capture completes.
++    if (hasStillCapture && mSessionTorchOn) {
++        camera_metadata_entry fmEntry = req.settings.find(ANDROID_FLASH_MODE);
++        bool keepTorch = (fmEntry.count >= 1 && fmEntry.data.u8[0] == ANDROID_FLASH_MODE_TORCH);
++        if (!keepTorch) {
++            (void)bridgeSetFlashlight(false, 0.0f, 1000);
++            mSessionTorchOn = false;
++        }
++    }
++
++    // Build capture result metadata.
++    HelperMetadata resultMd = req.settings;
++
++    const uint8_t aeState = ANDROID_CONTROL_AE_STATE_CONVERGED;
++    resultMd.update(ANDROID_CONTROL_AE_STATE, &aeState, 1);
++
++    const uint8_t awbState = ANDROID_CONTROL_AWB_STATE_CONVERGED;
++    resultMd.update(ANDROID_CONTROL_AWB_STATE, &awbState, 1);
++
++    uint8_t afMode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
++    camera_metadata_entry afModeEntry = req.settings.find(ANDROID_CONTROL_AF_MODE);
++    if (afModeEntry.count >= 1) {
++        afMode = afModeEntry.data.u8[0];
++    }
++    camera_metadata_entry afTrigEntry = req.settings.find(ANDROID_CONTROL_AF_TRIGGER);
++    if (afTrigEntry.count >= 1) {
++        if (afTrigEntry.data.u8[0] == ANDROID_CONTROL_AF_TRIGGER_START) {
++            mAfLocked = true;
++        } else if (afTrigEntry.data.u8[0] == ANDROID_CONTROL_AF_TRIGGER_CANCEL) {
++            mAfLocked = false;
++        }
++    }
++    uint8_t afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
++    if (afMode == ANDROID_CONTROL_AF_MODE_OFF) {
++        afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
++    } else if (mAfLocked) {
++        afState = ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
++    } else if (afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE ||
++               afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO) {
++        afState = ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED;
++    }
++    resultMd.update(ANDROID_CONTROL_AF_STATE, &afState, 1);
++
++    resultMd.update(ANDROID_FLASH_STATE, &flashState, 1);
++
++    const uint8_t lensState = ANDROID_LENS_STATE_STATIONARY;
++    resultMd.update(ANDROID_LENS_STATE, &lensState, 1);
++
++    const uint8_t pipelineDepth = 4;
++    resultMd.update(ANDROID_REQUEST_PIPELINE_DEPTH, &pipelineDepth, 1);
++
++    if (!resultMd.exists(ANDROID_SCALER_CROP_REGION)) {
++        const int32_t crop[4] = {0, 0, BlancCameraDevice::kActiveArrayWidth,
++                                 BlancCameraDevice::kActiveArrayHeight};
++        resultMd.update(ANDROID_SCALER_CROP_REGION, crop, 4);
++    }
++
++    resultMd.update(ANDROID_SENSOR_TIMESTAMP, &shutterTsNs, 1);
++
++    const uint8_t shadingMapMode = ANDROID_STATISTICS_LENS_SHADING_MAP_MODE_OFF;
++    resultMd.update(ANDROID_STATISTICS_LENS_SHADING_MAP_MODE, &shadingMapMode, 1);
++
++    const uint8_t flicker = ANDROID_STATISTICS_SCENE_FLICKER_NONE;
++    resultMd.update(ANDROID_STATISTICS_SCENE_FLICKER, &flicker, 1);
++
++    resultMd.sort();
++    sendCaptureResult(req.frameNumber, &resultMd, std::move(outBufs));
++}
++
++bool BlancCameraDeviceSession::fillOutputBuffer(const BridgeFrame& frame,
++                                                const HelperMetadata& settings,
++                                                QueuedBuffer& qb,
++                                                ::android::base::unique_fd* releaseFenceOut) {
++    releaseFenceOut->reset();
++
++    if (qb.handle == nullptr) {
++        return false;
++    }
++
++    if (qb.acquireFence.ok()) {
++        if (::sync_wait(qb.acquireFence.get(), kAcquireFenceTimeoutMs) != 0) {
++            ALOGW("sync_wait timeout on stream %d buffer %lld", qb.streamId,
++                  static_cast<long long>(qb.bufferId));
++            // Per spec: un-waited acquireFence must be returned as releaseFence.
++            *releaseFenceOut = std::move(qb.acquireFence);
++            return false;
++        }
++        qb.acquireFence.reset();
++    }
++
++    const int dstW = qb.stream.width;
++    const int dstH = qb.stream.height;
++    const uint32_t lockUsage = static_cast<uint32_t>(BufferUsage::CPU_WRITE_OFTEN);
++
++    // Fast path: direct NV12 -> NV12 copy when geometry matches and target is YCBCR_420_888.
++    if (frame.format == "NV12" && frame.width == dstW && frame.height == dstH &&
++        (qb.stream.overrideFormat == PixelFormat::YCBCR_420_888 ||
++         qb.stream.overrideFormat == PixelFormat::YV12)) {
++        android_ycbcr ycbcr {};
++        ::android::Rect bounds(0, 0, dstW, dstH);
++        if (GraphicBufferMapper::get().lockYCbCr(qb.handle, lockUsage, bounds, &ycbcr) ==
++            ::android::OK) {
++            const auto* cbAddr = reinterpret_cast<const uint8_t*>(ycbcr.cb);
++            const auto* crAddr = reinterpret_cast<const uint8_t*>(ycbcr.cr);
++            bool copied = false;
++            if (ycbcr.y && ycbcr.cb && ycbcr.cr && ycbcr.chroma_step == 2 &&
++                cbAddr < crAddr && (crAddr - cbAddr) == 1) {
++                const int srcYStride = std::max(frame.stride, (frame.width + 3) & ~3);
++                const int srcUvStride = (frame.uvStride > 0) ? frame.uvStride : srcYStride;
++                const size_t srcUvOff =
++                        (frame.uvOffset > 0)
++                                ? static_cast<size_t>(frame.uvOffset)
++                                : static_cast<size_t>(srcYStride) * static_cast<size_t>(dstH);
++                const size_t uvBytes =
++                        static_cast<size_t>(srcUvStride) * static_cast<size_t>((dstH + 1) / 2);
++                if (srcUvOff + uvBytes <= frame.data.size()) {
++                    copied = (libyuv::NV12Copy(frame.data.data(), srcYStride,
++                                               frame.data.data() + srcUvOff, srcUvStride,
++                                               static_cast<uint8_t*>(ycbcr.y),
++                                               static_cast<int>(ycbcr.ystride),
++                                               static_cast<uint8_t*>(ycbcr.cb),
++                                               static_cast<int>(ycbcr.cstride), dstW, dstH) == 0);
++                }
++            }
++            if (!copied) {
++                I420Image srcI420;
++                if (convertBridgeFrameToI420(frame, &srcI420)) {
++                    copied = writeI420ToYCbCrGralloc(srcI420, ycbcr);
++                }
++            }
++            int relFd = -1;
++            GraphicBufferMapper::get().unlockAsync(qb.handle, &relFd);
++            if (relFd >= 0) {
++                releaseFenceOut->reset(relFd);
++            }
++            return copied;
++        }
++        ALOGE("lockYCbCr failed on stream %d (%dx%d)", qb.streamId, dstW, dstH);
++        return false;
++    }
++
++    I420Image srcI420;
++    if (!convertBridgeFrameToI420(frame, &srcI420)) {
++        return false;
++    }
++
++    I420Image scaledI420;
++    const I420Image* targetImg = &srcI420;
++    if (srcI420.width != dstW || srcI420.height != dstH) {
++        if (!cropAndScaleI420(srcI420, dstW, dstH, &scaledI420)) {
++            return false;
++        }
++        targetImg = &scaledI420;
++    }
++
++    switch (qb.stream.overrideFormat) {
++        case PixelFormat::RGBA_8888: {
++            void* vaddr = nullptr;
++            ::android::Rect bounds(0, 0, dstW, dstH);
++            if (GraphicBufferMapper::get().lock(qb.handle, lockUsage, bounds, &vaddr) !=
++                        ::android::OK ||
++                vaddr == nullptr) {
++                ALOGE("lock(RGBA_8888) failed on stream %d (%dx%d)", qb.streamId, dstW, dstH);
++                return false;
++            }
++
++            int dstStrideBytes = dstW * 4;
++            std::vector<::android::ui::PlaneLayout> layouts;
++            if (GraphicBufferMapper::get().getPlaneLayouts(qb.handle, &layouts) == ::android::OK &&
++                layouts.size() == 1 && layouts[0].strideInBytes >= dstW * 4) {
++                dstStrideBytes = static_cast<int>(layouts[0].strideInBytes);
++            }
++
++            // HAL_PIXEL_FORMAT_RGBA_8888 is [R,G,B,A] in memory == libyuv ABGR.
++            int rc = libyuv::I420ToABGR(targetImg->yPlane(), targetImg->yStride,
++                                        targetImg->uPlane(), targetImg->uvStride,
++                                        targetImg->vPlane(), targetImg->uvStride,
++                                        static_cast<uint8_t*>(vaddr), dstStrideBytes, dstW, dstH);
++
++            int relFd = -1;
++            GraphicBufferMapper::get().unlockAsync(qb.handle, &relFd);
++            if (relFd >= 0) {
++                releaseFenceOut->reset(relFd);
++            }
++            return rc == 0;
++        }
++
++        case PixelFormat::YCBCR_420_888:
++        case PixelFormat::YV12: {
++            android_ycbcr ycbcr {};
++            ::android::Rect bounds(0, 0, dstW, dstH);
++            if (GraphicBufferMapper::get().lockYCbCr(qb.handle, lockUsage, bounds, &ycbcr) !=
++                ::android::OK) {
++                ALOGE("lockYCbCr failed on stream %d (%dx%d)", qb.streamId, dstW, dstH);
++                return false;
++            }
++
++            bool ok = writeI420ToYCbCrGralloc(*targetImg, ycbcr);
++
++            int relFd = -1;
++            GraphicBufferMapper::get().unlockAsync(qb.handle, &relFd);
++            if (relFd >= 0) {
++                releaseFenceOut->reset(relFd);
++            }
++            return ok;
++        }
++
++        case PixelFormat::BLOB: {
++            uint64_t grallocWidth = 0;
++            size_t blobBufSize = static_cast<size_t>(BlancCameraDevice::kMaxJpegBufferSize);
++            if (GraphicBufferMapper::get().getWidth(qb.handle, &grallocWidth) == ::android::OK &&
++                grallocWidth > sizeof(CameraBlob)) {
++                blobBufSize = static_cast<size_t>(grallocWidth);
++            } else if (qb.stream.bufferSize > static_cast<int32_t>(sizeof(CameraBlob))) {
++                blobBufSize = static_cast<size_t>(qb.stream.bufferSize);
++            }
++
++            void* vaddr = nullptr;
++            ::android::Rect bounds(0, 0, static_cast<int32_t>(blobBufSize), 1);
++            if (GraphicBufferMapper::get().lock(qb.handle, lockUsage, bounds, &vaddr) !=
++                        ::android::OK ||
++                vaddr == nullptr) {
++                ALOGE("lock(BLOB, %zu) failed on stream %d", blobBufSize, qb.streamId);
++                return false;
++            }
++
++            int jpegQuality = 90;
++            camera_metadata_ro_entry qEntry = settings.find(ANDROID_JPEG_QUALITY);
++            if (qEntry.count >= 1) {
++                jpegQuality = static_cast<int>(qEntry.data.u8[0]);
++            }
++
++            std::vector<uint8_t> app1;
++            const bool isFront = (mDevice->bridgeInfo().facing == "front");
++            (void)buildExifApp1(*targetImg, settings, mDevice->hasFlash(), mSessionTorchOn,
++                                isFront, &app1);
++
++            const size_t maxJpegBytes = blobBufSize - sizeof(CameraBlob);
++            size_t jpegSize = 0;
++            bool ok = encodeI420ToJpeg(*targetImg, jpegQuality,
++                                       app1.empty() ? nullptr : app1.data(), app1.size(),
++                                       static_cast<uint8_t*>(vaddr), maxJpegBytes, &jpegSize);
++            if (ok) {
++                CameraBlob trailer {};
++                trailer.blobId = CameraBlobId::JPEG;
++                trailer.blobSizeBytes = static_cast<int32_t>(jpegSize);
++                uint8_t* dstTrailer =
++                        static_cast<uint8_t*>(vaddr) + blobBufSize - sizeof(CameraBlob);
++                std::memcpy(dstTrailer, &trailer, sizeof(CameraBlob));
++            } else {
++                ALOGE("JPEG encode failed for stream %d (%dx%d, cap=%zu)", qb.streamId, dstW, dstH,
++                      maxJpegBytes);
++            }
++
++            int relFd = -1;
++            GraphicBufferMapper::get().unlockAsync(qb.handle, &relFd);
++            if (relFd >= 0) {
++                releaseFenceOut->reset(relFd);
++            }
++            return ok;
++        }
++
++        default:
++            ALOGE("Unsupported stream overrideFormat 0x%x",
++                  static_cast<uint32_t>(qb.stream.overrideFormat));
++            return false;
++    }
++}
++
++void BlancCameraDeviceSession::notifyShutter(int32_t frameNumber, int64_t timestampNs) {
++    if (!mCallback) return;
++    ShutterMsg shutter {};
++    shutter.frameNumber = frameNumber;
++    shutter.timestamp = timestampNs;
++    shutter.readoutTimestamp = 0;
++    NotifyMsg msg;
++    msg.set<NotifyMsg::Tag::shutter>(shutter);
++    mCallback->notify({msg});
++}
++
++void BlancCameraDeviceSession::notifyError(int32_t frameNumber, int32_t streamId,
++                                           ErrorCode code) {
++    if (!mCallback) return;
++    ErrorMsg err {};
++    err.frameNumber = frameNumber;
++    err.errorStreamId = streamId;
++    err.errorCode = code;
++    NotifyMsg msg;
++    msg.set<NotifyMsg::Tag::error>(err);
++    mCallback->notify({msg});
++}
++
++void BlancCameraDeviceSession::sendCaptureResult(int32_t frameNumber,
++                                                 const HelperMetadata* metadata,
++                                                 std::vector<StreamBuffer> outputBuffers) {
++    if (!mCallback) return;
++
++    CaptureResult result;
++    result.frameNumber = frameNumber;
++    result.outputBuffers = std::move(outputBuffers);
++    result.inputBuffer.streamId = -1;
++    result.inputBuffer.bufferId = 0;
++    result.partialResult = (metadata != nullptr) ? 1 : 0;
++
++    std::lock_guard<std::mutex> lk(mResultCallbackMutex);
++    if (metadata != nullptr) {
++        const camera_metadata_t* raw = metadata->getAndLock();
++        if (raw != nullptr) {
++            const size_t size = get_camera_metadata_size(raw);
++            if (size > 0 && mResultQueue != nullptr &&
++                mResultQueue->write(reinterpret_cast<const int8_t*>(raw), size)) {
++                result.fmqResultSize = static_cast<int64_t>(size);
++                result.result.metadata.clear();
++            } else {
++                const auto* begin = reinterpret_cast<const uint8_t*>(raw);
++                result.fmqResultSize = 0;
++                result.result.metadata.assign(begin, begin + size);
++            }
++            metadata->unlock(raw);
++        }
++    }
++
++    std::vector<CaptureResult> batch;
++    batch.push_back(std::move(result));
++    mCallback->processCaptureResult(batch);
++}
++
++binder_status_t BlancCameraDeviceSession::dump(int fd, const char** /*args*/,
++                                               uint32_t /*numArgs*/) {
++    dprintf(fd, "    Session closed=%d flushing=%d streamRunning=%d negotiated=%dx%d (%s)\n",
++            mClosed.load() ? 1 : 0, mFlushing.load() ? 1 : 0,
++            mBridgeStream.isRunning() ? 1 : 0, mBridgeStream.negotiatedWidth(),
++            mBridgeStream.negotiatedHeight(), mBridgeStream.negotiatedFormat().c_str());
++    return STATUS_OK;
++}
++
++}  // namespace aidl::android::hardware::camera::blanc
+diff --git a/camera/BlancCameraDeviceSession.h b/camera/BlancCameraDeviceSession.h
+new file mode 100644
+index 0000000..082550f
+--- /dev/null
++++ b/camera/BlancCameraDeviceSession.h
+@@ -0,0 +1,220 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#pragma once
++
++#include "BridgeCameraClient.h"
++
++#include <CameraMetadata.h>
++#include <aidl/android/hardware/camera/common/Status.h>
++#include <aidl/android/hardware/camera/device/BnCameraDeviceSession.h>
++#include <aidl/android/hardware/camera/device/BufferCache.h>
++#include <aidl/android/hardware/camera/device/CameraMetadata.h>
++#include <aidl/android/hardware/camera/device/CameraOfflineSessionInfo.h>
++#include <aidl/android/hardware/camera/device/CaptureRequest.h>
++#include <aidl/android/hardware/camera/device/CaptureResult.h>
++#include <aidl/android/hardware/camera/device/ConfigureStreamsRet.h>
++#include <aidl/android/hardware/camera/device/HalStream.h>
++#include <aidl/android/hardware/camera/device/ICameraDeviceCallback.h>
++#include <aidl/android/hardware/camera/device/ICameraOfflineSession.h>
++#include <aidl/android/hardware/camera/device/RequestTemplate.h>
++#include <aidl/android/hardware/camera/device/Stream.h>
++#include <aidl/android/hardware/camera/device/StreamBuffer.h>
++#include <aidl/android/hardware/camera/device/StreamConfiguration.h>
++#include <aidl/android/hardware/common/fmq/MQDescriptor.h>
++#include <aidl/android/hardware/common/fmq/SynchronizedReadWrite.h>
++#include <aidl/android/hardware/graphics/common/BufferUsage.h>
++#include <aidl/android/hardware/graphics/common/Dataspace.h>
++#include <aidl/android/hardware/graphics/common/PixelFormat.h>
++#include <android-base/unique_fd.h>
++#include <cutils/native_handle.h>
++#include <fmq/AidlMessageQueue.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++namespace aidl::android::hardware::camera::blanc {
++
++class BlancCameraDevice;
++
++class BlancCameraDeviceSession final
++    : public ::aidl::android::hardware::camera::device::BnCameraDeviceSession {
++  public:
++    BlancCameraDeviceSession(
++            std::shared_ptr<BlancCameraDevice> device,
++            std::shared_ptr<::aidl::android::hardware::camera::device::ICameraDeviceCallback>
++                    callback);
++    ~BlancCameraDeviceSession() override;
++
++    bool isInitFailed() const { return mInitFailed; }
++    bool isClosed() const { return mClosed.load(); }
++
++    // ICameraDeviceSession V3 interface
++    ::ndk::ScopedAStatus close() override;
++    ::ndk::ScopedAStatus configureStreams(
++            const ::aidl::android::hardware::camera::device::StreamConfiguration&
++                    in_requestedConfiguration,
++            std::vector<::aidl::android::hardware::camera::device::HalStream>* _aidl_return)
++            override;
++    ::ndk::ScopedAStatus constructDefaultRequestSettings(
++            ::aidl::android::hardware::camera::device::RequestTemplate in_type,
++            ::aidl::android::hardware::camera::device::CameraMetadata* _aidl_return) override;
++    ::ndk::ScopedAStatus flush() override;
++    ::ndk::ScopedAStatus getCaptureRequestMetadataQueue(
++            ::aidl::android::hardware::common::fmq::MQDescriptor<
++                    int8_t, ::aidl::android::hardware::common::fmq::SynchronizedReadWrite>*
++                    _aidl_return) override;
++    ::ndk::ScopedAStatus getCaptureResultMetadataQueue(
++            ::aidl::android::hardware::common::fmq::MQDescriptor<
++                    int8_t, ::aidl::android::hardware::common::fmq::SynchronizedReadWrite>*
++                    _aidl_return) override;
++    ::ndk::ScopedAStatus isReconfigurationRequired(
++            const ::aidl::android::hardware::camera::device::CameraMetadata& in_oldSessionParams,
++            const ::aidl::android::hardware::camera::device::CameraMetadata& in_newSessionParams,
++            bool* _aidl_return) override;
++    ::ndk::ScopedAStatus processCaptureRequest(
++            const std::vector<::aidl::android::hardware::camera::device::CaptureRequest>&
++                    in_requests,
++            const std::vector<::aidl::android::hardware::camera::device::BufferCache>&
++                    in_cachesToRemove,
++            int32_t* _aidl_return) override;
++    ::ndk::ScopedAStatus signalStreamFlush(const std::vector<int32_t>& in_streamIds,
++                                           int32_t in_streamConfigCounter) override;
++    ::ndk::ScopedAStatus switchToOffline(
++            const std::vector<int32_t>& in_streamsToKeep,
++            ::aidl::android::hardware::camera::device::CameraOfflineSessionInfo*
++                    out_offlineSessionInfo,
++            std::shared_ptr<::aidl::android::hardware::camera::device::ICameraOfflineSession>*
++                    _aidl_return) override;
++    ::ndk::ScopedAStatus repeatingRequestEnd(int32_t in_frameNumber,
++                                             const std::vector<int32_t>& in_streamIds) override;
++    ::ndk::ScopedAStatus configureStreamsV2(
++            const ::aidl::android::hardware::camera::device::StreamConfiguration&
++                    in_requestedConfiguration,
++            ::aidl::android::hardware::camera::device::ConfigureStreamsRet* _aidl_return) override;
++
++    binder_status_t dump(int fd, const char** args, uint32_t numArgs) override;
++
++  private:
++    struct ConfiguredStream {
++        int32_t id = -1;
++        int32_t width = 0;
++        int32_t height = 0;
++        int32_t bufferSize = 0;
++        ::aidl::android::hardware::graphics::common::PixelFormat requestedFormat =
++                ::aidl::android::hardware::graphics::common::PixelFormat::UNSPECIFIED;
++        ::aidl::android::hardware::graphics::common::PixelFormat overrideFormat =
++                ::aidl::android::hardware::graphics::common::PixelFormat::UNSPECIFIED;
++        ::aidl::android::hardware::graphics::common::BufferUsage producerUsage =
++                static_cast<::aidl::android::hardware::graphics::common::BufferUsage>(0);
++        ::aidl::android::hardware::graphics::common::Dataspace dataSpace =
++                ::aidl::android::hardware::graphics::common::Dataspace::UNKNOWN;
++    };
++
++    struct QueuedBuffer {
++        int32_t streamId = -1;
++        int64_t bufferId = 0;
++        buffer_handle_t handle = nullptr;
++        ::android::base::unique_fd acquireFence;
++        ConfiguredStream stream;
++    };
++
++    struct QueuedRequest {
++        int32_t frameNumber = 0;
++        ::android::hardware::camera::common::helper::CameraMetadata settings;
++        std::vector<QueuedBuffer> buffers;
++    };
++
++    using MetadataQueue = ::android::AidlMessageQueue<
++            int8_t, ::aidl::android::hardware::common::fmq::SynchronizedReadWrite>;
++
++    void closeImpl();
++    void flushImpl();
++    void removeBufferCachesLocked(
++            const std::vector<::aidl::android::hardware::camera::device::BufferCache>&
++                    cachesToRemove);
++    void freeStreamBuffersLocked(int32_t streamId);
++    void freeAllBuffersLocked();
++
++    ::aidl::android::hardware::camera::common::Status processOneRequestLocked(
++            const ::aidl::android::hardware::camera::device::CaptureRequest& request);
++
++    void workerLoop();
++    void processQueuedRequest(QueuedRequest& req);
++    void abortQueuedRequest(QueuedRequest& req);
++
++    bool fillOutputBuffer(const BridgeFrame& frame,
++                          const ::android::hardware::camera::common::helper::CameraMetadata&
++                                  settings,
++                          QueuedBuffer& qb,
++                          ::android::base::unique_fd* releaseFenceOut);
++
++    void notifyShutter(int32_t frameNumber, int64_t timestampNs);
++    void notifyError(int32_t frameNumber, int32_t streamId,
++                     ::aidl::android::hardware::camera::device::ErrorCode code);
++    void sendCaptureResult(
++            int32_t frameNumber,
++            const ::android::hardware::camera::common::helper::CameraMetadata* metadata,
++            std::vector<::aidl::android::hardware::camera::device::StreamBuffer> outputBuffers);
++
++    void updateSessionFlash(
++            const ::android::hardware::camera::common::helper::CameraMetadata& settings,
++            bool hasStillCapture, uint8_t* flashStateOut);
++
++    std::shared_ptr<BlancCameraDevice> mDevice;
++    std::shared_ptr<::aidl::android::hardware::camera::device::ICameraDeviceCallback> mCallback;
++
++    std::unique_ptr<MetadataQueue> mRequestQueue;
++    std::unique_ptr<MetadataQueue> mResultQueue;
++    std::mutex mResultCallbackMutex;
++
++    bool mInitFailed = false;
++    std::atomic<bool> mClosed{false};
++    std::atomic<bool> mFlushing{false};
++    std::atomic<bool> mStopWorker{false};
++
++    // Serializes close() lifecycle against concurrent close() / destructor.
++    std::mutex mCloseMutex;
++
++    // Serializes configureStreams / flush / close / processCaptureRequest.
++    std::mutex mInterfaceMutex;
++
++    // Stream table + imported buffer handle cache (protected by mStateMutex).
++    std::mutex mStateMutex;
++    std::unordered_map<int32_t, ConfiguredStream> mStreams;
++    std::unordered_map<int32_t, std::unordered_map<int64_t, buffer_handle_t>> mBufferCache;
++    int32_t mLastStreamConfigCounter = -1;
++    bool mFirstRequest = true;
++    ::android::hardware::camera::common::helper::CameraMetadata mLastRequestSettings;
++
++    // Capture request queue + worker thread synchronization.
++    std::mutex mQueueMutex;
++    std::condition_variable mQueueCv;
++    std::condition_variable mIdleCv;
++    std::deque<QueuedRequest> mRequestQueueList;
++    bool mWorkerBusy = false;
++    std::thread mWorkerThread;
++
++    // Active host PipeWire camera stream (protected by mStreamMutex).
++    std::mutex mStreamMutex;
++    BridgeCameraStream mBridgeStream;
++    int mStreamReqWidth = 0;
++    int mStreamReqHeight = 0;
++    uint64_t mLastDeliveredSeq = 0;
++    int64_t mLastShutterTsNs = 0;
++
++    // 3A / flash session state (worker thread only + close).
++    bool mAfLocked = false;
++    bool mSessionTorchOn = false;
++};
++
++}  // namespace aidl::android::hardware::camera::blanc
+diff --git a/camera/BlancCameraProvider.cpp b/camera/BlancCameraProvider.cpp
+new file mode 100644
+index 0000000..fb6617b
+--- /dev/null
++++ b/camera/BlancCameraProvider.cpp
+@@ -0,0 +1,471 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "blanc-camera-provider"
++
++#include "BlancCameraProvider.h"
++#include "BlancCameraDevice.h"
++
++#include <log/log.h>
++
++#include <chrono>
++#include <cstdio>
++
++namespace aidl::android::hardware::camera::blanc {
++
++using ::aidl::android::hardware::camera::common::CameraDeviceStatus;
++using ::aidl::android::hardware::camera::common::Status;
++using ::aidl::android::hardware::camera::common::TorchModeStatus;
++using ::aidl::android::hardware::camera::common::VendorTagSection;
++using ::aidl::android::hardware::camera::device::ICameraDevice;
++using ::aidl::android::hardware::camera::provider::CameraIdAndStreamCombination;
++using ::aidl::android::hardware::camera::provider::ConcurrentCameraIdCombination;
++using ::aidl::android::hardware::camera::provider::ICameraProviderCallback;
++using ::ndk::ScopedAStatus;
++
++namespace {
++
++constexpr const char* kDeviceNamePrefix = "device@1.3/internal/";
++constexpr int kInitialRetryAttempts = 8;
++constexpr int kInitialRetryDelayMs = 250;
++constexpr int kBackgroundRetryIntervalMs = 3000;
++
++ScopedAStatus fromStatus(Status status) {
++    if (status == Status::OK) {
++        return ScopedAStatus::ok();
++    }
++    return ScopedAStatus::fromServiceSpecificError(static_cast<int32_t>(status));
++}
++
++}  // namespace
++
++BlancCameraProvider::BlancCameraProvider() = default;
++
++BlancCameraProvider::~BlancCameraProvider() {
++    mStopDiscovery = true;
++    mDiscoveryCv.notify_all();
++    if (mDiscoveryThread.joinable()) {
++        mDiscoveryThread.join();
++    }
++}
++
++void BlancCameraProvider::initialize() {
++    bool foundAny = false;
++    for (int attempt = 0; attempt < kInitialRetryAttempts; ++attempt) {
++        {
++            std::lock_guard<std::mutex> lk(mLock);
++            std::vector<std::string> added;
++            if (refreshCamerasLocked(&added) && !mOrderedDeviceNames.empty()) {
++                foundAny = true;
++                break;
++            }
++        }
++        if (attempt + 1 < kInitialRetryAttempts) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(kInitialRetryDelayMs));
++        }
++    }
++
++    if (foundAny) {
++        std::lock_guard<std::mutex> lk(mLock);
++        ALOGI("Enumerated %zu PipeWire camera(s) from %s", mOrderedDeviceNames.size(),
++              kCameraBridgeSockPath);
++    } else {
++        ALOGW("No cameras reported yet by %s; starting background discovery retry thread",
++              kCameraBridgeSockPath);
++        mDiscoveryThread = std::thread(&BlancCameraProvider::discoveryLoop, this);
++    }
++}
++
++bool BlancCameraProvider::refreshCamerasLocked(std::vector<std::string>* newlyAdded) {
++    std::vector<BridgeCameraInfo> infos;
++    if (!bridgeListCameras(&infos, 3500)) {
++        return false;
++    }
++    if (infos.empty()) {
++        return true;
++    }
++
++    auto selfWeak = ref<BlancCameraProvider>();
++    for (size_t i = 0; i < infos.size(); ++i) {
++        const std::string cameraId = std::to_string(i);
++        const std::string deviceName = std::string(kDeviceNamePrefix) + cameraId;
++        if (mCameras.find(deviceName) != mCameras.end()) {
++            continue;
++        }
++
++        const bool hasFlash = (infos[i].facing == "back");
++        CameraEntry entry;
++        entry.deviceName = deviceName;
++        entry.cameraId = cameraId;
++        entry.bridgeInfo = infos[i];
++        entry.hasFlash = hasFlash;
++        entry.device = ndk::SharedRefBase::make<BlancCameraDevice>(
++                selfWeak, deviceName, cameraId, infos[i], hasFlash);
++
++        ALOGI("Registered %s -> pw='%s' facing=%s rotation=%d flash=%s sensor='%s'",
++              deviceName.c_str(), infos[i].id.c_str(), infos[i].facing.c_str(),
++              infos[i].rotation, hasFlash ? "true" : "false", infos[i].sensor.c_str());
++
++        mOrderedDeviceNames.push_back(deviceName);
++        mCameras.emplace(deviceName, std::move(entry));
++        if (newlyAdded) {
++            newlyAdded->push_back(deviceName);
++        }
++    }
++    return true;
++}
++
++void BlancCameraProvider::discoveryLoop() {
++    while (!mStopDiscovery.load()) {
++        {
++            std::unique_lock<std::mutex> dlk(mDiscoveryMutex);
++            mDiscoveryCv.wait_for(dlk, std::chrono::milliseconds(kBackgroundRetryIntervalMs),
++                                  [this]() { return mStopDiscovery.load(); });
++        }
++        if (mStopDiscovery.load()) {
++            break;
++        }
++
++        std::vector<std::string> newlyAdded;
++        std::shared_ptr<ICameraProviderCallback> cb;
++        std::vector<std::pair<std::string, bool>> flashNotify;
++        bool done = false;
++        {
++            std::lock_guard<std::mutex> lk(mLock);
++            if (!mOrderedDeviceNames.empty()) {
++                done = true;
++            } else if (refreshCamerasLocked(&newlyAdded) && !newlyAdded.empty()) {
++                cb = mCallback;
++                for (const auto& name : newlyAdded) {
++                    auto it = mCameras.find(name);
++                    if (it != mCameras.end()) {
++                        flashNotify.emplace_back(name, it->second.hasFlash);
++                    }
++                }
++                done = true;
++            }
++        }
++
++        if (cb) {
++            for (const auto& [name, hasFlash] : flashNotify) {
++                ALOGI("Hot-publishing delayed camera %s to cameraserver", name.c_str());
++                cb->cameraDeviceStatusChange(name, CameraDeviceStatus::PRESENT);
++                if (hasFlash) {
++                    cb->torchModeStatusChange(name, TorchModeStatus::AVAILABLE_OFF);
++                }
++            }
++        }
++
++        if (done) {
++            break;
++        }
++    }
++}
++
++ScopedAStatus BlancCameraProvider::setCallback(
++        const std::shared_ptr<ICameraProviderCallback>& in_callback) {
++    if (in_callback == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++
++    std::lock_guard<std::mutex> lk(mLock);
++    mCallback = in_callback;
++    // One quick refresh in case cameras became ready right before setCallback().
++    if (mOrderedDeviceNames.empty()) {
++        std::vector<std::string> added;
++        refreshCamerasLocked(&added);
++    }
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraProvider::getVendorTags(std::vector<VendorTagSection>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    _aidl_return->clear();
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraProvider::getCameraIdList(std::vector<std::string>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    std::lock_guard<std::mutex> lk(mLock);
++    if (mOrderedDeviceNames.empty()) {
++        std::vector<std::string> added;
++        refreshCamerasLocked(&added);
++    }
++    *_aidl_return = mOrderedDeviceNames;
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraProvider::getCameraDeviceInterface(
++        const std::string& in_cameraDeviceName, std::shared_ptr<ICameraDevice>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    *_aidl_return = nullptr;
++
++    std::lock_guard<std::mutex> lk(mLock);
++    auto it = mCameras.find(in_cameraDeviceName);
++    if (it == mCameras.end() || it->second.device == nullptr) {
++        ALOGW("getCameraDeviceInterface: unknown device '%s'", in_cameraDeviceName.c_str());
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++
++    *_aidl_return = it->second.device;
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraProvider::notifyDeviceStateChange(int64_t in_deviceState) {
++    std::lock_guard<std::mutex> lk(mLock);
++    mDeviceState = in_deviceState;
++    ALOGI("notifyDeviceStateChange: state=0x%llx",
++          static_cast<unsigned long long>(in_deviceState));
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraProvider::getConcurrentCameraIds(
++        std::vector<ConcurrentCameraIdCombination>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    _aidl_return->clear();
++    return fromStatus(Status::OK);
++}
++
++ScopedAStatus BlancCameraProvider::isConcurrentStreamCombinationSupported(
++        const std::vector<CameraIdAndStreamCombination>& /*in_configs*/, bool* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return fromStatus(Status::ILLEGAL_ARGUMENT);
++    }
++    *_aidl_return = false;
++    return fromStatus(Status::OK);
++}
++
++void BlancCameraProvider::notifyTorchStatus(const std::string& deviceName, TorchModeStatus status) {
++    std::shared_ptr<ICameraProviderCallback> cb;
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        cb = mCallback;
++    }
++    if (cb != nullptr) {
++        cb->torchModeStatusChange(deviceName, status);
++    }
++}
++
++Status BlancCameraProvider::setTorchMode(const std::string& deviceName, bool enabled) {
++    int32_t levelToUse = kTorchDefaultStrengthLevel;
++    std::string prevTorchDevice;
++    bool wasOn = false;
++
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        auto it = mCameras.find(deviceName);
++        if (it == mCameras.end()) {
++            return Status::ILLEGAL_ARGUMENT;
++        }
++        if (!it->second.hasFlash) {
++            return Status::OPERATION_NOT_SUPPORTED;
++        }
++        if (!mOpenFlashDevices.empty()) {
++            return Status::CAMERA_IN_USE;
++        }
++        wasOn = !mActiveTorchDevice.empty();
++        prevTorchDevice = mActiveTorchDevice;
++        levelToUse = mTorchStrengthLevel;
++    }
++
++    float intensity = enabled ? (static_cast<float>(levelToUse) /
++                                 static_cast<float>(kTorchMaxStrengthLevel))
++                              : 0.0f;
++    bool rpcOk = bridgeSetFlashlight(enabled, intensity);
++    if (!rpcOk) {
++        if (!enabled && !wasOn) {
++            // Startup torch-off reset when host LED is already off or socket briefly busy.
++            ALOGW("setTorchMode(%s, false): bridge RPC failed while torch already off",
++                  deviceName.c_str());
++            return Status::OK;
++        }
++        return Status::INTERNAL_ERROR;
++    }
++
++    std::string turnedOffOther;
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        if (enabled) {
++            if (!mActiveTorchDevice.empty() && mActiveTorchDevice != deviceName) {
++                turnedOffOther = mActiveTorchDevice;
++            }
++            mActiveTorchDevice = deviceName;
++        } else {
++            if (mActiveTorchDevice == deviceName) {
++                mActiveTorchDevice.clear();
++            }
++            // Per AIDL spec, strength resets to default level when torch turns OFF.
++            mTorchStrengthLevel = kTorchDefaultStrengthLevel;
++        }
++    }
++
++    if (!turnedOffOther.empty()) {
++        notifyTorchStatus(turnedOffOther, TorchModeStatus::AVAILABLE_OFF);
++    }
++    notifyTorchStatus(deviceName,
++                      enabled ? TorchModeStatus::AVAILABLE_ON : TorchModeStatus::AVAILABLE_OFF);
++    ALOGI("setTorchMode(%s, %s, intensity=%.2f) OK", deviceName.c_str(),
++          enabled ? "ON" : "OFF", static_cast<double>(intensity));
++    return Status::OK;
++}
++
++Status BlancCameraProvider::turnOnTorchWithStrengthLevel(const std::string& deviceName,
++                                                         int32_t strengthLevel) {
++    if (strengthLevel < 1 || strengthLevel > kTorchMaxStrengthLevel) {
++        return Status::ILLEGAL_ARGUMENT;
++    }
++
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        auto it = mCameras.find(deviceName);
++        if (it == mCameras.end()) {
++            return Status::ILLEGAL_ARGUMENT;
++        }
++        if (!it->second.hasFlash) {
++            return Status::OPERATION_NOT_SUPPORTED;
++        }
++        if (!mOpenFlashDevices.empty()) {
++            return Status::CAMERA_IN_USE;
++        }
++    }
++
++    float intensity = static_cast<float>(strengthLevel) /
++                      static_cast<float>(kTorchMaxStrengthLevel);
++    if (!bridgeSetFlashlight(true, intensity)) {
++        return Status::INTERNAL_ERROR;
++    }
++
++    std::string turnedOffOther;
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        if (!mActiveTorchDevice.empty() && mActiveTorchDevice != deviceName) {
++            turnedOffOther = mActiveTorchDevice;
++        }
++        mActiveTorchDevice = deviceName;
++        mTorchStrengthLevel = strengthLevel;
++    }
++
++    if (!turnedOffOther.empty()) {
++        notifyTorchStatus(turnedOffOther, TorchModeStatus::AVAILABLE_OFF);
++    }
++    notifyTorchStatus(deviceName, TorchModeStatus::AVAILABLE_ON);
++    ALOGI("turnOnTorchWithStrengthLevel(%s, level=%d, intensity=%.2f) OK", deviceName.c_str(),
++          strengthLevel, static_cast<double>(intensity));
++    return Status::OK;
++}
++
++Status BlancCameraProvider::getTorchStrengthLevel(const std::string& deviceName,
++                                                  int32_t* outLevel) {
++    if (outLevel == nullptr) {
++        return Status::ILLEGAL_ARGUMENT;
++    }
++    std::lock_guard<std::mutex> lk(mLock);
++    auto it = mCameras.find(deviceName);
++    if (it == mCameras.end()) {
++        return Status::ILLEGAL_ARGUMENT;
++    }
++    if (!it->second.hasFlash) {
++        return Status::OPERATION_NOT_SUPPORTED;
++    }
++    *outLevel = (mActiveTorchDevice == deviceName) ? mTorchStrengthLevel
++                                                   : kTorchDefaultStrengthLevel;
++    return Status::OK;
++}
++
++void BlancCameraProvider::onDeviceOpened(const std::string& deviceName, bool hasFlash) {
++    if (!hasFlash) return;
++
++    std::vector<std::string> flashDevices;
++    bool hadTorchOn = false;
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        bool firstFlashOpen = mOpenFlashDevices.empty();
++        mOpenFlashDevices.insert(deviceName);
++        if (!mActiveTorchDevice.empty()) {
++            hadTorchOn = true;
++            mActiveTorchDevice.clear();
++            mTorchStrengthLevel = kTorchDefaultStrengthLevel;
++        }
++        if (firstFlashOpen) {
++            for (const auto& [name, entry] : mCameras) {
++                if (entry.hasFlash) {
++                    flashDevices.push_back(name);
++                }
++            }
++        }
++    }
++
++    if (hadTorchOn) {
++        (void)bridgeSetFlashlight(false, 0.0f);
++    }
++    for (const auto& name : flashDevices) {
++        notifyTorchStatus(name, TorchModeStatus::NOT_AVAILABLE);
++    }
++}
++
++void BlancCameraProvider::onDeviceClosed(const std::string& deviceName, bool hasFlash) {
++    if (!hasFlash) return;
++
++    std::vector<std::string> flashDevices;
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        mOpenFlashDevices.erase(deviceName);
++        if (mOpenFlashDevices.empty()) {
++            mActiveTorchDevice.clear();
++            mTorchStrengthLevel = kTorchDefaultStrengthLevel;
++            for (const auto& [name, entry] : mCameras) {
++                if (entry.hasFlash) {
++                    flashDevices.push_back(name);
++                }
++            }
++        }
++    }
++
++    if (!flashDevices.empty()) {
++        (void)bridgeSetFlashlight(false, 0.0f);
++        for (const auto& name : flashDevices) {
++            notifyTorchStatus(name, TorchModeStatus::AVAILABLE_OFF);
++        }
++    }
++}
++
++binder_status_t BlancCameraProvider::dump(int fd, const char** args, uint32_t numArgs) {
++    std::vector<std::shared_ptr<BlancCameraDevice>> devices;
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        dprintf(fd, "BlancCameraProvider (socket=%s, devices=%zu, deviceState=0x%llx)\n",
++                kCameraBridgeSockPath, mOrderedDeviceNames.size(),
++                static_cast<unsigned long long>(mDeviceState));
++        dprintf(fd, "  activeTorch='%s' strength=%d/%d openFlashDevices=%zu\n",
++                mActiveTorchDevice.c_str(), mTorchStrengthLevel, kTorchMaxStrengthLevel,
++                mOpenFlashDevices.size());
++        for (const auto& name : mOrderedDeviceNames) {
++            auto it = mCameras.find(name);
++            if (it != mCameras.end()) {
++                dprintf(fd, "  - %s: pw='%s' facing=%s rot=%d flash=%d sensor='%s'\n",
++                        name.c_str(), it->second.bridgeInfo.id.c_str(),
++                        it->second.bridgeInfo.facing.c_str(), it->second.bridgeInfo.rotation,
++                        it->second.hasFlash ? 1 : 0, it->second.bridgeInfo.sensor.c_str());
++                if (it->second.device) {
++                    devices.push_back(it->second.device);
++                }
++            }
++        }
++    }
++    for (const auto& dev : devices) {
++        dev->dump(fd, args, numArgs);
++    }
++    return STATUS_OK;
++}
++
++}  // namespace aidl::android::hardware::camera::blanc
+diff --git a/camera/BlancCameraProvider.h b/camera/BlancCameraProvider.h
+new file mode 100644
+index 0000000..3eedbc5
+--- /dev/null
++++ b/camera/BlancCameraProvider.h
+@@ -0,0 +1,117 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#pragma once
++
++#include "BridgeCameraClient.h"
++
++#include <aidl/android/hardware/camera/common/CameraDeviceStatus.h>
++#include <aidl/android/hardware/camera/common/Status.h>
++#include <aidl/android/hardware/camera/common/TorchModeStatus.h>
++#include <aidl/android/hardware/camera/common/VendorTagSection.h>
++#include <aidl/android/hardware/camera/device/ICameraDevice.h>
++#include <aidl/android/hardware/camera/provider/BnCameraProvider.h>
++#include <aidl/android/hardware/camera/provider/CameraIdAndStreamCombination.h>
++#include <aidl/android/hardware/camera/provider/ConcurrentCameraIdCombination.h>
++#include <aidl/android/hardware/camera/provider/ICameraProviderCallback.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace aidl::android::hardware::camera::blanc {
++
++class BlancCameraDevice;
++
++class BlancCameraProvider final
++    : public ::aidl::android::hardware::camera::provider::BnCameraProvider {
++  public:
++    static constexpr int32_t kTorchDefaultStrengthLevel = 8;  // maps to 0.8 intensity
++    static constexpr int32_t kTorchMaxStrengthLevel = 10;     // maps to 1.0 intensity
++
++    BlancCameraProvider();
++    ~BlancCameraProvider() override;
++
++    // Starts initial discovery (bounded retry) and background discovery fallback if empty.
++    void initialize();
++
++    // ICameraProvider V3 interface
++    ::ndk::ScopedAStatus setCallback(
++            const std::shared_ptr<
++                    ::aidl::android::hardware::camera::provider::ICameraProviderCallback>&
++                    in_callback) override;
++    ::ndk::ScopedAStatus getVendorTags(
++            std::vector<::aidl::android::hardware::camera::common::VendorTagSection>*
++                    _aidl_return) override;
++    ::ndk::ScopedAStatus getCameraIdList(std::vector<std::string>* _aidl_return) override;
++    ::ndk::ScopedAStatus getCameraDeviceInterface(
++            const std::string& in_cameraDeviceName,
++            std::shared_ptr<::aidl::android::hardware::camera::device::ICameraDevice>*
++                    _aidl_return) override;
++    ::ndk::ScopedAStatus notifyDeviceStateChange(int64_t in_deviceState) override;
++    ::ndk::ScopedAStatus getConcurrentCameraIds(
++            std::vector<
++                    ::aidl::android::hardware::camera::provider::ConcurrentCameraIdCombination>*
++                    _aidl_return) override;
++    ::ndk::ScopedAStatus isConcurrentStreamCombinationSupported(
++            const std::vector<
++                    ::aidl::android::hardware::camera::provider::CameraIdAndStreamCombination>&
++                    in_configs,
++            bool* _aidl_return) override;
++
++    // Provider-level torch coordination (called by BlancCameraDevice::setTorchMode /
++    // turnOnTorchWithStrengthLevel / getTorchStrengthLevel and open/close lifecycle hooks).
++    ::aidl::android::hardware::camera::common::Status setTorchMode(
++            const std::string& deviceName, bool enabled);
++    ::aidl::android::hardware::camera::common::Status turnOnTorchWithStrengthLevel(
++            const std::string& deviceName, int32_t strengthLevel);
++    ::aidl::android::hardware::camera::common::Status getTorchStrengthLevel(
++            const std::string& deviceName, int32_t* outLevel);
++
++    void onDeviceOpened(const std::string& deviceName, bool hasFlash);
++    void onDeviceClosed(const std::string& deviceName, bool hasFlash);
++
++    binder_status_t dump(int fd, const char** args, uint32_t numArgs) override;
++
++  private:
++    struct CameraEntry {
++        std::string deviceName;  // "device@1.3/internal/<idx>"
++        std::string cameraId;    // "<idx>"
++        BridgeCameraInfo bridgeInfo;
++        bool hasFlash = false;
++        std::shared_ptr<BlancCameraDevice> device;
++    };
++
++    bool refreshCamerasLocked(std::vector<std::string>* newlyAdded);
++    void discoveryLoop();
++    void notifyTorchStatus(const std::string& deviceName,
++                           ::aidl::android::hardware::camera::common::TorchModeStatus status);
++
++    mutable std::mutex mLock;
++    std::shared_ptr<::aidl::android::hardware::camera::provider::ICameraProviderCallback> mCallback;
++    std::vector<std::string> mOrderedDeviceNames;
++    std::map<std::string, CameraEntry> mCameras;
++    int64_t mDeviceState = DEVICE_STATE_NORMAL;
++
++    // Shared dual-LED torch state across flash-capable back cameras.
++    std::string mActiveTorchDevice;
++    int32_t mTorchStrengthLevel = kTorchDefaultStrengthLevel;
++    std::set<std::string> mOpenFlashDevices;
++
++    // Background discovery thread used when camera_list is empty/delayed at boot.
++    std::atomic<bool> mStopDiscovery{false};
++    std::mutex mDiscoveryMutex;
++    std::condition_variable mDiscoveryCv;
++    std::thread mDiscoveryThread;
++};
++
++}  // namespace aidl::android::hardware::camera::blanc
+diff --git a/camera/BridgeCameraClient.cpp b/camera/BridgeCameraClient.cpp
+new file mode 100644
+index 0000000..dac417d
+--- /dev/null
++++ b/camera/BridgeCameraClient.cpp
+@@ -0,0 +1,903 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "blanc-camera-bridge"
++
++#include "BridgeCameraClient.h"
++
++#include <android-base/stringprintf.h>
++#include <log/log.h>
++
++#include <algorithm>
++#include <cctype>
++#include <cerrno>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++namespace aidl::android::hardware::camera::blanc {
++
++namespace {
++
++constexpr size_t kMaxLineBytes = 262144;
++
++const char* skipWs(const char* p) {
++    while (p && *p && std::isspace(static_cast<unsigned char>(*p))) {
++        ++p;
++    }
++    return p;
++}
++
++const char* skipJsonString(const char* p) {
++    if (!p || *p != '"') return p;
++    ++p;
++    while (*p) {
++        if (*p == '\\') {
++            ++p;
++            if (*p) ++p;
++            continue;
++        }
++        if (*p == '"') {
++            return p + 1;
++        }
++        ++p;
++    }
++    return p;
++}
++
++const char* skipJsonValue(const char* p) {
++    p = skipWs(p);
++    if (!p || !*p) return p;
++    if (*p == '"') {
++        return skipJsonString(p);
++    }
++    if (*p == '{' || *p == '[') {
++        char closeCh = (*p == '{') ? '}' : ']';
++        int depth = 1;
++        ++p;
++        while (*p && depth > 0) {
++            if (*p == '"') {
++                p = skipJsonString(p);
++                continue;
++            }
++            if (*p == '{' || *p == '[') {
++                ++depth;
++            } else if (*p == '}' || *p == ']') {
++                --depth;
++                if (depth == 0 && *p == closeCh) {
++                    return p + 1;
++                }
++            }
++            ++p;
++        }
++        return p;
++    }
++    while (*p && *p != ',' && *p != '}' && *p != ']' &&
++           !std::isspace(static_cast<unsigned char>(*p))) {
++        ++p;
++    }
++    return p;
++}
++
++bool parseJsonStringAt(const char** pp, std::string* out) {
++    const char* p = skipWs(*pp);
++    if (!p || *p != '"') return false;
++    ++p;
++    std::string res;
++    while (*p && *p != '"') {
++        if (*p == '\\') {
++            ++p;
++            if (!*p) break;
++            switch (*p) {
++                case '"': res.push_back('"'); break;
++                case '\\': res.push_back('\\'); break;
++                case '/': res.push_back('/'); break;
++                case 'b': res.push_back('\b'); break;
++                case 'f': res.push_back('\f'); break;
++                case 'n': res.push_back('\n'); break;
++                case 'r': res.push_back('\r'); break;
++                case 't': res.push_back('\t'); break;
++                case 'u': {
++                    if (std::isxdigit(static_cast<unsigned char>(p[1])) &&
++                        std::isxdigit(static_cast<unsigned char>(p[2])) &&
++                        std::isxdigit(static_cast<unsigned char>(p[3])) &&
++                        std::isxdigit(static_cast<unsigned char>(p[4]))) {
++                        char hex[5] = {p[1], p[2], p[3], p[4], '\0'};
++                        unsigned int cp = static_cast<unsigned int>(std::strtoul(hex, nullptr, 16));
++                        if (cp < 0x80) {
++                            res.push_back(static_cast<char>(cp));
++                        } else if (cp < 0x800) {
++                            res.push_back(static_cast<char>(0xC0 | (cp >> 6)));
++                            res.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++                        } else {
++                            res.push_back(static_cast<char>(0xE0 | (cp >> 12)));
++                            res.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
++                            res.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++                        }
++                        p += 4;
++                    }
++                    break;
++                }
++                default:
++                    res.push_back(*p);
++                    break;
++            }
++            ++p;
++        } else {
++            res.push_back(*p++);
++        }
++    }
++    if (*p != '"') return false;
++    *pp = p + 1;
++    if (out) *out = std::move(res);
++    return true;
++}
++
++// Finds direct top-level field value in a JSON object starting at objStart ('{').
++const char* findJsonObjVal(const char* objStart, const char* key) {
++    const char* p = skipWs(objStart);
++    if (!p || *p != '{') return nullptr;
++    ++p;
++    while (*p) {
++        p = skipWs(p);
++        if (!*p || *p == '}') return nullptr;
++        if (*p == ',') {
++            ++p;
++            continue;
++        }
++        std::string curKey;
++        if (!parseJsonStringAt(&p, &curKey)) return nullptr;
++        p = skipWs(p);
++        if (*p != ':') return nullptr;
++        ++p;
++        p = skipWs(p);
++        if (curKey == key) {
++            return p;
++        }
++        p = skipJsonValue(p);
++    }
++    return nullptr;
++}
++
++bool jsonGetBool(const char* obj, const char* key, bool* out) {
++    const char* v = findJsonObjVal(obj, key);
++    if (!v) return false;
++    if (std::strncmp(v, "true", 4) == 0) {
++        if (out) *out = true;
++        return true;
++    }
++    if (std::strncmp(v, "false", 5) == 0) {
++        if (out) *out = false;
++        return true;
++    }
++    return false;
++}
++
++bool jsonGetInt64(const char* obj, const char* key, int64_t* out) {
++    const char* v = findJsonObjVal(obj, key);
++    if (!v) return false;
++    char* end = nullptr;
++    errno = 0;
++    long long val = std::strtoll(v, &end, 10);
++    if (end == v || errno == ERANGE) return false;
++    if (out) *out = static_cast<int64_t>(val);
++    return true;
++}
++
++bool jsonGetInt(const char* obj, const char* key, int* out) {
++    int64_t val = 0;
++    if (!jsonGetInt64(obj, key, &val)) return false;
++    if (out) *out = static_cast<int>(val);
++    return true;
++}
++
++bool jsonGetString(const char* obj, const char* key, std::string* out) {
++    const char* v = findJsonObjVal(obj, key);
++    if (!v || *v != '"') return false;
++    return parseJsonStringAt(&v, out);
++}
++
++std::string escapeJsonString(const std::string& in) {
++    std::string out;
++    out.reserve(in.size() + 4);
++    for (unsigned char ch : in) {
++        switch (ch) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (ch < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
++                    out += buf;
++                } else {
++                    out.push_back(static_cast<char>(ch));
++                }
++                break;
++        }
++    }
++    return out;
++}
++
++int connectCameraSock(int timeoutMs) {
++    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) {
++        ALOGE("socket(AF_UNIX) failed: %s", strerror(errno));
++        return -1;
++    }
++
++    if (timeoutMs > 0) {
++        struct timeval tv {};
++        tv.tv_sec = timeoutMs / 1000;
++        tv.tv_usec = (timeoutMs % 1000) * 1000;
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    }
++
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", kCameraBridgeSockPath);
++
++    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
++        ::close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++bool sendLine(int fd, const std::string& line) {
++    std::string payload = line;
++    if (payload.empty() || payload.back() != '\n') {
++        payload.push_back('\n');
++    }
++    size_t off = 0;
++    while (off < payload.size()) {
++        ssize_t w = ::send(fd, payload.data() + off, payload.size() - off, MSG_NOSIGNAL);
++        if (w < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (w == 0) return false;
++        off += static_cast<size_t>(w);
++    }
++    return true;
++}
++
++bool readLineSimple(int fd, std::string* out) {
++    out->clear();
++    char buf[4096];
++    while (out->size() < kMaxLineBytes) {
++        ssize_t r = ::recv(fd, buf, 1, 0);
++        if (r < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (r == 0) {
++            return !out->empty();
++        }
++        if (buf[0] == '\n') {
++            return true;
++        }
++        if (buf[0] != '\r') {
++            out->push_back(buf[0]);
++        }
++    }
++    return true;
++}
++
++bool cameraControlRpc(const std::string& reqJson, std::string* respOut, int timeoutMs) {
++    ::android::base::unique_fd fd(connectCameraSock(timeoutMs));
++    if (!fd.ok()) {
++        return false;
++    }
++    if (!sendLine(fd.get(), reqJson)) {
++        return false;
++    }
++    return readLineSimple(fd.get(), respOut);
++}
++
++int normalizeRotation(int rot, const std::string& facing) {
++    if (rot == 0 || rot == 90 || rot == 180 || rot == 270) {
++        return rot;
++    }
++    int r = ((rot % 360) + 360) % 360;
++    if (r == 0 || r == 90 || r == 180 || r == 270) {
++        return r;
++    }
++    return (facing == "front") ? 270 : 90;
++}
++
++}  // namespace
++
++int64_t nowBoottimeNs() {
++    struct timespec ts {};
++    clock_gettime(CLOCK_BOOTTIME, &ts);
++    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL + static_cast<int64_t>(ts.tv_nsec);
++}
++
++bool bridgeListCameras(std::vector<BridgeCameraInfo>* out, int timeoutMs) {
++    if (!out) return false;
++    out->clear();
++
++    std::string resp;
++    if (!cameraControlRpc("{\"id\":1,\"cmd\":\"camera_list\"}", &resp, timeoutMs)) {
++        return false;
++    }
++
++    bool ok = false;
++    if (!jsonGetBool(resp.c_str(), "ok", &ok) || !ok) {
++        ALOGW("camera_list failed: %s", resp.c_str());
++        return false;
++    }
++
++    const char* arr = findJsonObjVal(resp.c_str(), "cameras");
++    if (!arr || *arr != '[') {
++        return true;
++    }
++
++    const char* p = arr + 1;
++    int idxFallback = 0;
++    while (*p) {
++        p = skipWs(p);
++        if (!*p || *p == ']') break;
++        if (*p == ',') {
++            ++p;
++            continue;
++        }
++        if (*p != '{') {
++            p = skipJsonValue(p);
++            continue;
++        }
++
++        const char* obj = p;
++        const char* next = skipJsonValue(obj);
++
++        BridgeCameraInfo info;
++        info.index = idxFallback;
++        jsonGetInt(obj, "index", &info.index);
++        jsonGetString(obj, "id", &info.id);
++        jsonGetString(obj, "facing", &info.facing);
++        if (info.facing.empty()) {
++            info.facing = "back";
++        }
++        int rot = (info.facing == "front") ? 270 : 90;
++        if (jsonGetInt(obj, "rotation", &rot)) {
++            info.rotation = normalizeRotation(rot, info.facing);
++        } else {
++            info.rotation = normalizeRotation(rot, info.facing);
++        }
++        jsonGetString(obj, "name", &info.name);
++        jsonGetString(obj, "sensor", &info.sensor);
++
++        if (!info.id.empty()) {
++            out->push_back(std::move(info));
++            ++idxFallback;
++        }
++
++        p = next;
++    }
++    return true;
++}
++
++bool bridgeSetFlashlight(bool enabled, float intensity, int timeoutMs) {
++    float clamped = std::clamp(intensity, 0.0f, 1.0f);
++    if (enabled && clamped <= 0.0f) {
++        clamped = 0.8f;
++    }
++    std::string req = ::android::base::StringPrintf(
++            "{\"id\":1,\"cmd\":\"flashlight_set\",\"enabled\":%s,\"intensity\":%.3f}",
++            enabled ? "true" : "false", static_cast<double>(clamped));
++    std::string resp;
++    if (!cameraControlRpc(req, &resp, timeoutMs)) {
++        ALOGW("flashlight_set RPC failed (camera.sock unreachable)");
++        return false;
++    }
++    bool ok = false;
++    if (!jsonGetBool(resp.c_str(), "ok", &ok) || !ok) {
++        ALOGW("flashlight_set failed: %s", resp.c_str());
++        return false;
++    }
++    return true;
++}
++
++// =========================================================================
++// BridgeCameraStream
++// =========================================================================
++
++BridgeCameraStream::BridgeCameraStream() = default;
++
++BridgeCameraStream::~BridgeCameraStream() {
++    stop();
++}
++
++bool BridgeCameraStream::isRunning() const {
++    return mRunning.load() && !mDisconnected.load();
++}
++
++bool BridgeCameraStream::start(const std::string& cameraId, int width, int height, int fps,
++                               const std::string& preferredFormat) {
++    stop();
++
++    if (startWithFormat(cameraId, width, height, fps, preferredFormat)) {
++        return true;
++    }
++    if (preferredFormat != "RGBA") {
++        ALOGW("camera_start(%s, %dx%d, %s) failed; retrying with RGBA",
++              cameraId.c_str(), width, height, preferredFormat.c_str());
++        if (startWithFormat(cameraId, width, height, fps, "RGBA")) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool BridgeCameraStream::startWithFormat(const std::string& cameraId, int width, int height,
++                                         int fps, const std::string& format) {
++    ::android::base::unique_fd sockFd(connectCameraSock(5000));
++    if (!sockFd.ok()) {
++        ALOGE("Failed to connect to %s: %s", kCameraBridgeSockPath, strerror(errno));
++        return false;
++    }
++
++    ::android::base::unique_fd wakeFd(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
++    if (!wakeFd.ok()) {
++        ALOGE("eventfd() failed: %s", strerror(errno));
++        return false;
++    }
++
++    std::string req = ::android::base::StringPrintf(
++            "{\"id\":1,\"cmd\":\"camera_start\",\"cameraId\":\"%s\","
++            "\"width\":%d,\"height\":%d,\"fps\":%d,\"format\":\"%s\"}",
++            escapeJsonString(cameraId).c_str(), width, height, fps,
++            escapeJsonString(format).c_str());
++
++    if (!sendLine(sockFd.get(), req)) {
++        ALOGE("Failed to send camera_start for %s", cameraId.c_str());
++        return false;
++    }
++
++    mSockFd = std::move(sockFd);
++    mWakeFd = std::move(wakeFd);
++    mReadBuf.clear();
++    mStopping = false;
++    mDisconnected = false;
++
++    std::string reply;
++    ::android::base::unique_fd memFd;
++    bool gotReply = false;
++    bool ok = false;
++    const auto replyDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6000);
++    while (!gotReply) {
++        auto now = std::chrono::steady_clock::now();
++        if (now >= replyDeadline) {
++            break;
++        }
++        int remMs = static_cast<int>(
++                std::chrono::duration_cast<std::chrono::milliseconds>(replyDeadline - now).count());
++        if (remMs <= 0) remMs = 1;
++
++        if (!recvLineWithOptionalFd(&reply, &memFd, remMs)) {
++            break;
++        }
++        if (reply.empty()) {
++            continue;
++        }
++        // Defense-in-depth: skip any leading async push events (e.g. early camera_frame)
++        // while preserving any SCM_RIGHTS memfd already received in the same recvmsg().
++        std::string evName;
++        if (jsonGetString(reply.c_str(), "event", &evName)) {
++            continue;
++        }
++        if (jsonGetBool(reply.c_str(), "ok", &ok)) {
++            gotReply = true;
++            break;
++        }
++    }
++
++    if (!gotReply) {
++        ALOGE("Timed out waiting for camera_start reply for %s", cameraId.c_str());
++        mSockFd.reset();
++        mWakeFd.reset();
++        return false;
++    }
++
++    if (!ok) {
++        ALOGE("camera_start rejected for %s: %s", cameraId.c_str(), reply.c_str());
++        mSockFd.reset();
++        mWakeFd.reset();
++        return false;
++    }
++
++    if (!memFd.ok()) {
++        ALOGE("camera_start reply missing SCM_RIGHTS memfd: %s", reply.c_str());
++        mSockFd.reset();
++        mWakeFd.reset();
++        return false;
++    }
++
++    int streamId = 0;
++    int negW = 0;
++    int negH = 0;
++    int negStride = 0;
++    int64_t slotSize64 = 0;
++    int slots = 0;
++    std::string negFmt;
++
++    jsonGetInt(reply.c_str(), "streamId", &streamId);
++    jsonGetInt(reply.c_str(), "width", &negW);
++    jsonGetInt(reply.c_str(), "height", &negH);
++    jsonGetInt(reply.c_str(), "stride", &negStride);
++    jsonGetInt64(reply.c_str(), "slotSize", &slotSize64);
++    jsonGetInt(reply.c_str(), "slots", &slots);
++    jsonGetString(reply.c_str(), "format", &negFmt);
++
++    if (negW <= 0 || negH <= 0 || slotSize64 <= 0 || slots <= 0 || slots > 16) {
++        ALOGE("Invalid camera_start geometry: %s", reply.c_str());
++        mSockFd.reset();
++        mWakeFd.reset();
++        return false;
++    }
++
++    size_t slotSize = static_cast<size_t>(slotSize64);
++    size_t totalSize = slotSize * static_cast<size_t>(slots);
++
++    struct stat st {};
++    if (::fstat(memFd.get(), &st) < 0 || st.st_size < static_cast<off_t>(totalSize)) {
++        ALOGE("memfd fstat mismatch: size=%lld expected>=%zu",
++              static_cast<long long>(st.st_size), totalSize);
++        mSockFd.reset();
++        mWakeFd.reset();
++        return false;
++    }
++
++    void* mapped = ::mmap(nullptr, totalSize, PROT_READ, MAP_SHARED, memFd.get(), 0);
++    if (mapped == MAP_FAILED) {
++        ALOGE("mmap(memfd, %zu) failed: %s", totalSize, strerror(errno));
++        mSockFd.reset();
++        mWakeFd.reset();
++        return false;
++    }
++
++    mMemFd = std::move(memFd);
++    mMemMap = static_cast<uint8_t*>(mapped);
++    mMemMapSize = totalSize;
++    mStreamId = streamId;
++    mWidth = negW;
++    mHeight = negH;
++    mStride = negStride > 0 ? negStride : (negFmt == "RGBA" ? negW * 4 : negW);
++    mSlotSize = slotSize;
++    mSlots = slots;
++    mFormat = negFmt.empty() ? format : negFmt;
++
++    // Host pre-populates slot 0 with the initial negotiated frame before replying.
++    {
++        std::lock_guard<std::mutex> lk(mFrameMutex);
++        mLatestFrame.seq = 0;
++        mLatestFrame.timestampNs = nowBoottimeNs();
++        mLastTimestampNs = mLatestFrame.timestampNs;
++        mLatestFrame.width = mWidth;
++        mLatestFrame.height = mHeight;
++        mLatestFrame.stride = mStride;
++        mLatestFrame.uvOffset = 0;
++        mLatestFrame.uvStride = 0;
++        mLatestFrame.format = mFormat;
++        mLatestFrame.data.assign(mMemMap, mMemMap + mSlotSize);
++        mHasFrame = true;
++    }
++
++    ALOGI("Started PipeWire bridge stream %d for %s: %dx%d stride=%d fmt=%s slotSize=%zu slots=%d",
++          mStreamId, cameraId.c_str(), mWidth, mHeight, mStride, mFormat.c_str(),
++          mSlotSize, mSlots);
++
++    mRunning = true;
++    mReaderThread = std::thread(&BridgeCameraStream::readerLoop, this);
++    return true;
++}
++
++void BridgeCameraStream::stop() {
++    mStopping = true;
++    if (mWakeFd.ok()) {
++        uint64_t one = 1;
++        ssize_t ignored = ::write(mWakeFd.get(), &one, sizeof(one));
++        (void)ignored;
++    }
++    {
++        std::lock_guard<std::mutex> lk(mFrameMutex);
++        mFrameCv.notify_all();
++    }
++
++    if (mSockFd.ok() && mStreamId > 0) {
++        std::string stopCmd = ::android::base::StringPrintf(
++                "{\"id\":2,\"cmd\":\"camera_stop\",\"streamId\":%d}", mStreamId);
++        // Best-effort non-blocking/short send; closing socket also guarantees host cleanup.
++        struct timeval tv {0, 200000};
++        setsockopt(mSockFd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        (void)sendLine(mSockFd.get(), stopCmd);
++    }
++
++    if (mReaderThread.joinable()) {
++        mReaderThread.join();
++    }
++
++    mRunning = false;
++    if (mMemMap && mMemMapSize > 0) {
++        ::munmap(mMemMap, mMemMapSize);
++        mMemMap = nullptr;
++        mMemMapSize = 0;
++    }
++    mMemFd.reset();
++    mSockFd.reset();
++    mWakeFd.reset();
++    mReadBuf.clear();
++    mStreamId = 0;
++    mWidth = 0;
++    mHeight = 0;
++    mStride = 0;
++    mSlotSize = 0;
++    mSlots = 0;
++    mFormat.clear();
++
++    {
++        std::lock_guard<std::mutex> lk(mFrameMutex);
++        mHasFrame = false;
++        mLatestFrame.data.clear();
++    }
++}
++
++void BridgeCameraStream::interruptWaiters() {
++    mInterruptEpoch.fetch_add(1, std::memory_order_acq_rel);
++    std::lock_guard<std::mutex> lk(mFrameMutex);
++    mFrameCv.notify_all();
++}
++
++bool BridgeCameraStream::recvLineWithOptionalFd(std::string* lineOut,
++                                                ::android::base::unique_fd* fdOut,
++                                                int timeoutMs) {
++    lineOut->clear();
++    // Preserve any FD already captured in *fdOut across multi-line reads (e.g. when a
++    // leading camera_frame event and the camera_start reply arrive in one recvmsg()).
++
++    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
++
++    while (!mStopping.load()) {
++        size_t nl = mReadBuf.find('\n');
++        if (nl != std::string::npos) {
++            *lineOut = mReadBuf.substr(0, nl);
++            if (!lineOut->empty() && lineOut->back() == '\r') {
++                lineOut->pop_back();
++            }
++            mReadBuf.erase(0, nl + 1);
++            return true;
++        }
++
++        int waitMs = -1;
++        if (timeoutMs >= 0) {
++            auto now = std::chrono::steady_clock::now();
++            if (now >= deadline) return false;
++            waitMs = static_cast<int>(
++                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
++            if (waitMs <= 0) waitMs = 1;
++        }
++
++        struct pollfd pfds[2] = {
++                {.fd = mSockFd.get(), .events = POLLIN, .revents = 0},
++                {.fd = mWakeFd.get(), .events = POLLIN, .revents = 0},
++        };
++        int pr = ::poll(pfds, 2, waitMs);
++        if (pr < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (pr == 0) {
++            return false;
++        }
++        if (pfds[1].revents & POLLIN) {
++            return false;
++        }
++        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
++            if (!(pfds[0].revents & POLLIN)) {
++                return false;
++            }
++        }
++
++        char chunk[4096];
++        struct iovec iov {};
++        iov.iov_base = chunk;
++        iov.iov_len = sizeof(chunk);
++
++        alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 4)] = {};
++        struct msghdr msg {};
++        msg.msg_iov = &iov;
++        msg.msg_iovlen = 1;
++        msg.msg_control = cbuf;
++        msg.msg_controllen = sizeof(cbuf);
++
++        ssize_t n = ::recvmsg(mSockFd.get(), &msg, MSG_CMSG_CLOEXEC);
++        if (n < 0) {
++            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
++            return false;
++        }
++
++        // Extract and strictly manage any SCM_RIGHTS FDs (never leak extra FDs).
++        for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
++             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
++            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
++                size_t dataLen = cmsg->cmsg_len >= CMSG_LEN(0)
++                                         ? (cmsg->cmsg_len - CMSG_LEN(0))
++                                         : 0;
++                size_t numFds = dataLen / sizeof(int);
++                for (size_t i = 0; i < numFds; ++i) {
++                    int receivedFd = -1;
++                    std::memcpy(&receivedFd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
++                    if (receivedFd >= 0) {
++                        if (fdOut && !fdOut->ok()) {
++                            fdOut->reset(receivedFd);
++                        } else {
++                            ::close(receivedFd);
++                        }
++                    }
++                }
++            }
++        }
++
++        if (n == 0) {
++            return false;
++        }
++
++        if (mReadBuf.size() + static_cast<size_t>(n) > kMaxLineBytes) {
++            ALOGW("camera.sock line buffer overflow; resetting");
++            mReadBuf.clear();
++            return false;
++        }
++        mReadBuf.append(chunk, static_cast<size_t>(n));
++    }
++
++    return false;
++}
++
++void BridgeCameraStream::readerLoop() {
++    std::string line;
++    while (!mStopping.load()) {
++        if (!recvLineWithOptionalFd(&line, nullptr, -1)) {
++            if (!mStopping.load()) {
++                ALOGW("camera.sock stream %d reader disconnected", mStreamId);
++                mDisconnected = true;
++                std::lock_guard<std::mutex> lk(mFrameMutex);
++                mFrameCv.notify_all();
++            }
++            break;
++        }
++        if (line.empty()) continue;
++        handleFrameEvent(line);
++    }
++}
++
++void BridgeCameraStream::handleFrameEvent(const std::string& line) {
++    std::string ev;
++    if (!jsonGetString(line.c_str(), "event", &ev) || ev != "camera_frame") {
++        return;
++    }
++
++    int streamId = 0;
++    int slot = -1;
++    int64_t seq64 = 0;
++    int w = mWidth;
++    int h = mHeight;
++    int stride = mStride;
++    int64_t size64 = static_cast<int64_t>(mSlotSize);
++    int64_t evTsNs = 0;
++    int uvOffset = 0;
++    int uvStride = 0;
++
++    jsonGetInt(line.c_str(), "streamId", &streamId);
++    if (streamId != 0 && streamId != mStreamId) {
++        return;
++    }
++    if (!jsonGetInt(line.c_str(), "slot", &slot) || slot < 0 || slot >= mSlots) {
++        return;
++    }
++    jsonGetInt64(line.c_str(), "seq", &seq64);
++    jsonGetInt(line.c_str(), "width", &w);
++    jsonGetInt(line.c_str(), "height", &h);
++    jsonGetInt(line.c_str(), "stride", &stride);
++    jsonGetInt64(line.c_str(), "size", &size64);
++    jsonGetInt64(line.c_str(), "tsNs", &evTsNs);
++    jsonGetInt(line.c_str(), "uvOffset", &uvOffset);
++    jsonGetInt(line.c_str(), "uvStride", &uvStride);
++
++    if (w <= 0 || h <= 0 || size64 <= 0 || !mMemMap) {
++        return;
++    }
++
++    size_t copyBytes = std::min(static_cast<size_t>(size64), mSlotSize);
++    size_t offset = static_cast<size_t>(slot) * mSlotSize;
++    if (offset + copyBytes > mMemMapSize) {
++        return;
++    }
++
++    // Copy pixel payload out of shared memfd promptly without holding mFrameMutex
++    // so the 2-slot ring cannot be overwritten during downstream conversion/JPEG.
++    std::vector<uint8_t> staging(copyBytes);
++    std::memcpy(staging.data(), mMemMap + offset, copyBytes);
++
++    int64_t nowNs = nowBoottimeNs();
++    int64_t tsNs = nowNs;
++    if (evTsNs > 0 && std::llabs(evTsNs - nowNs) < 5'000'000'000LL) {
++        tsNs = evTsNs;
++    }
++
++    {
++        std::lock_guard<std::mutex> lk(mFrameMutex);
++        if (tsNs <= mLastTimestampNs) {
++            tsNs = mLastTimestampNs + 1;
++        }
++        mLastTimestampNs = tsNs;
++
++        mLatestFrame.seq = (seq64 > 0) ? static_cast<uint64_t>(seq64) : (mLatestFrame.seq + 1);
++        mLatestFrame.timestampNs = tsNs;
++        mLatestFrame.width = w;
++        mLatestFrame.height = h;
++        mLatestFrame.stride = (stride > 0) ? stride : mStride;
++        mLatestFrame.uvOffset = uvOffset;
++        mLatestFrame.uvStride = uvStride;
++        mLatestFrame.format = mFormat;
++        mLatestFrame.data.swap(staging);
++        mHasFrame = true;
++    }
++    mFrameCv.notify_all();
++}
++
++bool BridgeCameraStream::waitForFrame(uint64_t afterSeq, int timeoutMs, bool allowStale,
++                                      BridgeFrame* out) {
++    if (!out) return false;
++    uint64_t startEpoch = mInterruptEpoch.load(std::memory_order_acquire);
++
++    std::unique_lock<std::mutex> lk(mFrameMutex);
++    auto pred = [&]() {
++        if (mStopping.load() || mDisconnected.load()) return true;
++        if (mInterruptEpoch.load(std::memory_order_acquire) != startEpoch) return true;
++        return mHasFrame && mLatestFrame.seq > afterSeq;
++    };
++
++    if (!pred()) {
++        mFrameCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), pred);
++    }
++
++    if (mStopping.load()) {
++        return false;
++    }
++    if (mInterruptEpoch.load(std::memory_order_acquire) != startEpoch) {
++        return false;
++    }
++    if (mHasFrame && (mLatestFrame.seq > afterSeq || (allowStale && !mDisconnected.load()))) {
++        *out = mLatestFrame;
++        if (out->seq <= afterSeq) {
++            // Ensure repeated stale frame still gets a fresh monotonic timestamp.
++            int64_t nowNs = nowBoottimeNs();
++            if (nowNs <= mLastTimestampNs) {
++                nowNs = mLastTimestampNs + 1;
++            }
++            mLastTimestampNs = nowNs;
++            out->timestampNs = nowNs;
++        }
++        return true;
++    }
++    return false;
++}
++
++}  // namespace aidl::android::hardware::camera::blanc
+diff --git a/camera/BridgeCameraClient.h b/camera/BridgeCameraClient.h
+new file mode 100644
+index 0000000..490d7cb
+--- /dev/null
++++ b/camera/BridgeCameraClient.h
+@@ -0,0 +1,125 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Client for host robot-linux-bridge PipeWire camera & dual-LED flashlight
++ * Unix domain socket (/run/robot-bridge/camera.sock).
++ */
++
++#pragma once
++
++#include <android-base/unique_fd.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace aidl::android::hardware::camera::blanc {
++
++constexpr const char* kCameraBridgeSockPath = "/run/robot-bridge/camera.sock";
++
++struct BridgeCameraInfo {
++    int index = 0;
++    std::string id;        // PipeWire node.name (e.g. libcamera_input....)
++    std::string facing;    // "back", "front", "external"
++    int rotation = 90;     // 0, 90, 180, 270
++    std::string name;      // Human-readable name
++    std::string sensor;    // Sensor model / nick
++};
++
++struct BridgeFrame {
++    uint64_t seq = 0;
++    int64_t timestampNs = 0;  // CLOCK_BOOTTIME nanoseconds (strictly monotonic)
++    int width = 0;
++    int height = 0;
++    int stride = 0;
++    int uvOffset = 0;         // 0 => default tight NV12 offset stride * align2(height)
++    int uvStride = 0;         // 0 => default stride
++    std::string format;       // "NV12", "RGBA", "YUY2"
++    std::vector<uint8_t> data;
++};
++
++// Monotonic CLOCK_BOOTTIME in nanoseconds.
++int64_t nowBoottimeNs();
++
++// Short-lived control RPCs to /run/robot-bridge/camera.sock.
++bool bridgeListCameras(std::vector<BridgeCameraInfo>* out, int timeoutMs = 4000);
++bool bridgeSetFlashlight(bool enabled, float intensity, int timeoutMs = 2500);
++
++// Owns a dedicated /run/robot-bridge/camera.sock streaming session, its
++// SCM_RIGHTS memfd mapping, and the background camera_frame reader thread.
++class BridgeCameraStream {
++  public:
++    BridgeCameraStream();
++    ~BridgeCameraStream();
++
++    BridgeCameraStream(const BridgeCameraStream&) = delete;
++    BridgeCameraStream& operator=(const BridgeCameraStream&) = delete;
++
++    // Starts a PipeWire camera stream with preferred format (default "NV12",
++    // falling back to "RGBA" if needed). Returns true if memfd is mapped and
++    // reader thread is running.
++    bool start(const std::string& cameraId, int width, int height, int fps,
++               const std::string& preferredFormat = "NV12");
++
++    // Stops stream, sends camera_stop best-effort, joins reader thread,
++    // unmaps memfd, and closes all FDs.
++    void stop();
++
++    // Wakes any thread blocked inside waitForFrame() without tearing down the stream.
++    void interruptWaiters();
++
++    bool isRunning() const;
++
++    int negotiatedWidth() const { return mWidth; }
++    int negotiatedHeight() const { return mHeight; }
++    const std::string& negotiatedFormat() const { return mFormat; }
++
++    // Waits up to timeoutMs for a frame with seq > afterSeq (or returns the
++    // latest available frame if timeout expires and allowStale is true).
++    // Returns false if stopping, disconnected without any frame, or interrupted.
++    bool waitForFrame(uint64_t afterSeq, int timeoutMs, bool allowStale, BridgeFrame* out);
++
++  private:
++    bool startWithFormat(const std::string& cameraId, int width, int height, int fps,
++                         const std::string& format);
++    void readerLoop();
++    bool recvLineWithOptionalFd(std::string* lineOut, ::android::base::unique_fd* fdOut,
++                                int timeoutMs);
++    void handleFrameEvent(const std::string& line);
++
++    ::android::base::unique_fd mSockFd;
++    ::android::base::unique_fd mWakeFd;
++    ::android::base::unique_fd mMemFd;
++    uint8_t* mMemMap = nullptr;
++    size_t mMemMapSize = 0;
++
++    int mStreamId = 0;
++    int mWidth = 0;
++    int mHeight = 0;
++    int mStride = 0;
++    size_t mSlotSize = 0;
++    int mSlots = 0;
++    std::string mFormat;
++
++    std::string mReadBuf;
++
++    std::atomic<bool> mRunning{false};
++    std::atomic<bool> mStopping{false};
++    std::atomic<bool> mDisconnected{false};
++    std::atomic<uint64_t> mInterruptEpoch{0};
++    std::thread mReaderThread;
++
++    mutable std::mutex mFrameMutex;
++    std::condition_variable mFrameCv;
++    BridgeFrame mLatestFrame;
++    bool mHasFrame = false;
++    int64_t mLastTimestampNs = 0;
++};
++
++}  // namespace aidl::android::hardware::camera::blanc
+diff --git a/camera/camera-blanc.rc b/camera/camera-blanc.rc
+new file mode 100644
+index 0000000..de3e519
+--- /dev/null
++++ b/camera/camera-blanc.rc
+@@ -0,0 +1,8 @@
++service vendor.camera-provider-blanc /vendor/bin/hw/android.hardware.camera.provider-service.blanc
++    interface aidl android.hardware.camera.provider.ICameraProvider/internal/0
++    class hal
++    user cameraserver
++    group audio camera input drmrpc graphics
++    ioprio rt 4
++    capabilities SYS_NICE
++    task_profiles CameraServiceCapacity MaxPerformance
+diff --git a/camera/camera-blanc.xml b/camera/camera-blanc.xml
+new file mode 100644
+index 0000000..048c9c9
+--- /dev/null
++++ b/camera/camera-blanc.xml
+@@ -0,0 +1,10 @@
++<manifest version="1.0" type="device">
++    <hal format="aidl">
++        <name>android.hardware.camera.provider</name>
++        <version>3</version>
++        <interface>
++            <name>ICameraProvider</name>
++            <instance>internal/0</instance>
++        </interface>
++    </hal>
++</manifest>
+diff --git a/camera/service.cpp b/camera/service.cpp
+new file mode 100644
+index 0000000..7bb10c4
+--- /dev/null
++++ b/camera/service.cpp
+@@ -0,0 +1,44 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "android.hardware.camera.provider-service.blanc"
++
++#include "BlancCameraProvider.h"
++
++#include <android/binder_manager.h>
++#include <android/binder_process.h>
++#include <log/log.h>
++
++#include <cstdlib>
++#include <memory>
++#include <string>
++
++namespace {
++constexpr int kBinderThreadCount = 6;
++}  // namespace
++
++int main() {
++    ALOGI("Blanc PipeWire Camera Provider AIDL V3 service starting...");
++
++    ABinderProcess_setThreadPoolMaxThreadCount(kBinderThreadCount);
++    ABinderProcess_startThreadPool();
++
++    auto provider =
++            ndk::SharedRefBase::make<aidl::android::hardware::camera::blanc::BlancCameraProvider>();
++    provider->initialize();
++
++    const std::string instance =
++            std::string(aidl::android::hardware::camera::blanc::BlancCameraProvider::descriptor) +
++            "/internal/0";
++
++    binder_status_t status =
++            AServiceManager_addService(provider->asBinder().get(), instance.c_str());
++    LOG_ALWAYS_FATAL_IF(status != STATUS_OK, "Failed to register %s (status=%d)", instance.c_str(),
++                        static_cast<int>(status));
++
++    ALOGI("Registered %s", instance.c_str());
++    ABinderProcess_joinThreadPool();
++    return EXIT_FAILURE;
++}

@@ -1,0 +1,25 @@
+From 14dc1ba8f448806afec2b97ea61d031ef47266cb Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 15:18:58 +0800
+Subject: [PATCH 2/2] blanc: disable ASAN/fuzzer sanitize on libminradio for
+ production vendor build
+
+Change-Id: I94b0bb41502a5d136f81112750d74c36d94c3cfc
+---
+ radio/aidl/minradio/libminradio/Android.bp | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/radio/aidl/minradio/libminradio/Android.bp b/radio/aidl/minradio/libminradio/Android.bp
+index 169df5e..f1e97aa 100644
+--- a/radio/aidl/minradio/libminradio/Android.bp
++++ b/radio/aidl/minradio/libminradio/Android.bp
+@@ -47,9 +47,6 @@ cc_defaults {
+         "libutils",
+     ],
+     sanitize: {
+-        address: true,
+-        all_undefined: true,
+-        fuzzer: true,
+         integer_overflow: true,
+     },
+     strip: {

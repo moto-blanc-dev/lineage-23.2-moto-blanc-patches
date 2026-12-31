@@ -1,0 +1,390 @@
+From e7cbf2f51444c104e7a97a53389eade6b8bb7563 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 19:16:07 +0800
+Subject: [PATCH 04/10] blanc: wire mainline UDC UsbDeviceManager and shared
+ host USB OTG StubVolume bridge
+
+Change-Id: I050eec7ad0b6d6acf659597fc2cdc53859f95809
+---
+ .../ExternalStorageProvider.java              |   3 +-
+ .../server/blanc/RobotBridgeSyncService.java  | 209 +++++++++++++++++-
+ .../android/server/usb/UsbDeviceManager.java  |  49 +++-
+ .../com/android/server/usb/UsbService.java    |   4 +-
+ 4 files changed, 255 insertions(+), 10 deletions(-)
+
+diff --git a/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java b/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java
+index ff4f18de6..fd3ba4a56 100644
+--- a/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java
++++ b/packages/ExternalStorageProvider/src/com/android/externalstorage/ExternalStorageProvider.java
+@@ -263,7 +263,8 @@ public class ExternalStorageProvider extends FileSystemProvider {
+             }
+ 
+             if (volume.getType() != VolumeInfo.TYPE_EMULATED
+-                    && volume.getType() != VolumeInfo.TYPE_STUB) {
++                    && (volume.getType() != VolumeInfo.TYPE_STUB
++                            || (disk != null && disk.isUsb()))) {
+                 root.flags |= Root.FLAG_SUPPORTS_EJECT;
+             }
+ 
+diff --git a/services/core/java/com/android/server/blanc/RobotBridgeSyncService.java b/services/core/java/com/android/server/blanc/RobotBridgeSyncService.java
+index 83012792d..a08e699d5 100644
+--- a/services/core/java/com/android/server/blanc/RobotBridgeSyncService.java
++++ b/services/core/java/com/android/server/blanc/RobotBridgeSyncService.java
+@@ -25,9 +25,16 @@ import android.net.LocalSocketAddress;
+ import android.net.Uri;
+ import android.os.Handler;
+ import android.os.HandlerThread;
++import android.os.IBinder;
++import android.os.IVold;
+ import android.os.LocaleList;
++import android.os.ServiceManager;
+ import android.os.SystemClock;
+ import android.os.SystemProperties;
++import android.os.storage.DiskInfo;
++import android.os.storage.StorageEventListener;
++import android.os.storage.StorageManager;
++import android.os.storage.VolumeInfo;
+ import android.provider.Settings;
+ import android.text.TextUtils;
+ import android.util.Slog;
+@@ -44,13 +51,18 @@ import java.io.BufferedReader;
+ import java.io.InputStreamReader;
+ import java.io.OutputStream;
+ import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
++import java.util.HashSet;
+ import java.util.Locale;
++import java.util.Map;
++import java.util.Set;
+ import java.util.TimeZone;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ 
+ public final class RobotBridgeSyncService extends SystemService {
+     private static final String TAG = "RobotBridgeSyncService";
+     private static final String SYS_SOCK = "/run/robot-bridge/sys.sock";
++    private static final String USB_SOCK = "/run/robot-bridge/usb.sock";
+ 
+     private final Context mContext;
+     private HandlerThread mWorkThread;
+@@ -58,6 +70,10 @@ public final class RobotBridgeSyncService extends SystemService {
+     private final AtomicBoolean mSuppressSync = new AtomicBoolean(false);
+     private volatile boolean mRunning = false;
+ 
++    private final Object mUsbStorageLock = new Object();
++    private final Map<String, String> mUsbStubVolIds = new HashMap<>();
++    private final Set<String> mHostRemovedUuids = new HashSet<>();
++
+     public RobotBridgeSyncService(Context context) {
+         super(context);
+         mContext = context;
+@@ -75,18 +91,30 @@ public final class RobotBridgeSyncService extends SystemService {
+         if (phase == PHASE_BOOT_COMPLETED) {
+             mRunning = true;
+             registerObservers();
++            registerUsbStorageEjectListener();
+             mWorkHandler.post(this::syncFromLinuxHost);
+             Thread subThread = new Thread(this::eventLoop, "RobotBridgeEvents");
+             subThread.setDaemon(true);
+             subThread.start();
++            Thread usbThread = new Thread(this::usbStorageEventLoop, "RobotUsbStorageSync");
++            usbThread.setDaemon(true);
++            usbThread.start();
+         }
+     }
+ 
+     private JSONObject sysRpc(JSONObject req) {
++        return sockRpc(SYS_SOCK, req, 2000);
++    }
++
++    private JSONObject usbRpc(JSONObject req) {
++        return sockRpc(USB_SOCK, req, 4000);
++    }
++
++    private JSONObject sockRpc(String sockPath, JSONObject req, int timeoutMs) {
+         LocalSocket sock = new LocalSocket(LocalSocket.SOCKET_STREAM);
+         try {
+-            sock.connect(new LocalSocketAddress(SYS_SOCK, LocalSocketAddress.Namespace.FILESYSTEM));
+-            sock.setSoTimeout(2000);
++            sock.connect(new LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM));
++            sock.setSoTimeout(timeoutMs);
+             OutputStream os = sock.getOutputStream();
+             os.write((req.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+             os.flush();
+@@ -97,7 +125,7 @@ public final class RobotBridgeSyncService extends SystemService {
+                 return new JSONObject(line);
+             }
+         } catch (Exception e) {
+-            Slog.w(TAG, "sys.sock RPC failed: " + e.getMessage());
++            Slog.w(TAG, sockPath + " RPC failed: " + e.getMessage());
+         } finally {
+             try { sock.close(); } catch (Exception ignored) {}
+         }
+@@ -412,4 +440,179 @@ public final class RobotBridgeSyncService extends SystemService {
+             Slog.w(TAG, "Failed to handle bridge event", e);
+         }
+     }
++
++    private IVold getVold() {
++        IBinder binder = ServiceManager.getService("vold");
++        return binder != null ? IVold.Stub.asInterface(binder) : null;
++    }
++
++    private void registerUsbStorageEjectListener() {
++        StorageManager sm = mContext.getSystemService(StorageManager.class);
++        if (sm == null) return;
++        sm.registerListener(new StorageEventListener() {
++            @Override
++            public void onVolumeStateChanged(VolumeInfo vol, int oldState, int newState) {
++                if (vol == null || vol.getType() != VolumeInfo.TYPE_STUB) return;
++                if (newState != VolumeInfo.STATE_EJECTING) return;
++                final String uuid = vol.getFsUuid();
++                if (TextUtils.isEmpty(uuid)) return;
++                final boolean shouldEjectHost;
++                synchronized (mUsbStorageLock) {
++                    shouldEjectHost = mUsbStubVolIds.containsKey(uuid)
++                            && !mHostRemovedUuids.contains(uuid);
++                }
++                if (shouldEjectHost) {
++                    Slog.i(TAG, "Forwarding Android eject for shared USB drive uuid=" + uuid);
++                    mWorkHandler.post(() -> {
++                        try {
++                            JSONObject req = new JSONObject();
++                            req.put("id", 202);
++                            req.put("cmd", "usb_storage_eject");
++                            req.put("fsUuid", uuid);
++                            usbRpc(req);
++                        } catch (Exception e) {
++                            Slog.w(TAG, "usb_storage_eject RPC failed", e);
++                        }
++                    });
++                }
++            }
++        });
++    }
++
++    private void attachHostUsbVolume(JSONObject volObj) {
++        if (volObj == null) return;
++        String fsUuid = volObj.optString("fsUuid", "");
++        String mountPath = volObj.optString("mountPath", "");
++        String fsType = volObj.optString("fsType", "vfat");
++        String label = volObj.optString("label", "USB Drive");
++        if (TextUtils.isEmpty(fsUuid) || TextUtils.isEmpty(mountPath)) return;
++
++        synchronized (mUsbStorageLock) {
++            if (mUsbStubVolIds.containsKey(fsUuid)) return;
++        }
++
++        IVold vold = getVold();
++        if (vold == null) {
++            Slog.w(TAG, "vold unavailable; cannot attach shared USB volume " + fsUuid);
++            return;
++        }
++        try {
++            int flags = DiskInfo.FLAG_USB | DiskInfo.FLAG_STUB_VISIBLE;
++            String volId = vold.createStubVolume(mountPath, mountPath, fsType, fsUuid, label, flags);
++            if (!TextUtils.isEmpty(volId)) {
++                synchronized (mUsbStorageLock) {
++                    mHostRemovedUuids.remove(fsUuid);
++                    mUsbStubVolIds.put(fsUuid, volId);
++                }
++                Slog.i(TAG, "Attached shared USB StubVolume id=" + volId
++                        + " uuid=" + fsUuid + " label=" + label + " path=" + mountPath);
++            }
++        } catch (Exception e) {
++            Slog.w(TAG, "createStubVolume failed for " + fsUuid + " (" + mountPath + ")", e);
++        }
++    }
++
++    private void detachHostUsbVolume(String fsUuid) {
++        if (TextUtils.isEmpty(fsUuid)) return;
++        String volId;
++        synchronized (mUsbStorageLock) {
++            volId = mUsbStubVolIds.remove(fsUuid);
++            if (volId != null) {
++                mHostRemovedUuids.add(fsUuid);
++            }
++        }
++        if (TextUtils.isEmpty(volId)) return;
++
++        IVold vold = getVold();
++        if (vold != null) {
++            try {
++                vold.destroyStubVolume(volId);
++                Slog.i(TAG, "Detached shared USB StubVolume id=" + volId + " uuid=" + fsUuid);
++            } catch (Exception e) {
++                Slog.w(TAG, "destroyStubVolume failed for " + volId, e);
++            }
++        }
++        mWorkHandler.postDelayed(() -> {
++            synchronized (mUsbStorageLock) {
++                mHostRemovedUuids.remove(fsUuid);
++            }
++        }, 2000);
++    }
++
++    private void reconcileHostUsbVolumes() {
++        try {
++            JSONObject req = new JSONObject();
++            req.put("id", 201);
++            req.put("cmd", "usb_storage_list");
++            JSONObject resp = usbRpc(req);
++            if (resp == null || !resp.optBoolean("ok", false)) return;
++            JSONArray vols = resp.optJSONArray("volumes");
++            Set<String> activeUuids = new HashSet<>();
++            if (vols != null) {
++                for (int i = 0; i < vols.length(); i++) {
++                    JSONObject v = vols.optJSONObject(i);
++                    if (v != null) {
++                        String uuid = v.optString("fsUuid", "");
++                        if (!TextUtils.isEmpty(uuid)) {
++                            activeUuids.add(uuid);
++                            attachHostUsbVolume(v);
++                        }
++                    }
++                }
++            }
++            Set<String> stale = new HashSet<>();
++            synchronized (mUsbStorageLock) {
++                for (String existing : mUsbStubVolIds.keySet()) {
++                    if (!activeUuids.contains(existing)) {
++                        stale.add(existing);
++                    }
++                }
++            }
++            for (String uuid : stale) {
++                detachHostUsbVolume(uuid);
++            }
++        } catch (Exception e) {
++            Slog.w(TAG, "Failed reconciling host USB storage volumes", e);
++        }
++    }
++
++    private void usbStorageEventLoop() {
++        while (mRunning) {
++            LocalSocket sock = new LocalSocket(LocalSocket.SOCKET_STREAM);
++            try {
++                sock.connect(new LocalSocketAddress(USB_SOCK, LocalSocketAddress.Namespace.FILESYSTEM));
++                reconcileHostUsbVolumes();
++
++                JSONObject sub = new JSONObject();
++                sub.put("id", 200);
++                sub.put("cmd", "subscribe");
++                JSONArray topics = new JSONArray();
++                topics.put("storage");
++                sub.put("topics", topics);
++                OutputStream os = sock.getOutputStream();
++                os.write((sub.toString() + "\n").getBytes(StandardCharsets.UTF_8));
++                os.flush();
++
++                BufferedReader br = new BufferedReader(
++                        new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
++                String line;
++                while (mRunning && (line = br.readLine()) != null) {
++                    if (line.isEmpty()) continue;
++                    JSONObject ev = new JSONObject(line);
++                    String type = ev.optString("event", "");
++                    JSONObject vol = ev.optJSONObject("volume");
++                    if ("usb_storage_added".equals(type) && vol != null) {
++                        attachHostUsbVolume(vol);
++                    } else if ("usb_storage_removed".equals(type) && vol != null) {
++                        detachHostUsbVolume(vol.optString("fsUuid", ""));
++                    }
++                }
++            } catch (Exception e) {
++                Slog.d(TAG, "USB storage event stream disconnected: " + e.getMessage());
++            } finally {
++                try { sock.close(); } catch (Exception ignored) {}
++            }
++            SystemClock.sleep(2000);
++        }
++    }
+ }
+diff --git a/services/usb/java/com/android/server/usb/UsbDeviceManager.java b/services/usb/java/com/android/server/usb/UsbDeviceManager.java
+index d616f3a39..a78214b57 100644
+--- a/services/usb/java/com/android/server/usb/UsbDeviceManager.java
++++ b/services/usb/java/com/android/server/usb/UsbDeviceManager.java
+@@ -475,9 +475,10 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
+         mUEventObserver.startObserving(ACCESSORY_START_MATCH);
+ 
+         mEnableUdcSysfsUsbStateUpdate =
+-                android.hardware.usb.flags.Flags.enableUdcSysfsUsbStateUpdate()
+-                && context.getResources().getBoolean(R.bool.config_enableUdcSysfsUsbStateUpdate)
+-                && SELinux.getGenfsLabelsVersion() > MIN_SELINUX_GENFS_LABELS_VERSION;
++                context.getResources().getBoolean(R.bool.config_enableUdcSysfsUsbStateUpdate)
++                && (!SELinux.isSELinuxEnabled()
++                        || (android.hardware.usb.flags.Flags.enableUdcSysfsUsbStateUpdate()
++                                && SELinux.getGenfsLabelsVersion() > MIN_SELINUX_GENFS_LABELS_VERSION));
+ 
+         if (mEnableUdcSysfsUsbStateUpdate) {
+             mUEventObserver.startObserving(UDC_SUBSYS_MATCH);
+@@ -2416,8 +2417,10 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
+                     mCurrentGadgetHalVersion = UsbManager.GADGET_HAL_V1_0;
+                     updateUsbGadgetHalVersion();
+                 }
+-                String state = FileUtils.readTextFile(new File(STATE_PATH), 0, null).trim();
+-                updateState(state);
++                String state = readInitialUsbState();
++                if (state != null) {
++                    updateState(state);
++                }
+             } catch (NoSuchElementException e) {
+                 Slog.e(TAG, "Usb gadget hal not found", e);
+             } catch (Exception e) {
+@@ -2425,6 +2428,42 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
+             }
+         }
+ 
++        private String readInitialUsbState() {
++            File legacyState = new File(STATE_PATH);
++            if (legacyState.exists()) {
++                try {
++                    return FileUtils.readTextFile(legacyState, 0, null).trim();
++                } catch (Exception e) {
++                    Slog.w(TAG, "Failed reading legacy USB state", e);
++                }
++            }
++            String udc = SystemProperties.get(USB_CONTROLLER_NAME_PROPERTY, "");
++            File udcState = null;
++            if (!TextUtils.isEmpty(udc)) {
++                udcState = new File("/sys/class/udc/" + udc + "/state");
++            }
++            if (udcState == null || !udcState.exists()) {
++                File[] udcs = new File("/sys/class/udc").listFiles();
++                if (udcs != null && udcs.length > 0) {
++                    udcState = new File(udcs[0], "state");
++                }
++            }
++            if (udcState != null && udcState.exists()) {
++                try {
++                    String raw = FileUtils.readTextFile(udcState, 0, null).trim();
++                    if ("configured".equals(raw)) return "CONFIGURED";
++                    if ("not attached".equals(raw)) return "DISCONNECTED";
++                    if ("attached".equals(raw) || "powered".equals(raw)
++                            || "default".equals(raw) || "addressed".equals(raw)) {
++                        return "CONNECTED";
++                    }
++                } catch (Exception e) {
++                    Slog.w(TAG, "Failed reading UDC sysfs state", e);
++                }
++            }
++            return "DISCONNECTED";
++        }
++
+ 
+         final class UsbGadgetDeathRecipient implements HwBinder.DeathRecipient {
+             @Override
+diff --git a/services/usb/java/com/android/server/usb/UsbService.java b/services/usb/java/com/android/server/usb/UsbService.java
+index 8a724d255..8a8f2e322 100644
+--- a/services/usb/java/com/android/server/usb/UsbService.java
++++ b/services/usb/java/com/android/server/usb/UsbService.java
+@@ -216,7 +216,9 @@ public class UsbService extends IUsbManager.Stub {
+         if (pm.hasSystemFeature(PackageManager.FEATURE_USB_HOST)) {
+             mHostManager = new UsbHostManager(context, mAlsaManager, mPermissionManager);
+         }
+-        if (new File("/sys/class/android_usb").exists()) {
++        if (new File("/sys/class/android_usb").exists()
++                || new File("/sys/class/udc").exists()
++                || new File("/run/robot-bridge/usb.sock").exists()) {
+             mDeviceManager = new UsbDeviceManager(context, mAlsaManager, mSettingsManager,
+                     mPermissionManager);
+         }

@@ -1,0 +1,58 @@
+From bb43f185b35d7be09b5345db9d4cadc6a684c7ff Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 11:50:20 +0800
+Subject: [PATCH 19/20] blanc: align SideFPS sensorLocationY and sensorRadius
+ to physical power button
+
+SideFpsSensorInteractor uses sensorLocationY as the TOP edge of the 80dp
+(210px @ 420dpi) SideFpsIndicatorView and sensorRadius * 2 as sensorLength
+for 180/270 rotation mirroring. Previous values (1160/1180) placed the
+indicator at the vertical center of both displays (~51%), well below the
+physical Razr Fold power button (~34% from top, centered at ~835px inner /
+~850px outer, ~13.7mm / ~222px long).
+
+Set inner (2232x2484) to Y=730 R=105 (center 835px) and outer (1080x2520) /
+fallback to Y=745 R=105 (center 850px).
+---
+ fingerprint/BlancFingerprint.cpp | 16 ++++++++++------
+ 1 file changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/fingerprint/BlancFingerprint.cpp b/fingerprint/BlancFingerprint.cpp
+index b94349d..f4a815f 100644
+--- a/fingerprint/BlancFingerprint.cpp
++++ b/fingerprint/BlancFingerprint.cpp
+@@ -1504,24 +1504,28 @@ class BlancFingerprint : public BnFingerprint {
+         // PhysicalDisplayId::fromEdid() values are deterministic from BlancHwc2's static EDIDs:
+         //   - inner port 0 (model 0x4035f4887ee82f -> local:4626873059274927872, 2232x2484)
+         //   - outer port 1 (model 0x4035f4bfc7b499 -> local:4626873296719485185, 1080x2520)
++        // SideFpsSensorInteractor uses sensorLocationY as the TOP edge of the indicator in
++        // ROTATION_0 and sensorLength = sensorRadius * 2 for 180/270 rotation mirroring.
++        // At 420 dpi, sfps_pulse is 80dp = 210px tall (half = 105px), matching the ~13.7mm
++        // physical power button centered at ~835px (inner) / ~850px (outer) from top.
+         // Include an empty-display fallback entry for generic/default lookups.
+         SensorLocation innerLoc {};
+         innerLoc.display = "local:4626873059274927872";
+         innerLoc.sensorLocationX = 2232;
+-        innerLoc.sensorLocationY = 1160;
+-        innerLoc.sensorRadius = 80;
++        innerLoc.sensorLocationY = 730;
++        innerLoc.sensorRadius = 105;
+ 
+         SensorLocation outerLoc {};
+         outerLoc.display = "local:4626873296719485185";
+         outerLoc.sensorLocationX = 1080;
+-        outerLoc.sensorLocationY = 1180;
+-        outerLoc.sensorRadius = 80;
++        outerLoc.sensorLocationY = 745;
++        outerLoc.sensorRadius = 105;
+ 
+         SensorLocation fallbackLoc {};
+         fallbackLoc.display = "";
+         fallbackLoc.sensorLocationX = 1080;
+-        fallbackLoc.sensorLocationY = 1180;
+-        fallbackLoc.sensorRadius = 80;
++        fallbackLoc.sensorLocationY = 745;
++        fallbackLoc.sensorRadius = 105;
+ 
+         std::vector<SensorLocation> locs = {innerLoc, outerLoc, fallbackLoc};
+         *out = {{cp, FingerprintSensorType::POWER_BUTTON, locs,

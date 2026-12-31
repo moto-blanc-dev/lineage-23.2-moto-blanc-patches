@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <!-- Standalone Robot Shell Android System Apps (moto-blanc-dev) -->
+  <project path="packages/apps/LinuxHost" name="moto-blanc-dev/android_packages_apps_LinuxHost" remote="ghub" revision="refs/heads/main" />
+  <project path="packages/apps/LinuxServices" name="moto-blanc-dev/android_packages_apps_LinuxServices" remote="ghub" revision="refs/heads/main" />
+  <project path="packages/apps/ArchPackages" name="moto-blanc-dev/android_packages_apps_ArchPackages" remote="ghub" revision="refs/heads/main" />
+  <project path="packages/apps/LinuxPolkitAgent" name="moto-blanc-dev/android_packages_apps_LinuxPolkitAgent" remote="ghub" revision="refs/heads/main" />
+</manifest>

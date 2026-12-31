@@ -1,0 +1,3198 @@
+From 47c12e3c28f469faaf81d431adaa32d85ebd92eb Mon Sep 17 00:00:00 2001
+From: moto-blanc-dev <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 13:33:43 +0800
+Subject: [PATCH 20/20] blanc: finalize audio, camera, hwcomposer, radio, and
+ sensor HAL bridges
+
+---
+ audio/audio_hw.c                    | 143 +++++--
+ camera/BlancCameraDevice.cpp        | 150 ++++++-
+ camera/BlancCameraDevice.h          |  32 +-
+ camera/BlancCameraDeviceSession.cpp | 124 +++++-
+ camera/BlancCameraDeviceSession.h   |  11 +-
+ camera/BlancCameraProvider.cpp      | 256 ++++++++++--
+ camera/BlancCameraProvider.h        |   6 +
+ camera/BridgeCameraClient.cpp       |  52 ++-
+ camera/BridgeCameraClient.h         |   8 +
+ hwcomposer_blanc/BlancHwc2.cpp      |  14 +-
+ radio/BlancRadioHals.cpp            | 624 +++++++++++++++++++++++++---
+ radio/BlancRadioHals.h              |  36 +-
+ radio/BlancRadioMessaging.cpp       |  14 +-
+ radio/BlancRadioVoice.cpp           |  15 +
+ radio/ModemBridge.cpp               | 211 +++++++++-
+ radio/ModemBridge.h                 |  40 +-
+ radio/radio-blanc.rc                |   6 +
+ radio/radio-blanc.xml               |   6 +
+ radio/service.cpp                   |  54 ++-
+ sensors/Sensors.cpp                 | 108 ++++-
+ sensors/Sensors.h                   |   3 +
+ 21 files changed, 1689 insertions(+), 224 deletions(-)
+
+diff --git a/audio/audio_hw.c b/audio/audio_hw.c
+index 1af4ebd..13b7b9e 100644
+--- a/audio/audio_hw.c
++++ b/audio/audio_hw.c
+@@ -162,8 +162,18 @@ struct alsa_stream_out {
+     struct alsa_audio_device *dev;
+     int write_threshold;
+     unsigned int written;
++    int64_t last_standby_ms;
+ };
+ 
++static int64_t audio_mono_ms(void)
++{
++    struct timespec ts;
++    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
++        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
++    }
++    return 0;
++}
++
+ static size_t out_get_buffer_size(const struct audio_stream *stream);
+ 
+ static bool hal_bridge_send_rpc(const char *json_line)
+@@ -370,6 +380,7 @@ static int start_output_stream(struct alsa_stream_out *out)
+ {
+     struct alsa_audio_device *adev = out->dev;
+     snd_pcm_hw_params_t *hwparams;
++    snd_pcm_sw_params_t *swparams;
+     int ret;
+ 
+     /* default to low power: will be corrected in out_write if necessary before first write to
+@@ -380,7 +391,7 @@ static int start_output_stream(struct alsa_stream_out *out)
+     out->config.avail_min = PLAYBACK_PERIOD_SIZE;
+     out->unavailable = true;
+     unsigned int pcm_retry_count = PCM_OPEN_RETRIES;
+- 
++
+     while (1) {
+         ret = snd_pcm_open(&out->pcm, "pulse", SND_PCM_STREAM_PLAYBACK, 0);
+         if (ret < 0) {
+@@ -402,70 +413,94 @@ static int start_output_stream(struct alsa_stream_out *out)
+     snd_pcm_hw_params_alloca(&hwparams);
+     if (snd_pcm_hw_params_any(out->pcm, hwparams) < 0) {
+         ALOGE("Can not configure this PCM device.");
+-        adev->active_output = NULL;
+-        return -ENODEV;
++        goto err_close;
+     }
+ 
+     if (snd_pcm_hw_params_set_access(out->pcm, hwparams, SND_PCM_ACCESS_RW_INTERLEAVED) < 0) {
+-        ALOGE("Error setting access.\n");
+-        adev->active_output = NULL;
+-  	    return -ENODEV;
++        ALOGE("Error setting access.");
++        goto err_close;
+     }
+ 
+     if (snd_pcm_hw_params_set_format(out->pcm, hwparams, out->config.format) < 0) {
+-        ALOGE("Error setting format.\n");
+-        adev->active_output = NULL;
+-  	    return -ENODEV;
++        ALOGE("Error setting format.");
++        goto err_close;
+     }
+ 
+     if (snd_pcm_hw_params_set_rate_near(out->pcm, hwparams, &out->config.rate, 0) < 0) {
+-        ALOGE("Error setting rate.\n");
+-        adev->active_output = NULL;
+-  	    return -ENODEV;
++        ALOGE("Error setting rate.");
++        goto err_close;
+     }
+ 
+     if (snd_pcm_hw_params_set_channels(out->pcm, hwparams, out->config.channels) < 0) {
+-        ALOGE("Error setting channels.\n");
+-        adev->active_output = NULL;
+-  	    return -ENODEV;
++        ALOGE("Error setting channels.");
++        goto err_close;
+     }
+ 
+-    if (snd_pcm_hw_params_set_periods(out->pcm, hwparams, out->config.period_count, 0) < 0) {
+-        ALOGE("Error setting periods.\n");
+-        adev->active_output = NULL;
+-  	    return -ENODEV;
++    unsigned int periods = out->config.period_count;
++    if (snd_pcm_hw_params_set_periods_near(out->pcm, hwparams, &periods, 0) < 0) {
++        ALOGE("Error setting periods.");
++        goto err_close;
+     }
+ 
+-    snd_pcm_uframes_t num_frames = out_get_buffer_size((struct audio_stream *)out) /
+-                                   audio_stream_out_frame_size((struct audio_stream_out *)out);
+-    if (snd_pcm_hw_params_set_buffer_size(out->pcm, hwparams, num_frames) < 0) {
+-        ALOGE("Error setting buffer size.\n");
+-        adev->active_output = NULL;
+-  	    return -ENODEV;
++    snd_pcm_uframes_t period_frames = out->config.period_size;
++    snd_pcm_uframes_t buffer_frames = period_frames * periods;
++    if (snd_pcm_hw_params_set_buffer_size_near(out->pcm, hwparams, &buffer_frames) < 0) {
++        ALOGE("Error setting buffer size.");
++        goto err_close;
+     }
+ 
+     if (snd_pcm_hw_params(out->pcm, hwparams) < 0) {
+         ALOGE("Error setting HW params.");
+-        adev->active_output = NULL;
+-        return -ENODEV;
++        goto err_close;
++    }
++
++    snd_pcm_sw_params_alloca(&swparams);
++    if (snd_pcm_sw_params_current(out->pcm, swparams) == 0) {
++        snd_pcm_uframes_t start_thr = period_frames;
++        if (start_thr > buffer_frames) start_thr = buffer_frames;
++        (void)snd_pcm_sw_params_set_start_threshold(out->pcm, swparams, start_thr);
++        (void)snd_pcm_sw_params_set_avail_min(out->pcm, swparams, period_frames);
++        (void)snd_pcm_sw_params(out->pcm, swparams);
+     }
+ 
+     if (snd_pcm_prepare(out->pcm) < 0) {
+-       ALOGE("Can not prepare this PCM device.");
+-        adev->active_output = NULL;
+-        return -ENODEV;
++        ALOGE("Can not prepare this PCM device.");
++        goto err_close;
+     }
+ 
+     if (snd_pcm_state(out->pcm) != SND_PCM_STATE_PREPARED) {
+         ALOGE("cannot open pcm_out driver");
+-        snd_pcm_close(out->pcm);
+-        adev->active_output = NULL;
+-        return -ENODEV;
++        goto err_close;
++    }
++
++    /* After long idle, WirePlumber suspends Q6APM + TFA9865 smart amp; waking
++     * the DSP/amp takes ~150-200ms, which swallows short 15-30ms UI touch ticks.
++     * Pre-roll ~192ms of silence on cold wake so the first click is always audible. */
++    int64_t now_ms = audio_mono_ms();
++    if (out->last_standby_ms > 0 && (now_ms - out->last_standby_ms) >= 50000LL) {
++        uint8_t zeros[PLAYBACK_PERIOD_SIZE * CHANNEL_STEREO * 2];
++        memset(zeros, 0, sizeof(zeros));
++        for (int i = 0; i < 9; i++) {
++            snd_pcm_sframes_t wr = snd_pcm_writei(out->pcm, zeros, PLAYBACK_PERIOD_SIZE);
++            if (wr == -EPIPE) {
++                snd_pcm_prepare(out->pcm);
++            } else if (wr < 0) {
++                break;
++            }
++        }
+     }
+ 
+     out->unavailable = false;
+     adev->active_output = out;
+     return 0;
++
++err_close:
++    if (out->pcm != NULL) {
++        snd_pcm_close(out->pcm);
++        out->pcm = NULL;
++    }
++    adev->active_output = NULL;
++    return -ENODEV;
+ }
+ 
+ static uint32_t out_get_sample_rate(const struct audio_stream *stream)
+@@ -585,10 +620,13 @@ static int do_output_standby(struct alsa_stream_out *out)
+     struct alsa_audio_device *adev = out->dev;
+ 
+     if (!out->standby) {
+-        snd_pcm_close(out->pcm);
+-        out->pcm = NULL;
++        if (out->pcm != NULL) {
++            snd_pcm_close(out->pcm);
++            out->pcm = NULL;
++        }
+         adev->active_output = NULL;
+         out->standby = 1;
++        out->last_standby_ms = audio_mono_ms();
+     }
+     return 0;
+ }
+@@ -707,8 +745,39 @@ static ssize_t out_write(struct audio_stream_out *stream, const void* buffer,
+ 
+     ret = snd_pcm_writei(out->pcm, buffer, out_frames);
+     if (ret == -EPIPE) {
+-	    snd_pcm_prepare(out->pcm);
+-	    ret = snd_pcm_writei(out->pcm, buffer, out_frames);
++        snd_pcm_prepare(out->pcm);
++        ret = snd_pcm_writei(out->pcm, buffer, out_frames);
++    } else if (ret == -ESTRPIPE) {
++        while ((ret = snd_pcm_resume(out->pcm)) == -EAGAIN) {
++            usleep(10000);
++        }
++        if (ret < 0) {
++            snd_pcm_prepare(out->pcm);
++        }
++        ret = snd_pcm_writei(out->pcm, buffer, out_frames);
++    }
++
++    if (ret < 0) {
++        ALOGW("out_write failed (%s); reopening PCM stream", snd_strerror(ret));
++        pthread_mutex_unlock(&out->lock);
++        pthread_mutex_lock(&adev->lock);
++        pthread_mutex_lock(&out->lock);
++        do_output_standby(out);
++        ret = start_output_stream(out);
++        if (ret == 0) {
++            out->standby = 0;
++            pthread_mutex_unlock(&adev->lock);
++            ret = snd_pcm_writei(out->pcm, buffer, out_frames);
++            if (ret < 0) {
++                pthread_mutex_unlock(&out->lock);
++                pthread_mutex_lock(&adev->lock);
++                pthread_mutex_lock(&out->lock);
++                do_output_standby(out);
++                pthread_mutex_unlock(&adev->lock);
++            }
++        } else {
++            pthread_mutex_unlock(&adev->lock);
++        }
+     }
+ 
+     if (ret > 0) {
+diff --git a/camera/BlancCameraDevice.cpp b/camera/BlancCameraDevice.cpp
+index f21cc4a..f78500c 100644
+--- a/camera/BlancCameraDevice.cpp
++++ b/camera/BlancCameraDevice.cpp
+@@ -141,18 +141,117 @@ BlancCameraDevice::BlancCameraDevice(std::weak_ptr<BlancCameraProvider> provider
+                                      const std::string& deviceName,
+                                      const std::string& cameraId,
+                                      const BridgeCameraInfo& bridgeInfo,
+-                                     bool hasFlash)
++                                     bool hasFlash,
++                                     const OpticalSpec& opticalSpec)
+     : mProvider(std::move(provider)),
+       mDeviceName(deviceName),
+       mCameraId(cameraId),
+-      mBridgeInfo(bridgeInfo),
+-      mHasFlash(hasFlash) {
++      mHasFlash(hasFlash),
++      mOpticalSpec(opticalSpec),
++      mBridgeInfo(bridgeInfo) {
+     buildStaticCharacteristics();
+     buildDefaultRequestTemplates();
+ }
+ 
+ BlancCameraDevice::~BlancCameraDevice() = default;
+ 
++BridgeCameraInfo BlancCameraDevice::activeBridgeInfo() const {
++    std::lock_guard<std::mutex> lk(mBridgeLock);
++    return mBridgeInfo;
++}
++
++bool BlancCameraDevice::isFoldDualFront() const {
++    std::lock_guard<std::mutex> lk(mBridgeLock);
++    return mIsFoldDualFront;
++}
++
++std::string BlancCameraDevice::fallbackBridgeCameraId(const std::string& failedId) const {
++    std::lock_guard<std::mutex> lk(mBridgeLock);
++    if (!mIsFoldDualFront) {
++        return {};
++    }
++    if (!mInnerFrontInfo.id.empty() && mInnerFrontInfo.id != failedId) {
++        return mInnerFrontInfo.id;
++    }
++    if (!mOuterFrontInfo.id.empty() && mOuterFrontInfo.id != failedId) {
++        return mOuterFrontInfo.id;
++    }
++    return {};
++}
++
++void BlancCameraDevice::configureFoldDualFront(const BridgeCameraInfo& innerInfo,
++                                               const BridgeCameraInfo& outerInfo,
++                                               bool folded) {
++    std::string newId;
++    bool changed = false;
++    {
++        std::lock_guard<std::mutex> lk(mBridgeLock);
++        mIsFoldDualFront = true;
++        mInnerFrontInfo = innerInfo;
++        mOuterFrontInfo = outerInfo;
++        mFolded = folded;
++
++        const BridgeCameraInfo& selected =
++                (folded && !outerInfo.id.empty())
++                        ? outerInfo
++                        : (!innerInfo.id.empty() ? innerInfo : outerInfo);
++        if (!selected.id.empty() && selected.id != mBridgeInfo.id) {
++            mBridgeInfo = selected;
++            newId = selected.id;
++            changed = true;
++        }
++    }
++    if (changed) {
++        std::shared_ptr<BlancCameraDeviceSession> session;
++        {
++            std::lock_guard<std::mutex> slk(mSessionLock);
++            session = mActiveSession.lock();
++        }
++        if (session && !session->isClosed()) {
++            session->requestCameraSwitch(newId);
++        }
++    }
++}
++
++void BlancCameraDevice::onFoldStateChanged(bool folded) {
++    std::string prevId;
++    std::string newId;
++    std::string newRole;
++    bool changed = false;
++    {
++        std::lock_guard<std::mutex> lk(mBridgeLock);
++        if (!mIsFoldDualFront) {
++            return;
++        }
++        mFolded = folded;
++        const BridgeCameraInfo& selected =
++                (folded && !mOuterFrontInfo.id.empty())
++                        ? mOuterFrontInfo
++                        : (!mInnerFrontInfo.id.empty() ? mInnerFrontInfo : mOuterFrontInfo);
++        if (!selected.id.empty() && selected.id != mBridgeInfo.id) {
++            prevId = mBridgeInfo.id;
++            mBridgeInfo = selected;
++            newId = selected.id;
++            newRole = selected.role;
++            changed = true;
++        }
++    }
++
++    if (changed) {
++        ALOGI("Camera %s fold state -> %s: active front sensor '%s' -> '%s' (role=%s)",
++              mDeviceName.c_str(), folded ? "FOLDED" : "UNFOLDED",
++              prevId.c_str(), newId.c_str(), newRole.c_str());
++        std::shared_ptr<BlancCameraDeviceSession> session;
++        {
++            std::lock_guard<std::mutex> slk(mSessionLock);
++            session = mActiveSession.lock();
++        }
++        if (session && !session->isClosed()) {
++            session->requestCameraSwitch(newId);
++        }
++    }
++}
++
+ void BlancCameraDevice::buildStaticCharacteristics() {
+     HelperMetadata md;
+     std::vector<int32_t> characteristicKeys;
+@@ -264,9 +363,8 @@ void BlancCameraDevice::buildStaticCharacteristics() {
+         facing = ANDROID_LENS_FACING_EXTERNAL;
+     }
+     updateU8(ANDROID_LENS_FACING, {facing});
+-    updateFloat(ANDROID_LENS_INFO_AVAILABLE_APERTURES, {facing == ANDROID_LENS_FACING_FRONT ? 2.2f : 1.8f});
+-    updateFloat(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
+-                {facing == ANDROID_LENS_FACING_FRONT ? 2.8f : 4.2f});
++    updateFloat(ANDROID_LENS_INFO_AVAILABLE_APERTURES, {mOpticalSpec.aperture});
++    updateFloat(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, {mOpticalSpec.focalLength});
+     updateU8(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+              {ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF});
+     updateFloat(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, {0.5f});
+@@ -324,7 +422,8 @@ void BlancCameraDevice::buildStaticCharacteristics() {
+     updateI32(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE,
+               {0, 0, kActiveArrayWidth, kActiveArrayHeight});
+     updateI32(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, {kActiveArrayWidth, kActiveArrayHeight});
+-    updateFloat(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, {4.8f, 3.6f});
++    updateFloat(ANDROID_SENSOR_INFO_PHYSICAL_SIZE,
++                {mOpticalSpec.physicalWidthMm, mOpticalSpec.physicalHeightMm});
+     updateI64(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, {kMaxFrameDurationNs});
+     updateU8(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE,
+              {ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME});
+@@ -516,9 +615,9 @@ CameraMetadata BlancCameraDevice::makeDefaultRequest(RequestTemplate type) const
+     const int32_t thumbSize[2] = {240, 180};
+     md.update(ANDROID_JPEG_THUMBNAIL_SIZE, thumbSize, 2);
+ 
+-    const float aperture = (mBridgeInfo.facing == "front") ? 2.2f : 1.8f;
++    const float aperture = mOpticalSpec.aperture;
+     md.update(ANDROID_LENS_APERTURE, &aperture, 1);
+-    const float focalLen = (mBridgeInfo.facing == "front") ? 2.8f : 4.2f;
++    const float focalLen = mOpticalSpec.focalLength;
+     md.update(ANDROID_LENS_FOCAL_LENGTH, &focalLen, 1);
+ 
+     const uint8_t ois = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
+@@ -637,6 +736,12 @@ ScopedAStatus BlancCameraDevice::open(
+     }
+     *_aidl_return = nullptr;
+ 
++    if (isFoldDualFront()) {
++        if (auto provider = mProvider.lock()) {
++            provider->syncFoldStateFromBridge();
++        }
++    }
++
+     std::shared_ptr<BlancCameraDeviceSession> session;
+     {
+         std::lock_guard<std::mutex> lk(mSessionLock);
+@@ -659,7 +764,9 @@ ScopedAStatus BlancCameraDevice::open(
+         provider->onDeviceOpened(mDeviceName, mHasFlash);
+     }
+ 
+-    ALOGI("Opened camera %s (pw='%s')", mDeviceName.c_str(), mBridgeInfo.id.c_str());
++    const BridgeCameraInfo curInfo = activeBridgeInfo();
++    ALOGI("Opened camera %s (pw='%s', role='%s')", mDeviceName.c_str(), curInfo.id.c_str(),
++          curInfo.role.c_str());
+     *_aidl_return = std::move(session);
+     return fromStatus(Status::OK);
+ }
+@@ -725,8 +832,27 @@ binder_status_t BlancCameraDevice::dump(int fd, const char** args, uint32_t numA
+         std::lock_guard<std::mutex> lk(mSessionLock);
+         session = mActiveSession.lock();
+     }
+-    dprintf(fd, "  Device %s (pw='%s', session=%s)\n", mDeviceName.c_str(),
+-            mBridgeInfo.id.c_str(), (session && !session->isClosed()) ? "open" : "closed");
++    BridgeCameraInfo cur;
++    bool dualFront = false;
++    bool folded = false;
++    std::string innerId, outerId;
++    {
++        std::lock_guard<std::mutex> lk(mBridgeLock);
++        cur = mBridgeInfo;
++        dualFront = mIsFoldDualFront;
++        folded = mFolded;
++        innerId = mInnerFrontInfo.id;
++        outerId = mOuterFrontInfo.id;
++    }
++    dprintf(fd, "  Device %s (pw='%s', role='%s', focal=%.2fmm, f/%.1f, session=%s)\n",
++            mDeviceName.c_str(), cur.id.c_str(), cur.role.c_str(),
++            static_cast<double>(mOpticalSpec.focalLength),
++            static_cast<double>(mOpticalSpec.aperture),
++            (session && !session->isClosed()) ? "open" : "closed");
++    if (dualFront) {
++        dprintf(fd, "    FoldDualFront folded=%d inner='%s' outer='%s'\n",
++                folded ? 1 : 0, innerId.c_str(), outerId.c_str());
++    }
+     if (session && !session->isClosed()) {
+         session->dump(fd, args, numArgs);
+     }
+diff --git a/camera/BlancCameraDevice.h b/camera/BlancCameraDevice.h
+index b26153b..5e65634 100644
+--- a/camera/BlancCameraDevice.h
++++ b/camera/BlancCameraDevice.h
+@@ -36,6 +36,13 @@ struct Resolution {
+     int32_t height = 0;
+ };
+ 
++struct OpticalSpec {
++    float focalLength = 4.2f;
++    float aperture = 1.8f;
++    float physicalWidthMm = 4.8f;
++    float physicalHeightMm = 3.6f;
++};
++
+ class BlancCameraDevice final
+     : public ::aidl::android::hardware::camera::device::BnCameraDevice {
+   public:
+@@ -47,7 +54,8 @@ class BlancCameraDevice final
+                       const std::string& deviceName,
+                       const std::string& cameraId,
+                       const BridgeCameraInfo& bridgeInfo,
+-                      bool hasFlash);
++                      bool hasFlash,
++                      const OpticalSpec& opticalSpec);
+     ~BlancCameraDevice() override;
+ 
+     // ICameraDevice V3 interface
+@@ -86,15 +94,24 @@ class BlancCameraDevice final
+ 
+     binder_status_t dump(int fd, const char** args, uint32_t numArgs) override;
+ 
+-    // Helpers used by BlancCameraDeviceSession
++    // Helpers used by BlancCameraDeviceSession & BlancCameraProvider
+     const std::string& deviceName() const { return mDeviceName; }
+     const std::string& cameraId() const { return mCameraId; }
+-    const BridgeCameraInfo& bridgeInfo() const { return mBridgeInfo; }
++    BridgeCameraInfo activeBridgeInfo() const;
++    std::string fallbackBridgeCameraId(const std::string& failedId) const;
++    const OpticalSpec& opticalSpec() const { return mOpticalSpec; }
+     bool hasFlash() const { return mHasFlash; }
++    bool isFoldDualFront() const;
+     const ::android::hardware::camera::common::helper::CameraMetadata& characteristics() const {
+         return mCharacteristics;
+     }
+ 
++    // Configure & switch foldable dual front cameras (unfolded -> inner, folded -> outer).
++    void configureFoldDualFront(const BridgeCameraInfo& innerInfo,
++                                const BridgeCameraInfo& outerInfo,
++                                bool folded);
++    void onFoldStateChanged(bool folded);
++
+     static const std::vector<Resolution>& supportedResolutions();
+     static ::aidl::android::hardware::camera::common::Status validateStreamConfiguration(
+             const ::aidl::android::hardware::camera::device::StreamConfiguration& config);
+@@ -110,8 +127,15 @@ class BlancCameraDevice final
+     std::weak_ptr<BlancCameraProvider> mProvider;
+     const std::string mDeviceName;
+     const std::string mCameraId;
+-    const BridgeCameraInfo mBridgeInfo;
+     const bool mHasFlash;
++    const OpticalSpec mOpticalSpec;
++
++    mutable std::mutex mBridgeLock;
++    BridgeCameraInfo mBridgeInfo;
++    bool mIsFoldDualFront = false;
++    bool mFolded = false;
++    BridgeCameraInfo mInnerFrontInfo;
++    BridgeCameraInfo mOuterFrontInfo;
+ 
+     ::android::hardware::camera::common::helper::CameraMetadata mCharacteristics;
+     std::unordered_map<::aidl::android::hardware::camera::device::RequestTemplate,
+diff --git a/camera/BlancCameraDeviceSession.cpp b/camera/BlancCameraDeviceSession.cpp
+index 0702024..4428d22 100644
+--- a/camera/BlancCameraDeviceSession.cpp
++++ b/camera/BlancCameraDeviceSession.cpp
+@@ -475,7 +475,8 @@ bool encodeI420ToJpeg(const I420Image& img, int quality, const uint8_t* app1Data
+ }
+ 
+ bool buildExifApp1(const I420Image& mainImg, const HelperMetadata& settings, bool hasFlash,
+-                   bool flashFired, bool isFront, std::vector<uint8_t>* app1Out) {
++                   bool flashFired, float defaultFocal, float defaultAperture,
++                   std::vector<uint8_t>* app1Out) {
+     app1Out->clear();
+     std::unique_ptr<ExifUtils> exif(ExifUtils::create());
+     if (!exif || !exif->initialize()) {
+@@ -501,14 +502,14 @@ bool buildExifApp1(const I420Image& mainImg, const HelperMetadata& settings, boo
+         exif->setSubsecTime(subsec);
+     }
+ 
+-    float focal = isFront ? 2.8f : 4.2f;
++    float focal = defaultFocal;
+     camera_metadata_ro_entry entry = settings.find(ANDROID_LENS_FOCAL_LENGTH);
+     if (entry.count >= 1 && entry.data.f[0] > 0.0f) {
+         focal = entry.data.f[0];
+     }
+     exif->setFocalLength(static_cast<uint32_t>(std::lround(focal * 10000.0f)), 10000);
+ 
+-    float aperture = isFront ? 2.2f : 1.8f;
++    float aperture = defaultAperture;
+     entry = settings.find(ANDROID_LENS_APERTURE);
+     if (entry.count >= 1 && entry.data.f[0] > 0.0f) {
+         aperture = entry.data.f[0];
+@@ -669,6 +670,18 @@ BlancCameraDeviceSession::~BlancCameraDeviceSession() {
+     closeImpl();
+ }
+ 
++void BlancCameraDeviceSession::requestCameraSwitch(const std::string& newBridgeCameraId) {
++    if (mClosed.load() || newBridgeCameraId.empty()) {
++        return;
++    }
++    {
++        std::lock_guard<std::mutex> lk(mSwitchMutex);
++        mPendingBridgeCameraId = newBridgeCameraId;
++        mSwitchPending = true;
++    }
++    mBridgeStream.interruptWaiters();
++}
++
+ ScopedAStatus BlancCameraDeviceSession::close() {
+     closeImpl();
+     return fromStatus(Status::OK);
+@@ -707,6 +720,7 @@ void BlancCameraDeviceSession::closeImpl() {
+             {
+                 std::lock_guard<std::mutex> slk(mStreamMutex);
+                 mBridgeStream.stop();
++                mActiveBridgeCameraId.clear();
+                 mStreamReqWidth = 0;
+                 mStreamReqHeight = 0;
+             }
+@@ -910,17 +924,36 @@ ScopedAStatus BlancCameraDeviceSession::configureStreams(
+         targetHeight = 720;
+     }
+ 
+-    // Start (or restart if dimensions changed) the host PipeWire camera stream.
++    // Start (or restart if dimensions or active fold front sensor changed) the host PipeWire stream.
+     {
+         std::lock_guard<std::mutex> slk(mStreamMutex);
+-        if (!mBridgeStream.isRunning() || mStreamReqWidth != targetWidth ||
+-            mStreamReqHeight != targetHeight) {
+-            if (!mBridgeStream.start(mDevice->bridgeInfo().id, targetWidth, targetHeight, 30,
+-                                     "NV12")) {
++        const std::string targetCamId = mDevice->activeBridgeInfo().id;
++        {
++            std::lock_guard<std::mutex> swlk(mSwitchMutex);
++            mSwitchPending = false;
++            mPendingBridgeCameraId.clear();
++        }
++        if (!mBridgeStream.isRunning() || mActiveBridgeCameraId != targetCamId ||
++            mStreamReqWidth != targetWidth || mStreamReqHeight != targetHeight) {
++            std::string chosenCamId = targetCamId;
++            bool started = mBridgeStream.start(chosenCamId, targetWidth, targetHeight, 30, "NV12");
++            if (!started) {
++                std::string fallbackId = mDevice->fallbackBridgeCameraId(chosenCamId);
++                if (!fallbackId.empty()) {
++                    ALOGW("configureStreams: primary front '%s' failed; falling back to '%s'",
++                          chosenCamId.c_str(), fallbackId.c_str());
++                    if (mBridgeStream.start(fallbackId, targetWidth, targetHeight, 30, "NV12")) {
++                        chosenCamId = fallbackId;
++                        started = true;
++                    }
++                }
++            }
++            if (!started) {
+                 ALOGE("configureStreams: failed to start PipeWire camera stream for %s (%dx%d)",
+-                      mDevice->bridgeInfo().id.c_str(), targetWidth, targetHeight);
++                      targetCamId.c_str(), targetWidth, targetHeight);
+                 return fromStatus(Status::INTERNAL_ERROR);
+             }
++            mActiveBridgeCameraId = chosenCamId;
+             mStreamReqWidth = targetWidth;
+             mStreamReqHeight = targetHeight;
+             mLastDeliveredSeq = 0;
+@@ -1246,12 +1279,12 @@ void BlancCameraDeviceSession::abortQueuedRequest(QueuedRequest& req) {
+     sendCaptureResult(req.frameNumber, nullptr, std::move(outBufs));
+ }
+ 
+-void BlancCameraDeviceSession::updateSessionFlash(const HelperMetadata& settings,
++bool BlancCameraDeviceSession::updateSessionFlash(const HelperMetadata& settings,
+                                                   bool hasStillCapture,
+                                                   uint8_t* flashStateOut) {
+     if (!mDevice->hasFlash()) {
+         *flashStateOut = ANDROID_FLASH_STATE_UNAVAILABLE;
+-        return;
++        return false;
+     }
+ 
+     uint8_t flashMode = ANDROID_FLASH_MODE_OFF;
+@@ -1269,12 +1302,15 @@ void BlancCameraDeviceSession::updateSessionFlash(const HelperMetadata& settings
+     bool wantTorch = (flashMode == ANDROID_FLASH_MODE_TORCH);
+     bool wantSingleFlash = hasStillCapture &&
+                            (flashMode == ANDROID_FLASH_MODE_SINGLE ||
+-                            aeMode == ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH);
++                            aeMode == ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH ||
++                            aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH);
+ 
++    bool justTurnedOn = false;
+     if (wantTorch || wantSingleFlash) {
+         if (!mSessionTorchOn) {
+             if (bridgeSetFlashlight(true, 0.8f, 1000)) {
+                 mSessionTorchOn = true;
++                justTurnedOn = wantSingleFlash;
+             }
+         }
+         *flashStateOut = mSessionTorchOn ? ANDROID_FLASH_STATE_FIRED : ANDROID_FLASH_STATE_READY;
+@@ -1285,6 +1321,7 @@ void BlancCameraDeviceSession::updateSessionFlash(const HelperMetadata& settings
+         }
+         *flashStateOut = ANDROID_FLASH_STATE_READY;
+     }
++    return justTurnedOn;
+ }
+ 
+ void BlancCameraDeviceSession::processQueuedRequest(QueuedRequest& req) {
+@@ -1297,24 +1334,69 @@ void BlancCameraDeviceSession::processQueuedRequest(QueuedRequest& req) {
+     }
+ 
+     uint8_t flashState = ANDROID_FLASH_STATE_UNAVAILABLE;
+-    updateSessionFlash(req.settings, hasStillCapture, &flashState);
++    bool flashJustFired = updateSessionFlash(req.settings, hasStillCapture, &flashState);
++    if (flashJustFired && !mFlushing.load() && !mClosed.load()) {
++        // Give the dual-LED flash time to illuminate the scene before grabbing a post-flash frame.
++        std::this_thread::sleep_for(std::chrono::milliseconds(120));
++    }
+ 
+     BridgeFrame frame;
+     bool gotFrame = false;
+     {
+         std::lock_guard<std::mutex> slk(mStreamMutex);
++
++        // Handle live fold/unfold front camera hot-swap cleanly on the worker thread.
++        std::string pendingId;
++        {
++            std::lock_guard<std::mutex> swlk(mSwitchMutex);
++            if (mSwitchPending) {
++                pendingId = std::move(mPendingBridgeCameraId);
++                mPendingBridgeCameraId.clear();
++                mSwitchPending = false;
++            }
++        }
++        if (!pendingId.empty() && pendingId != mActiveBridgeCameraId &&
++            mStreamReqWidth > 0 && mStreamReqHeight > 0 &&
++            !mFlushing.load() && !mClosed.load()) {
++            const std::string prevId = mActiveBridgeCameraId;
++            ALOGI("Hot-swapping active camera stream: '%s' -> '%s' (%dx%d)",
++                  prevId.c_str(), pendingId.c_str(), mStreamReqWidth, mStreamReqHeight);
++            mBridgeStream.stop();
++            if (mBridgeStream.start(pendingId, mStreamReqWidth, mStreamReqHeight, 30, "NV12")) {
++                mActiveBridgeCameraId = pendingId;
++                mLastDeliveredSeq = 0;
++            } else {
++                ALOGW("Hot-swap to '%s' failed; restoring '%s'",
++                      pendingId.c_str(), prevId.c_str());
++                if (!prevId.empty() &&
++                    mBridgeStream.start(prevId, mStreamReqWidth, mStreamReqHeight, 30, "NV12")) {
++                    mActiveBridgeCameraId = prevId;
++                    mLastDeliveredSeq = 0;
++                }
++            }
++        }
++
+         if (!mBridgeStream.isRunning() && mStreamReqWidth > 0 && mStreamReqHeight > 0 &&
+             !mFlushing.load() && !mClosed.load()) {
+-            ALOGW("PipeWire stream disconnected; attempting reconnect for %s",
+-                  mDevice->bridgeInfo().id.c_str());
+-            if (mBridgeStream.start(mDevice->bridgeInfo().id, mStreamReqWidth, mStreamReqHeight,
+-                                    30, "NV12")) {
++            const std::string targetId = mDevice->activeBridgeInfo().id;
++            ALOGW("PipeWire stream disconnected; attempting reconnect for %s", targetId.c_str());
++            if (mBridgeStream.start(targetId, mStreamReqWidth, mStreamReqHeight, 30, "NV12")) {
++                mActiveBridgeCameraId = targetId;
+                 mLastDeliveredSeq = 0;
+             }
+         }
+         if (mBridgeStream.isRunning()) {
+-            gotFrame = mBridgeStream.waitForFrame(mLastDeliveredSeq, kFrameWaitTimeoutMs,
+-                                                  /*allowStale=*/true, &frame);
++            if (flashJustFired) {
++                gotFrame = mBridgeStream.waitForFrame(mLastDeliveredSeq, 800,
++                                                      /*allowStale=*/false, &frame);
++                if (!gotFrame) {
++                    gotFrame = mBridgeStream.waitForFrame(mLastDeliveredSeq, kFrameWaitTimeoutMs,
++                                                          /*allowStale=*/true, &frame);
++                }
++            } else {
++                gotFrame = mBridgeStream.waitForFrame(mLastDeliveredSeq, kFrameWaitTimeoutMs,
++                                                      /*allowStale=*/true, &frame);
++            }
+             if (gotFrame && frame.seq > mLastDeliveredSeq) {
+                 mLastDeliveredSeq = frame.seq;
+             }
+@@ -1587,9 +1669,9 @@ bool BlancCameraDeviceSession::fillOutputBuffer(const BridgeFrame& frame,
+             }
+ 
+             std::vector<uint8_t> app1;
+-            const bool isFront = (mDevice->bridgeInfo().facing == "front");
++            const OpticalSpec& opt = mDevice->opticalSpec();
+             (void)buildExifApp1(*targetImg, settings, mDevice->hasFlash(), mSessionTorchOn,
+-                                isFront, &app1);
++                                opt.focalLength, opt.aperture, &app1);
+ 
+             const size_t maxJpegBytes = blobBufSize - sizeof(CameraBlob);
+             size_t jpegSize = 0;
+diff --git a/camera/BlancCameraDeviceSession.h b/camera/BlancCameraDeviceSession.h
+index 082550f..4647659 100644
+--- a/camera/BlancCameraDeviceSession.h
++++ b/camera/BlancCameraDeviceSession.h
+@@ -58,6 +58,9 @@ class BlancCameraDeviceSession final
+     bool isInitFailed() const { return mInitFailed; }
+     bool isClosed() const { return mClosed.load(); }
+ 
++    // Requests an asynchronous live stream hot-swap (e.g. inner <-> outer front on fold/unfold).
++    void requestCameraSwitch(const std::string& newBridgeCameraId);
++
+     // ICameraDeviceSession V3 interface
+     ::ndk::ScopedAStatus close() override;
+     ::ndk::ScopedAStatus configureStreams(
+@@ -166,7 +169,7 @@ class BlancCameraDeviceSession final
+             const ::android::hardware::camera::common::helper::CameraMetadata* metadata,
+             std::vector<::aidl::android::hardware::camera::device::StreamBuffer> outputBuffers);
+ 
+-    void updateSessionFlash(
++    bool updateSessionFlash(
+             const ::android::hardware::camera::common::helper::CameraMetadata& settings,
+             bool hasStillCapture, uint8_t* flashStateOut);
+ 
+@@ -207,11 +210,17 @@ class BlancCameraDeviceSession final
+     // Active host PipeWire camera stream (protected by mStreamMutex).
+     std::mutex mStreamMutex;
+     BridgeCameraStream mBridgeStream;
++    std::string mActiveBridgeCameraId;
+     int mStreamReqWidth = 0;
+     int mStreamReqHeight = 0;
+     uint64_t mLastDeliveredSeq = 0;
+     int64_t mLastShutterTsNs = 0;
+ 
++    // Pending asynchronous camera hot-swap (leaf lock, never held across stream I/O).
++    std::mutex mSwitchMutex;
++    bool mSwitchPending = false;
++    std::string mPendingBridgeCameraId;
++
+     // 3A / flash session state (worker thread only + close).
+     bool mAfLocked = false;
+     bool mSessionTorchOn = false;
+diff --git a/camera/BlancCameraProvider.cpp b/camera/BlancCameraProvider.cpp
+index 82b0165..0bdd1a7 100644
+--- a/camera/BlancCameraProvider.cpp
++++ b/camera/BlancCameraProvider.cpp
+@@ -10,8 +10,11 @@
+ 
+ #include <log/log.h>
+ 
++#include <algorithm>
++#include <cctype>
+ #include <chrono>
+ #include <cstdio>
++#include <cstdlib>
+ 
+ namespace aidl::android::hardware::camera::blanc {
+ 
+@@ -39,6 +42,71 @@ ScopedAStatus fromStatus(Status status) {
+     return ScopedAStatus::fromServiceSpecificError(static_cast<int32_t>(status));
+ }
+ 
++bool containsCi(const std::string& hay, const char* needle) {
++    if (!needle || !needle[0]) return false;
++    std::string h = hay;
++    std::string n = needle;
++    std::transform(h.begin(), h.end(), h.begin(),
++                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++    std::transform(n.begin(), n.end(), n.begin(),
++                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++    return h.find(n) != std::string::npos;
++}
++
++std::string classifyRole(const BridgeCameraInfo& info) {
++    if (!info.role.empty()) {
++        return info.role;
++    }
++    if (info.facing == "back") {
++        if (containsCi(info.sensor, "lyt828") || containsCi(info.id, "camera_1a")) {
++            return "rear_main";
++        }
++        if (containsCi(info.sensor, "s5kjns") || containsCi(info.id, "884000_camera_10")) {
++            return "rear_uw";
++        }
++        if (containsCi(info.sensor, "lyt600") || containsCi(info.id, "941b000_i2c-bus_1_camera_10")) {
++            return "rear_tele";
++        }
++        return "rear";
++    }
++    if (info.facing == "front") {
++        if (containsCi(info.sensor, "s5k484") || containsCi(info.id, "941c000_i2c-bus_1_camera_10")) {
++            return "front_inner";
++        }
++        if (containsCi(info.sensor, "ov32d40") || containsCi(info.id, "880000_camera_36")) {
++            return "front_outer";
++        }
++        return "front";
++    }
++    return "external";
++}
++
++OpticalSpec opticalSpecForRole(const std::string& role, const std::string& facing) {
++    // Rear lenses share a common virtual sensor size (7.2x5.4mm) so Aperture / CameraX
++    // compute exact relative zoom ratios: UW=2.75/5.5=0.5x, Main=5.5/5.5=1.0x, Tele=16.5/5.5=3.0x.
++    if (role == "rear_main") {
++        return OpticalSpec{5.5f, 1.6f, 7.2f, 5.4f};
++    }
++    if (role == "rear_uw") {
++        return OpticalSpec{2.75f, 2.2f, 7.2f, 5.4f};
++    }
++    if (role == "rear_tele") {
++        return OpticalSpec{16.5f, 2.4f, 7.2f, 5.4f};
++    }
++    if (facing == "front" || role == "front_inner" || role == "front_outer" || role == "front") {
++        return OpticalSpec{2.8f, 2.2f, 4.8f, 3.6f};
++    }
++    return OpticalSpec{5.5f, 1.8f, 7.2f, 5.4f};
++}
++
++int parseCameraNumericId(const std::string& deviceName) {
++    const size_t slash = deviceName.rfind('/');
++    if (slash == std::string::npos || slash + 1 >= deviceName.size()) {
++        return 9999;
++    }
++    return std::atoi(deviceName.c_str() + slash + 1);
++}
++
+ }  // namespace
+ 
+ BlancCameraProvider::BlancCameraProvider() = default;
+@@ -69,55 +137,148 @@ void BlancCameraProvider::initialize() {
+ 
+     if (foundAny) {
+         std::lock_guard<std::mutex> lk(mLock);
+-        ALOGI("Enumerated %zu PipeWire camera(s) from %s", mOrderedDeviceNames.size(),
+-              kCameraBridgeSockPath);
++        ALOGI("Enumerated %zu PipeWire camera(s) from %s; monitoring briefly for late hotplugs",
++              mOrderedDeviceNames.size(), kCameraBridgeSockPath);
+     } else {
+         ALOGW("No cameras reported yet by %s; starting background discovery retry thread",
+               kCameraBridgeSockPath);
+-        mDiscoveryThread = std::thread(&BlancCameraProvider::discoveryLoop, this);
+     }
++    mDiscoveryThread = std::thread(&BlancCameraProvider::discoveryLoop, this);
+ }
+ 
+ bool BlancCameraProvider::refreshCamerasLocked(std::vector<std::string>* newlyAdded) {
+-    std::vector<BridgeCameraInfo> infos;
+-    if (!bridgeListCameras(&infos, 3500)) {
++    BridgeCameraListResult listRes;
++    if (!bridgeListCameras(&listRes, 3500)) {
+         return false;
+     }
+-    if (infos.empty()) {
++    if (!mHasDeviceState && listRes.foldKnown) {
++        mFolded = listRes.folded;
++    }
++    if (listRes.cameras.empty()) {
+         return true;
+     }
+ 
++    BridgeCameraInfo rearMain;
++    BridgeCameraInfo rearUw;
++    BridgeCameraInfo rearTele;
++    BridgeCameraInfo frontInner;
++    BridgeCameraInfo frontOuter;
++    std::vector<BridgeCameraInfo> extras;
++
++    for (auto info : listRes.cameras) {
++        info.role = classifyRole(info);
++        if (info.role == "rear_main" && rearMain.id.empty()) {
++            rearMain = std::move(info);
++        } else if (info.role == "rear_uw" && rearUw.id.empty()) {
++            rearUw = std::move(info);
++        } else if (info.role == "rear_tele" && rearTele.id.empty()) {
++            rearTele = std::move(info);
++        } else if (info.role == "front_inner" && frontInner.id.empty()) {
++            frontInner = std::move(info);
++        } else if (info.role == "front_outer" && frontOuter.id.empty()) {
++            frontOuter = std::move(info);
++        } else if (info.facing == "back" && rearMain.id.empty()) {
++            info.role = "rear_main";
++            rearMain = std::move(info);
++        } else if (info.facing == "front" && frontInner.id.empty()) {
++            info.role = "front_inner";
++            frontInner = std::move(info);
++        } else if (info.facing == "front" && frontOuter.id.empty()) {
++            info.role = "front_outer";
++            frontOuter = std::move(info);
++        } else {
++            extras.push_back(std::move(info));
++        }
++    }
++
+     auto selfWeak = ref<BlancCameraProvider>();
+-    for (size_t i = 0; i < infos.size(); ++i) {
+-        const std::string cameraId = std::to_string(i);
++    auto registerFixed = [&](const std::string& cameraId, const BridgeCameraInfo& info,
++                             const OpticalSpec& opt) -> std::shared_ptr<BlancCameraDevice> {
++        if (info.id.empty()) return nullptr;
+         const std::string deviceName = std::string(kDeviceNamePrefix) + cameraId;
+-        if (mCameras.find(deviceName) != mCameras.end()) {
+-            continue;
++        auto existing = mCameras.find(deviceName);
++        if (existing != mCameras.end()) {
++            return existing->second.device;
+         }
+ 
+-        const bool hasFlash = (infos[i].facing == "back");
++        const bool hasFlash = (info.facing == "back");
+         CameraEntry entry;
+         entry.deviceName = deviceName;
+         entry.cameraId = cameraId;
+-        entry.bridgeInfo = infos[i];
++        entry.bridgeInfo = info;
+         entry.hasFlash = hasFlash;
+         entry.device = ndk::SharedRefBase::make<BlancCameraDevice>(
+-                selfWeak, deviceName, cameraId, infos[i], hasFlash);
++                selfWeak, deviceName, cameraId, info, hasFlash, opt);
+ 
+-        ALOGI("Registered %s -> pw='%s' facing=%s rotation=%d flash=%s sensor='%s'",
+-              deviceName.c_str(), infos[i].id.c_str(), infos[i].facing.c_str(),
+-              infos[i].rotation, hasFlash ? "true" : "false", infos[i].sensor.c_str());
++        ALOGI("Registered %s -> role=%s pw='%s' facing=%s rot=%d focal=%.2fmm f/%.1f flash=%s sensor='%s'",
++              deviceName.c_str(), info.role.c_str(), info.id.c_str(), info.facing.c_str(),
++              info.rotation, static_cast<double>(opt.focalLength),
++              static_cast<double>(opt.aperture), hasFlash ? "true" : "false", info.sensor.c_str());
+ 
+         mOrderedDeviceNames.push_back(deviceName);
++        std::sort(mOrderedDeviceNames.begin(), mOrderedDeviceNames.end(),
++                  [](const std::string& a, const std::string& b) {
++                      return parseCameraNumericId(a) < parseCameraNumericId(b);
++                  });
++        auto dev = entry.device;
+         mCameras.emplace(deviceName, std::move(entry));
+         if (newlyAdded) {
+             newlyAdded->push_back(deviceName);
+         }
++        return dev;
++    };
++
++    // Standard Android foldable Camera ID layout:
++    //   "0": Rear Main (1.0x, Sony LYT-828)
++    //   "1": Fold-Aware Front (Unfolded -> Inner S5K484F, Folded -> Outer OV32D40)
++    //   "2": Rear Ultra-Wide (0.5x, Samsung S5KJNS)
++    //   "3": Rear Telephoto (3.0x, Sony LYT-600)
++    registerFixed("0", rearMain, opticalSpecForRole("rear_main", "back"));
++
++    if (!frontInner.id.empty() || !frontOuter.id.empty()) {
++        const BridgeCameraInfo& initialFront =
++                (mFolded && !frontOuter.id.empty())
++                        ? frontOuter
++                        : (!frontInner.id.empty() ? frontInner : frontOuter);
++        auto frontDev = registerFixed("1", initialFront, opticalSpecForRole("front_inner", "front"));
++        if (frontDev) {
++            frontDev->configureFoldDualFront(frontInner, frontOuter, mFolded);
++            mFrontDevice = frontDev;
++            auto it = mCameras.find(std::string(kDeviceNamePrefix) + "1");
++            if (it != mCameras.end()) {
++                it->second.bridgeInfo = frontDev->activeBridgeInfo();
++            }
++        }
+     }
++
++    registerFixed("2", rearUw, opticalSpecForRole("rear_uw", "back"));
++    registerFixed("3", rearTele, opticalSpecForRole("rear_tele", "back"));
++
++    int nextExtraId = 4;
++    for (const auto& extra : extras) {
++        bool alreadyRegistered = false;
++        for (const auto& [name, entry] : mCameras) {
++            (void)name;
++            if (entry.bridgeInfo.id == extra.id) {
++                alreadyRegistered = true;
++                break;
++            }
++        }
++        if (alreadyRegistered) continue;
++        while (mCameras.find(std::string(kDeviceNamePrefix) + std::to_string(nextExtraId)) !=
++               mCameras.end()) {
++            ++nextExtraId;
++        }
++        registerFixed(std::to_string(nextExtraId), extra,
++                      opticalSpecForRole(extra.role, extra.facing));
++        ++nextExtraId;
++    }
++
+     return true;
+ }
+ 
+ void BlancCameraProvider::discoveryLoop() {
++    int stablePollsWithCameras = 0;
+     while (!mStopDiscovery.load()) {
+         {
+             std::unique_lock<std::mutex> dlk(mDiscoveryMutex);
+@@ -134,9 +295,8 @@ void BlancCameraProvider::discoveryLoop() {
+         bool done = false;
+         {
+             std::lock_guard<std::mutex> lk(mLock);
+-            if (!mOrderedDeviceNames.empty()) {
+-                done = true;
+-            } else if (refreshCamerasLocked(&newlyAdded) && !newlyAdded.empty()) {
++            if (refreshCamerasLocked(&newlyAdded) && !newlyAdded.empty()) {
++                stablePollsWithCameras = 0;
+                 cb = mCallback;
+                 for (const auto& name : newlyAdded) {
+                     auto it = mCameras.find(name);
+@@ -144,7 +304,10 @@ void BlancCameraProvider::discoveryLoop() {
+                         flashNotify.emplace_back(name, it->second.hasFlash);
+                     }
+                 }
+-                done = true;
++            } else if (!mOrderedDeviceNames.empty()) {
++                if (++stablePollsWithCameras >= 4) {
++                    done = true;
++                }
+             }
+         }
+ 
+@@ -220,13 +383,58 @@ ScopedAStatus BlancCameraProvider::getCameraDeviceInterface(
+ }
+ 
+ ScopedAStatus BlancCameraProvider::notifyDeviceStateChange(int64_t in_deviceState) {
+-    std::lock_guard<std::mutex> lk(mLock);
+-    mDeviceState = in_deviceState;
+-    ALOGI("notifyDeviceStateChange: state=0x%llx",
+-          static_cast<unsigned long long>(in_deviceState));
++    std::shared_ptr<BlancCameraDevice> frontDev;
++    const bool folded = (in_deviceState & DEVICE_STATE_FOLDED) != 0;
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        mDeviceState = in_deviceState;
++        mFolded = folded;
++        mHasDeviceState = true;
++        frontDev = mFrontDevice;
++    }
++    ALOGI("notifyDeviceStateChange: state=0x%llx folded=%s",
++          static_cast<unsigned long long>(in_deviceState), folded ? "true" : "false");
++    if (frontDev) {
++        frontDev->onFoldStateChanged(folded);
++        std::lock_guard<std::mutex> lk(mLock);
++        auto it = mCameras.find(frontDev->deviceName());
++        if (it != mCameras.end()) {
++            it->second.bridgeInfo = frontDev->activeBridgeInfo();
++        }
++    }
+     return fromStatus(Status::OK);
+ }
+ 
++void BlancCameraProvider::syncFoldStateFromBridge() {
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        if (mHasDeviceState || !mFrontDevice) {
++            return;
++        }
++    }
++    BridgeCameraListResult listRes;
++    if (!bridgeListCameras(&listRes, 1500) || !listRes.foldKnown) {
++        return;
++    }
++    std::shared_ptr<BlancCameraDevice> frontDev;
++    {
++        std::lock_guard<std::mutex> lk(mLock);
++        if (mHasDeviceState) {
++            return;
++        }
++        mFolded = listRes.folded;
++        frontDev = mFrontDevice;
++    }
++    if (frontDev) {
++        frontDev->onFoldStateChanged(listRes.folded);
++        std::lock_guard<std::mutex> lk(mLock);
++        auto it = mCameras.find(frontDev->deviceName());
++        if (it != mCameras.end()) {
++            it->second.bridgeInfo = frontDev->activeBridgeInfo();
++        }
++    }
++}
++
+ ScopedAStatus BlancCameraProvider::getConcurrentCameraIds(
+         std::vector<ConcurrentCameraIdCombination>* _aidl_return) {
+     if (_aidl_return == nullptr) {
+diff --git a/camera/BlancCameraProvider.h b/camera/BlancCameraProvider.h
+index 3eedbc5..1f0e83d 100644
+--- a/camera/BlancCameraProvider.h
++++ b/camera/BlancCameraProvider.h
+@@ -80,6 +80,9 @@ class BlancCameraProvider final
+     void onDeviceOpened(const std::string& deviceName, bool hasFlash);
+     void onDeviceClosed(const std::string& deviceName, bool hasFlash);
+ 
++    // Syncs initial fold state from host bridge before the first notifyDeviceStateChange().
++    void syncFoldStateFromBridge();
++
+     binder_status_t dump(int fd, const char** args, uint32_t numArgs) override;
+ 
+   private:
+@@ -100,7 +103,10 @@ class BlancCameraProvider final
+     std::shared_ptr<::aidl::android::hardware::camera::provider::ICameraProviderCallback> mCallback;
+     std::vector<std::string> mOrderedDeviceNames;
+     std::map<std::string, CameraEntry> mCameras;
++    std::shared_ptr<BlancCameraDevice> mFrontDevice;
+     int64_t mDeviceState = DEVICE_STATE_NORMAL;
++    bool mFolded = false;
++    bool mHasDeviceState = false;
+ 
+     // Shared dual-LED torch state across flash-capable back cameras.
+     std::string mActiveTorchDevice;
+diff --git a/camera/BridgeCameraClient.cpp b/camera/BridgeCameraClient.cpp
+index dac417d..05b40f3 100644
+--- a/camera/BridgeCameraClient.cpp
++++ b/camera/BridgeCameraClient.cpp
+@@ -330,9 +330,11 @@ int64_t nowBoottimeNs() {
+     return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL + static_cast<int64_t>(ts.tv_nsec);
+ }
+ 
+-bool bridgeListCameras(std::vector<BridgeCameraInfo>* out, int timeoutMs) {
++bool bridgeListCameras(BridgeCameraListResult* out, int timeoutMs) {
+     if (!out) return false;
+-    out->clear();
++    out->cameras.clear();
++    out->folded = false;
++    out->foldKnown = false;
+ 
+     std::string resp;
+     if (!cameraControlRpc("{\"id\":1,\"cmd\":\"camera_list\"}", &resp, timeoutMs)) {
+@@ -345,6 +347,15 @@ bool bridgeListCameras(std::vector<BridgeCameraInfo>* out, int timeoutMs) {
+         return false;
+     }
+ 
++    bool folded = false;
++    bool foldKnown = false;
++    if (jsonGetBool(resp.c_str(), "folded", &folded)) {
++        out->folded = folded;
++    }
++    if (jsonGetBool(resp.c_str(), "foldKnown", &foldKnown)) {
++        out->foldKnown = foldKnown;
++    }
++
+     const char* arr = findJsonObjVal(resp.c_str(), "cameras");
+     if (!arr || *arr != '[') {
+         return true;
+@@ -371,6 +382,7 @@ bool bridgeListCameras(std::vector<BridgeCameraInfo>* out, int timeoutMs) {
+         info.index = idxFallback;
+         jsonGetInt(obj, "index", &info.index);
+         jsonGetString(obj, "id", &info.id);
++        jsonGetString(obj, "role", &info.role);
+         jsonGetString(obj, "facing", &info.facing);
+         if (info.facing.empty()) {
+             info.facing = "back";
+@@ -385,7 +397,7 @@ bool bridgeListCameras(std::vector<BridgeCameraInfo>* out, int timeoutMs) {
+         jsonGetString(obj, "sensor", &info.sensor);
+ 
+         if (!info.id.empty()) {
+-            out->push_back(std::move(info));
++            out->cameras.push_back(std::move(info));
+             ++idxFallback;
+         }
+ 
+@@ -394,6 +406,17 @@ bool bridgeListCameras(std::vector<BridgeCameraInfo>* out, int timeoutMs) {
+     return true;
+ }
+ 
++bool bridgeListCameras(std::vector<BridgeCameraInfo>* out, int timeoutMs) {
++    if (!out) return false;
++    BridgeCameraListResult res;
++    if (!bridgeListCameras(&res, timeoutMs)) {
++        out->clear();
++        return false;
++    }
++    *out = std::move(res.cameras);
++    return true;
++}
++
+ bool bridgeSetFlashlight(bool enabled, float intensity, int timeoutMs) {
+     float clamped = std::clamp(intensity, 0.0f, 1.0f);
+     if (enabled && clamped <= 0.0f) {
+@@ -481,7 +504,7 @@ bool BridgeCameraStream::startWithFormat(const std::string& cameraId, int width,
+     ::android::base::unique_fd memFd;
+     bool gotReply = false;
+     bool ok = false;
+-    const auto replyDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6000);
++    const auto replyDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(8000);
+     while (!gotReply) {
+         auto now = std::chrono::steady_clock::now();
+         if (now >= replyDeadline) {
+@@ -534,16 +557,22 @@ bool BridgeCameraStream::startWithFormat(const std::string& cameraId, int width,
+     int negW = 0;
+     int negH = 0;
+     int negStride = 0;
++    int negUvOffset = 0;
++    int negUvStride = 0;
+     int64_t slotSize64 = 0;
+     int slots = 0;
++    bool hasInitialFrame = true;
+     std::string negFmt;
+ 
+     jsonGetInt(reply.c_str(), "streamId", &streamId);
+     jsonGetInt(reply.c_str(), "width", &negW);
+     jsonGetInt(reply.c_str(), "height", &negH);
+     jsonGetInt(reply.c_str(), "stride", &negStride);
++    jsonGetInt(reply.c_str(), "uvOffset", &negUvOffset);
++    jsonGetInt(reply.c_str(), "uvStride", &negUvStride);
+     jsonGetInt64(reply.c_str(), "slotSize", &slotSize64);
+     jsonGetInt(reply.c_str(), "slots", &slots);
++    jsonGetBool(reply.c_str(), "hasInitialFrame", &hasInitialFrame);
+     jsonGetString(reply.c_str(), "format", &negFmt);
+ 
+     if (negW <= 0 || negH <= 0 || slotSize64 <= 0 || slots <= 0 || slots > 16) {
+@@ -584,7 +613,7 @@ bool BridgeCameraStream::startWithFormat(const std::string& cameraId, int width,
+     mSlots = slots;
+     mFormat = negFmt.empty() ? format : negFmt;
+ 
+-    // Host pre-populates slot 0 with the initial negotiated frame before replying.
++    // Only populate initial frame cache when host actually captured a real frame into slot 0.
+     {
+         std::lock_guard<std::mutex> lk(mFrameMutex);
+         mLatestFrame.seq = 0;
+@@ -593,11 +622,16 @@ bool BridgeCameraStream::startWithFormat(const std::string& cameraId, int width,
+         mLatestFrame.width = mWidth;
+         mLatestFrame.height = mHeight;
+         mLatestFrame.stride = mStride;
+-        mLatestFrame.uvOffset = 0;
+-        mLatestFrame.uvStride = 0;
++        mLatestFrame.uvOffset = negUvOffset;
++        mLatestFrame.uvStride = negUvStride;
+         mLatestFrame.format = mFormat;
+-        mLatestFrame.data.assign(mMemMap, mMemMap + mSlotSize);
+-        mHasFrame = true;
++        if (hasInitialFrame) {
++            mLatestFrame.data.assign(mMemMap, mMemMap + mSlotSize);
++            mHasFrame = true;
++        } else {
++            mLatestFrame.data.clear();
++            mHasFrame = false;
++        }
+     }
+ 
+     ALOGI("Started PipeWire bridge stream %d for %s: %dx%d stride=%d fmt=%s slotSize=%zu slots=%d",
+diff --git a/camera/BridgeCameraClient.h b/camera/BridgeCameraClient.h
+index 490d7cb..66aec66 100644
+--- a/camera/BridgeCameraClient.h
++++ b/camera/BridgeCameraClient.h
+@@ -26,12 +26,19 @@ constexpr const char* kCameraBridgeSockPath = "/run/robot-bridge/camera.sock";
+ struct BridgeCameraInfo {
+     int index = 0;
+     std::string id;        // PipeWire node.name (e.g. libcamera_input....)
++    std::string role;      // "rear_main", "rear_uw", "rear_tele", "front_inner", "front_outer"
+     std::string facing;    // "back", "front", "external"
+     int rotation = 90;     // 0, 90, 180, 270
+     std::string name;      // Human-readable name
+     std::string sensor;    // Sensor model / nick
+ };
+ 
++struct BridgeCameraListResult {
++    std::vector<BridgeCameraInfo> cameras;
++    bool folded = false;
++    bool foldKnown = false;
++};
++
+ struct BridgeFrame {
+     uint64_t seq = 0;
+     int64_t timestampNs = 0;  // CLOCK_BOOTTIME nanoseconds (strictly monotonic)
+@@ -48,6 +55,7 @@ struct BridgeFrame {
+ int64_t nowBoottimeNs();
+ 
+ // Short-lived control RPCs to /run/robot-bridge/camera.sock.
++bool bridgeListCameras(BridgeCameraListResult* out, int timeoutMs = 4000);
+ bool bridgeListCameras(std::vector<BridgeCameraInfo>* out, int timeoutMs = 4000);
+ bool bridgeSetFlashlight(bool enabled, float intensity, int timeoutMs = 2500);
+ 
+diff --git a/hwcomposer_blanc/BlancHwc2.cpp b/hwcomposer_blanc/BlancHwc2.cpp
+index 99af05f..2759a62 100644
+--- a/hwcomposer_blanc/BlancHwc2.cpp
++++ b/hwcomposer_blanc/BlancHwc2.cpp
+@@ -2915,7 +2915,7 @@ bool BlancHwc2Device::writeTouchDownLocked(size_t displayIdx, int slot, int32_t
+     fillInputEvent(ev[4], rt, EV_ABS, ABS_MT_POSITION_Y, y);
+     fillInputEvent(ev[5], rt, EV_ABS, ABS_MT_PRESSURE, 50);
+     fillInputEvent(ev[6], rt, EV_SYN, SYN_REPORT, 0);
+-    return writeTouchEventsLocked(displayIdx, ev, 7, false);
++    return writeTouchEventsLocked(displayIdx, ev, 7, true);
+ }
+ 
+ bool BlancHwc2Device::writeTouchMotionLocked(size_t displayIdx, int slot, int x, int y,
+@@ -3026,8 +3026,10 @@ void BlancHwc2Device::onTouchDown(uint32_t timeMs, struct wl_surface* surface, i
+     if (displayIdx >= kNumDisplays) return;
+     if (mDisplays[displayIdx].displayOff.load(std::memory_order_acquire)) return;
+ 
+-    int x = std::clamp<int>(wl_fixed_to_int(xw), 0, mDisplays[displayIdx].spec.width);
+-    int y = std::clamp<int>(wl_fixed_to_int(yw), 0, mDisplays[displayIdx].spec.height);
++    int maxX = std::max(0, mDisplays[displayIdx].spec.width - 1);
++    int maxY = std::max(0, mDisplays[displayIdx].spec.height - 1);
++    int x = std::clamp<int>((xw + 128) >> 8, 0, maxX);
++    int y = std::clamp<int>((yw + 128) >> 8, 0, maxY);
+ 
+     std::lock_guard<std::mutex> lock(mInputMutex);
+ 
+@@ -3078,8 +3080,10 @@ void BlancHwc2Device::onTouchMotion(uint32_t timeMs, int32_t id, wl_fixed_t xw,
+         cancelDisplayTouchesLocked(displayIdx, timeMs);
+         return;
+     }
+-    int x = std::clamp<int>(wl_fixed_to_int(xw), 0, mDisplays[displayIdx].spec.width);
+-    int y = std::clamp<int>(wl_fixed_to_int(yw), 0, mDisplays[displayIdx].spec.height);
++    int maxX = std::max(0, mDisplays[displayIdx].spec.width - 1);
++    int maxY = std::max(0, mDisplays[displayIdx].spec.height - 1);
++    int x = std::clamp<int>((xw + 128) >> 8, 0, maxX);
++    int y = std::clamp<int>((yw + 128) >> 8, 0, maxY);
+     (void)writeTouchMotionLocked(displayIdx, slot, x, y, timeMs);
+ }
+ 
+diff --git a/radio/BlancRadioHals.cpp b/radio/BlancRadioHals.cpp
+index a00c3ed..25ba190 100644
+--- a/radio/BlancRadioHals.cpp
++++ b/radio/BlancRadioHals.cpp
+@@ -11,16 +11,21 @@
+ #include "BlancRadioHals.h"
+ 
+ #include <aidl/android/hardware/radio/RadioConst.h>
++#include <aidl/android/hardware/radio/RadioError.h>
+ #include <aidl/android/hardware/radio/RadioIndicationType.h>
+ #include <aidl/android/hardware/radio/sim/CardStatus.h>
++#include <aidl/android/hardware/radio/sim/SimRefreshResult.h>
+ #include <libminradio/debug.h>
+ #include <libminradio/network/structs.h>
+ #include <libminradio/response.h>
++#include <libminradio/sim/IccConstants.h>
+ #include <libminradio/sim/IccUtils.h>
+ #include <libnetdevice/libnetdevice.h>
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <cstdint>
++#include <vector>
+ 
+ #define RADIO_MODULE "BlancRadio"
+ 
+@@ -29,8 +34,10 @@ namespace android::hardware::radio::blanc {
+ using namespace ::android::hardware::radio::minimal::binder_printing;
+ using ::aidl::android::hardware::radio::AccessNetwork;
+ using ::aidl::android::hardware::radio::RadioConst;
++using ::aidl::android::hardware::radio::RadioError;
+ using ::aidl::android::hardware::radio::RadioIndicationType;
+ using ::aidl::android::hardware::radio::RadioTechnology;
++using ::android::hardware::radio::minimal::errorResponse;
+ using ::android::hardware::radio::minimal::noError;
+ using ::ndk::ScopedAStatus;
+ 
+@@ -62,42 +69,173 @@ std::string digitsOnly(const std::string& in) {
+     return out;
+ }
+ 
++std::string effectiveImsi(const ModemSnapshot& snap) {
++    if (!snap.hasRealSim) return "";
++    std::string d = digitsOnly(snap.simImsi);
++    if (d.size() >= 14 && d.size() <= 15) return d;
++    // Only fall back to SIM HOME operator code (never visited network operatorCode/mcc/mnc!).
++    std::string simOp = digitsOnly(snap.simOperatorCode);
++    if (simOp.size() < 5) {
++        std::string smcc = digitsOnly(snap.simMcc);
++        std::string smnc = digitsOnly(snap.simMnc);
++        if (smcc.size() == 3 && (smnc.size() == 2 || smnc.size() == 3)) {
++            simOp = smcc + smnc;
++        }
++    }
++    if (simOp.size() == 5 || simOp.size() == 6) {
++        std::string imsi = simOp;
++        while (imsi.size() < 15) {
++            imsi.push_back('0');
++        }
++        imsi.back() = '1';
++        return imsi;
++    }
++    return "";
++}
++
+ std::string effectiveIccid(const ModemSnapshot& snap) {
++    if (!snap.hasRealSim) return "";
+     std::string d = digitsOnly(snap.simIccid);
+     if (d.size() >= 10 && d.size() <= 20) return d;
+-    return "89860000000000000001";
++    // Rare modem quirk where IMSI is available without ICCID: derive a deterministic
++    // SIM-specific ICCID from IMSI rather than hardcoding another carrier's ICCID.
++    std::string imsi = effectiveImsi(snap);
++    if (imsi.size() >= 14) {
++        std::string synth = "89000" + imsi;
++        if (synth.size() > 20) synth.resize(20);
++        return synth;
++    }
++    return "";
++}
++
++uint8_t resolveSimMncLength(const ModemSnapshot& snap) {
++    std::string smnc = digitsOnly(snap.simMnc);
++    if (smnc.size() == 2 || smnc.size() == 3) {
++        return static_cast<uint8_t>(smnc.size());
++    }
++    std::string simOp = digitsOnly(snap.simOperatorCode);
++    if (simOp.size() == 5) return 2;
++    if (simOp.size() == 6) return 3;
++    return 0;
++}
++
++bool isSafeGsm7Ascii(unsigned char c) {
++    if (std::isalnum(c)) return true;
++    switch (c) {
++        case ' ': case '!': case '#': case '%': case '&': case '\'':
++        case '(': case ')': case '*': case '+': case ',': case '-':
++        case '.': case '/': case ':': case ';': case '<': case '=':
++        case '>': case '?':
++            return true;
++        default:
++            return false;
++    }
+ }
+ 
+-std::string effectiveMcc(const ModemSnapshot& snap) {
++// Encode 3GPP TS 31.102 4.2.12 EF_SPN (17 bytes):
++// byte 0 = display condition (0x02: show SPN on HPLMN, show visited PLMN when roaming)
++// bytes 1..16 = GSM-7 ASCII or 0x80-tagged UCS-2 BE, padded with 0xFF.
++std::vector<uint8_t> encodeSpn(const std::string& spn) {
++    std::vector<uint8_t> ef(17, 0xFFu);
++    ef[0] = 0x02u;
++    if (spn.empty()) return ef;
++
++    bool allSafeAscii = true;
++    for (unsigned char c : spn) {
++        if (!isSafeGsm7Ascii(c)) {
++            allSafeAscii = false;
++            break;
++        }
++    }
++
++    if (allSafeAscii) {
++        const size_t n = std::min<size_t>(spn.size(), 16);
++        for (size_t i = 0; i < n; ++i) {
++            ef[1 + i] = static_cast<uint8_t>(spn[i]);
++        }
++        return ef;
++    }
++
++    // UCS-2 BE (TS 11.11 Annex B: 0x80 prefix + up to 7 16-bit BMP code units)
++    ef[1] = 0x80u;
++    size_t outPos = 2;
++    size_t i = 0;
++    while (i < spn.size() && outPos + 2 <= ef.size()) {
++        uint32_t cp = 0;
++        unsigned char b0 = static_cast<unsigned char>(spn[i]);
++        if ((b0 & 0x80u) == 0) {
++            cp = b0;
++            i += 1;
++        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < spn.size()) {
++            cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(spn[i + 1]) & 0x3Fu);
++            i += 2;
++        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < spn.size()) {
++            cp = ((b0 & 0x0Fu) << 12) |
++                 ((static_cast<unsigned char>(spn[i + 1]) & 0x3Fu) << 6) |
++                 (static_cast<unsigned char>(spn[i + 2]) & 0x3Fu);
++            i += 3;
++        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < spn.size()) {
++            i += 4;  // Non-BMP codepoint not representable in UCS-2
++            continue;
++        } else {
++            i += 1;
++            continue;
++        }
++        if (cp > 0 && cp <= 0xFFFFu) {
++            ef[outPos++] = static_cast<uint8_t>((cp >> 8) & 0xFFu);
++            ef[outPos++] = static_cast<uint8_t>(cp & 0xFFu);
++        }
++    }
++    return ef;
++}
++
++bool decodeNonFfHex(const std::string& hex, std::vector<uint8_t>& out) {
++    out.clear();
++    if (hex.empty() || (hex.size() % 2) != 0) return false;
++    bool allFf = true;
++    out.reserve(hex.size() / 2);
++    auto nib = [](char c) -> int {
++        if (c >= '0' && c <= '9') return c - '0';
++        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
++        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
++        return -1;
++    };
++    for (size_t i = 0; i < hex.size(); i += 2) {
++        int hi = nib(hex[i]);
++        int lo = nib(hex[i + 1]);
++        if (hi < 0 || lo < 0) {
++            out.clear();
++            return false;
++        }
++        uint8_t b = static_cast<uint8_t>((hi << 4) | lo);
++        if (b != 0xFFu) allFf = false;
++        out.push_back(b);
++    }
++    if (allFf) {
++        out.clear();
++        return false;
++    }
++    return true;
++}
++
++std::string registeredMcc(const ModemSnapshot& snap) {
+     std::string d = digitsOnly(snap.mcc);
+     if (d.size() == 3) return d;
+     std::string op = digitsOnly(snap.operatorCode);
+     if (op.size() >= 5) return op.substr(0, 3);
+-    return "460";
++    return "";
+ }
+ 
+-std::string effectiveMnc(const ModemSnapshot& snap) {
++std::string registeredMnc(const ModemSnapshot& snap) {
+     std::string d = digitsOnly(snap.mnc);
+     if (d.size() == 2 || d.size() == 3) return d;
+     std::string op = digitsOnly(snap.operatorCode);
+     if (op.size() >= 5) return op.substr(3);
+-    return "00";
+-}
+-
+-std::string effectiveImsi(const ModemSnapshot& snap) {
+-    std::string d = digitsOnly(snap.simImsi);
+-    if (d.size() >= 14 && d.size() <= 15) return d;
+-    std::string imsi = effectiveMcc(snap) + effectiveMnc(snap);
+-    while (imsi.size() < 15) {
+-        imsi.push_back('0');
+-    }
+-    imsi.back() = '1';
+-    return imsi;
++    return "";
+ }
+ 
+ bool isSimAvailable(const ModemSnapshot& snap) {
+-    if (!snap.valid) return true;  // Optimistic before first bridge response
+-    return snap.simPresent || snap.simReady || !snap.operatorName.empty() || snap.dataConnected;
++    return snap.hasRealSim && !effectiveIccid(snap).empty() && !effectiveImsi(snap).empty();
+ }
+ 
+ }  // namespace
+@@ -107,22 +245,103 @@ bool isSimAvailable(const ModemSnapshot& snap) {
+ BlancRadioConfig::BlancRadioConfig(std::shared_ptr<ModemBridge> bridge)
+     : mBridge(std::move(bridge)) {}
+ 
+-ScopedAStatus BlancRadioConfig::getSimSlotsStatus(int32_t serial) {
++ScopedAStatus BlancRadioConfig::getNumOfLiveModems(int32_t serial) {
+     LOG_CALL;
+-    ModemSnapshot snap = mBridge->getSnapshot();
+-    bool simPresent = isSimAvailable(snap);
+-    aidlConfig::SimSlotStatus slotStatus{
+-            .cardState = simPresent ? aidlSim::CardStatus::STATE_PRESENT
+-                                    : aidlSim::CardStatus::STATE_ABSENT,
++    respond()->getNumOfLiveModemsResponse(noError(serial), 2);
++    return ok();
++}
++
++ScopedAStatus BlancRadioConfig::getPhoneCapability(int32_t serial) {
++    LOG_CALL;
++    aidlConfig::PhoneCapability cap{
++            .maxActiveData = 1,
++            .maxActiveInternetData = 1,
++            .isInternetLingeringSupported = false,
++            .logicalModemIds = {0, 1},
++    };
++    respond()->getPhoneCapabilityResponse(noError(serial), cap);
++    return ok();
++}
++
++ScopedAStatus BlancRadioConfig::setNumOfLiveModems(int32_t serial, int8_t numOfLiveModems) {
++    LOG_CALL << static_cast<int>(numOfLiveModems);
++    if (numOfLiveModems == 1 || numOfLiveModems == 2) {
++        respond()->setNumOfLiveModemsResponse(noError(serial));
++    } else {
++        respond()->setNumOfLiveModemsResponse(errorResponse(serial, RadioError::INVALID_ARGUMENTS));
++    }
++    return ok();
++}
++
++ScopedAStatus BlancRadioConfig::setPreferredDataModem(int32_t serial, int8_t modemId) {
++    LOG_CALL << static_cast<int>(modemId);
++    if (modemId == 0 || modemId == 1) {
++        respond()->setPreferredDataModemResponse(noError(serial));
++    } else {
++        respond()->setPreferredDataModemResponse(
++                errorResponse(serial, RadioError::INVALID_ARGUMENTS));
++    }
++    return ok();
++}
++
++std::vector<aidlConfig::SimSlotStatus> BlancRadioConfig::buildSlotsStatus(
++        const ModemSnapshot& snap) {
++    const bool sim1Present = isSimAvailable(snap);
++    aidlConfig::SimSlotStatus slot0{
++            .cardState = sim1Present ? aidlSim::CardStatus::STATE_PRESENT
++                                     : aidlSim::CardStatus::STATE_ABSENT,
+             .atr = "",
+             .eid = "",
+             .portInfo = {{
+-                    .iccId = simPresent ? effectiveIccid(snap) : "",
++                    .iccId = sim1Present ? effectiveIccid(snap) : "",
+                     .logicalSlotId = 0,
+                     .portActive = true,
+             }},
+     };
+-    respond()->getSimSlotsStatusResponse(noError(serial), {slotStatus});
++    // Hardware is dual-SIM (2 IMEIs), while currently only slot 1 is wired to ModemManager.
++    aidlConfig::SimSlotStatus slot1{
++            .cardState = aidlSim::CardStatus::STATE_ABSENT,
++            .atr = "",
++            .eid = "",
++            .portInfo = {{
++                    .iccId = "",
++                    .logicalSlotId = 1,
++                    .portActive = true,
++            }},
++    };
++    return {slot0, slot1};
++}
++
++void BlancRadioConfig::onModemChanged(const ModemSnapshot& snap) {
++    const bool simPresent = isSimAvailable(snap);
++    const std::string iccid = simPresent ? effectiveIccid(snap) : "";
++    bool changed = false;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (!mLastSlotPresent.has_value() || *mLastSlotPresent != simPresent ||
++            mLastSlotIccid != iccid) {
++            mLastSlotPresent = simPresent;
++            mLastSlotIccid = iccid;
++            changed = true;
++        }
++    }
++    if (changed) {
++        indicate()->simSlotsStatusChanged(RadioIndicationType::UNSOLICITED,
++                                          buildSlotsStatus(snap));
++    }
++}
++
++ScopedAStatus BlancRadioConfig::getSimSlotsStatus(int32_t serial) {
++    LOG_CALL;
++    ModemSnapshot snap = mBridge->getSnapshot();
++    const bool simPresent = isSimAvailable(snap);
++    const std::string iccid = simPresent ? effectiveIccid(snap) : "";
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mLastSlotPresent = simPresent;
++        mLastSlotIccid = iccid;
++    }
++    respond()->getSimSlotsStatusResponse(noError(serial), buildSlotsStatus(snap));
+     return ok();
+ }
+ 
+@@ -137,12 +356,88 @@ BlancRadioModem::BlancRadioModem(std::shared_ptr<minimal::SlotContext> context,
+                RadioTechnology::GSM}),
+       mBridge(std::move(bridge)) {}
+ 
++bool BlancRadioModem::buildImeiInfo(const ModemSnapshot& snap,
++                                    aidlModem::ImeiInfo& out) const {
++    const std::string rawImei = isPrimarySlot() ? snap.imei : snap.imei2;
++    const std::string imei = digitsOnly(rawImei);
++    if (imei.size() < 14 || imei.size() > 16) {
++        return false;
++    }
++    std::string svn = digitsOnly(snap.imeiSv);
++    if (svn.empty()) {
++        svn = "01";
++    }
++    out = aidlModem::ImeiInfo{
++            .type = isPrimarySlot() ? aidlModem::ImeiInfo::ImeiType::PRIMARY
++                                    : aidlModem::ImeiInfo::ImeiType::SECONDARY,
++            .imei = imei,
++            .svn = svn,
++    };
++    return true;
++}
++
++void BlancRadioModem::onUpdatedResponseFunctions() {
++    minimal::RadioModem::onUpdatedResponseFunctions();
++    ModemSnapshot snap = mBridge->getSnapshot();
++    aidlModem::ImeiInfo info{};
++    if (!buildImeiInfo(snap, info)) {
++        return;
++    }
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mLastReportedImei = info.imei;
++        mLastReportedSvn = info.svn;
++    }
++    indicate()->onImeiMappingChanged(RadioIndicationType::UNSOLICITED, info);
++}
++
++void BlancRadioModem::onModemChanged(const ModemSnapshot& snap) {
++    aidlModem::ImeiInfo info{};
++    if (!buildImeiInfo(snap, info)) {
++        return;
++    }
++    bool changed = false;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mLastReportedImei != info.imei || mLastReportedSvn != info.svn) {
++            mLastReportedImei = info.imei;
++            mLastReportedSvn = info.svn;
++            changed = true;
++        }
++    }
++    if (changed) {
++        indicate()->onImeiMappingChanged(RadioIndicationType::UNSOLICITED, info);
++    }
++}
++
+ ScopedAStatus BlancRadioModem::getBasebandVersion(int32_t serial) {
+     LOG_CALL;
+     respond()->getBasebandVersionResponse(noError(serial), "blanc-SM8845-ModemManager");
+     return ok();
+ }
+ 
++ScopedAStatus BlancRadioModem::getDeviceIdentity(int32_t serial) {
++    LOG_CALL;
++    ModemSnapshot snap = mBridge->getSnapshot();
++    aidlModem::ImeiInfo info{};
++    if (!buildImeiInfo(snap, info)) {
++        mBridge->refreshNow();
++        snap = mBridge->getSnapshot();
++        if (!buildImeiInfo(snap, info)) {
++            respond()->getDeviceIdentityResponse(
++                    errorResponse(serial, RadioError::MODEM_ERR), "", "", "", "");
++            return ok();
++        }
++    }
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mLastReportedImei = info.imei;
++        mLastReportedSvn = info.svn;
++    }
++    respond()->getDeviceIdentityResponse(noError(serial), info.imei, info.svn, "", "");
++    return ok();
++}
++
+ ScopedAStatus BlancRadioModem::getHardwareConfig(int32_t serial) {
+     LOG_CALL;
+     constexpr int32_t kRatBitmap =
+@@ -184,15 +479,20 @@ ScopedAStatus BlancRadioModem::getHardwareConfig(int32_t serial) {
+ ScopedAStatus BlancRadioModem::getImei(int32_t serial) {
+     LOG_CALL;
+     ModemSnapshot snap = mBridge->getSnapshot();
+-    std::string imei = digitsOnly(snap.imei);
+-    if (imei.size() < 14) {
+-        imei = "860000000000001";
++    aidlModem::ImeiInfo info{};
++    if (!buildImeiInfo(snap, info)) {
++        mBridge->refreshNow();
++        snap = mBridge->getSnapshot();
++        if (!buildImeiInfo(snap, info)) {
++            respond()->getImeiResponse(errorResponse(serial, RadioError::MODEM_ERR), {});
++            return ok();
++        }
++    }
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mLastReportedImei = info.imei;
++        mLastReportedSvn = info.svn;
+     }
+-    aidlModem::ImeiInfo info{
+-            .type = aidlModem::ImeiInfo::ImeiType::PRIMARY,
+-            .imei = imei,
+-            .svn = "01",
+-    };
+     respond()->getImeiResponse(noError(serial), info);
+     return ok();
+ }
+@@ -200,8 +500,26 @@ ScopedAStatus BlancRadioModem::getImei(int32_t serial) {
+ ScopedAStatus BlancRadioModem::setRadioPower(int32_t serial, bool powerOn, bool forEmergencyCall,
+                                              bool preferredForEmergencyCall) {
+     LOG_CALL << powerOn << ' ' << forEmergencyCall << ' ' << preferredForEmergencyCall;
+-    if (mLastPowerOn.has_value() && *mLastPowerOn != powerOn) {
+-        mBridge->setAirplaneMode(!powerOn);
++    if (isPrimarySlot()) {
++        // Only primary slot controls host WWAN (never Wi-Fi/BT via airplane_set, so Wi-Fi/BT
++        // remain independently usable in Airplane Mode). Also apply on first OFF call even if
++        // mLastPowerOn was not yet initialized.
++        bool shouldApply = false;
++        if (!mLastPowerOn.has_value()) {
++            if (!powerOn) {
++                shouldApply = true;
++            } else {
++                ModemSnapshot snap = mBridge->getSnapshot();
++                if (snap.valid && !snap.dataEnabled) {
++                    shouldApply = true;
++                }
++            }
++        } else if (*mLastPowerOn != powerOn) {
++            shouldApply = true;
++        }
++        if (shouldApply) {
++            mBridge->setWwanEnabled(powerOn);
++        }
+     }
+     mLastPowerOn = powerOn;
+     respond()->setRadioPowerResponse(noError(serial));
+@@ -216,15 +534,49 @@ ScopedAStatus BlancRadioModem::setRadioPower(int32_t serial, bool powerOn, bool
+ BlancRadioSim::BlancRadioSim(std::shared_ptr<minimal::SlotContext> context,
+                              std::shared_ptr<ModemBridge> bridge)
+     : minimal::RadioSim(std::move(context)), mBridge(std::move(bridge)) {
+-    syncSimMetadata(mBridge->getSnapshot());
++    if (isPrimarySlot()) {
++        ModemSnapshot snap = mBridge->getSnapshot();
++        std::lock_guard<std::mutex> lock(mMutex);
++        syncSimMetadataLocked(snap);
++    }
+ }
+ 
+-void BlancRadioSim::syncSimMetadata(const ModemSnapshot& snap) {
+-    std::string iccid = effectiveIccid(snap);
+-    if (iccid != mLastIccid) {
++void BlancRadioSim::syncSimMetadataLocked(const ModemSnapshot& snap) {
++    if (!isSimAvailable(snap)) {
++        return;
++    }
++
++    const std::string iccid = effectiveIccid(snap);
++    if (!iccid.empty() && iccid != mLastIccid) {
+         setIccid(iccid);
+-        mLastIccid = iccid;
+     }
++
++    const uint8_t mncLen = resolveSimMncLength(snap);
++    if (mncLen == 2 || mncLen == 3) {
++        mFilesystem->write(minimal::sim::paths::ad, minimal::sim::encodeAd(mncLen));
++    }
++
++    if (!snap.simOperatorName.empty()) {
++        static const minimal::sim::Filesystem::Path kEfSpnPath{
++                minimal::sim::constants::EF_SPN,
++                minimal::sim::constants::MF_SIM + minimal::sim::constants::DF_ADF};
++        mFilesystem->write(kEfSpnPath, encodeSpn(snap.simOperatorName));
++    }
++
++    std::vector<uint8_t> gidBytes;
++    if (decodeNonFfHex(snap.simGid1, gidBytes)) {
++        static const minimal::sim::Filesystem::Path kEfGid1Path{
++                minimal::sim::constants::EF_GID1,
++                minimal::sim::constants::MF_SIM + minimal::sim::constants::DF_ADF};
++        mFilesystem->write(kEfGid1Path, std::move(gidBytes));
++    }
++    if (decodeNonFfHex(snap.simGid2, gidBytes)) {
++        static const minimal::sim::Filesystem::Path kEfGid2Path{
++                minimal::sim::constants::EF_GID2,
++                minimal::sim::constants::MF_SIM + minimal::sim::constants::DF_ADF};
++        mFilesystem->write(kEfGid2Path, std::move(gidBytes));
++    }
++
+     if (!snap.phoneNumber.empty()) {
+         mFilesystem->write(minimal::sim::paths::msisdn,
+                            minimal::sim::encodeMsisdn(snap.phoneNumber));
+@@ -232,20 +584,101 @@ void BlancRadioSim::syncSimMetadata(const ModemSnapshot& snap) {
+ }
+ 
+ void BlancRadioSim::onModemChanged(const ModemSnapshot& snap) {
+-    syncSimMetadata(snap);
+-    bool present = isSimAvailable(snap);
+-    if (present != mLastSimPresent) {
+-        mLastSimPresent = present;
++    if (!isPrimarySlot()) {
++        return;
++    }
++    const bool present = isSimAvailable(snap);
++    const std::string iccid = present ? effectiveIccid(snap) : "";
++    const std::string imsi = present ? effectiveImsi(snap) : "";
++    const std::string metaSig =
++            present ? (std::to_string(resolveSimMncLength(snap)) + "|" + snap.simOperatorName +
++                       "|" + snap.simGid1 + "|" + snap.simGid2)
++                    : "";
++
++    bool notifyStatusChanged = false;
++    bool notifyRefreshReset = false;
++
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        syncSimMetadataLocked(snap);
++
++        if (!mLastSimPresent.has_value()) {
++            mLastSimPresent = present;
++            mLastIccid = iccid;
++            mLastImsi = imsi;
++            mLastSimMetaSig = metaSig;
++            // Always notify once a real SIM is ready so UiccController re-queries even
++            // if an earlier getIccCardStatus returned ABSENT before onModemChanged ran.
++            notifyStatusChanged = present;
++        } else if (present != *mLastSimPresent) {
++            mLastSimPresent = present;
++            mLastIccid = iccid;
++            mLastImsi = imsi;
++            mLastSimMetaSig = metaSig;
++            notifyStatusChanged = true;
++        } else if (present &&
++                   (iccid != mLastIccid || imsi != mLastImsi || metaSig != mLastSimMetaSig)) {
++            mLastIccid = iccid;
++            mLastImsi = imsi;
++            mLastSimMetaSig = metaSig;
++            notifyRefreshReset = true;
++            notifyStatusChanged = true;
++        }
++    }
++
++    if (notifyRefreshReset) {
++        aidlSim::SimRefreshResult refresh{
++                .type = aidlSim::SimRefreshResult::TYPE_SIM_RESET,
++                .efId = 0,
++                .aid = "",
++        };
++        indicate()->simRefresh(RadioIndicationType::UNSOLICITED, refresh);
++    }
++    if (notifyStatusChanged) {
+         indicate()->simStatusChanged(RadioIndicationType::UNSOLICITED);
+     }
+ }
+ 
+ ScopedAStatus BlancRadioSim::getIccCardStatus(int32_t serial) {
+     LOG_CALL;
++    if (!isPrimarySlot()) {
++        aidlSim::CardStatus absentStatus{
++                .cardState = aidlSim::CardStatus::STATE_ABSENT,
++                .universalPinState = aidlSim::PinState::DISABLED,
++                .gsmUmtsSubscriptionAppIndex = -1,
++                .imsSubscriptionAppIndex = -1,
++                .applications = {},
++                .atr = "",
++                .iccid = "",
++                .eid = "",
++                .slotMap =
++                        {
++                                .physicalSlotId = 1,
++                                .portId = 0,
++                        },
++                .supportedMepMode = aidlConfig::MultipleEnabledProfilesMode::NONE,
++        };
++        respond()->getIccCardStatusResponse(noError(serial), absentStatus);
++        return ok();
++    }
++
+     ModemSnapshot snap = mBridge->getSnapshot();
+-    syncSimMetadata(snap);
+-    bool simPresent = isSimAvailable(snap);
+-    mLastSimPresent = simPresent;
++    const bool simPresent = isSimAvailable(snap);
++    const std::string iccid = simPresent ? effectiveIccid(snap) : "";
++    const std::string imsi = simPresent ? effectiveImsi(snap) : "";
++    const std::string metaSig =
++            simPresent ? (std::to_string(resolveSimMncLength(snap)) + "|" + snap.simOperatorName +
++                          "|" + snap.simGid1 + "|" + snap.simGid2)
++                       : "";
++
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        syncSimMetadataLocked(snap);
++        mLastSimPresent = simPresent;
++        mLastIccid = iccid;
++        mLastImsi = imsi;
++        mLastSimMetaSig = metaSig;
++    }
+ 
+     aidlSim::CardStatus cardStatus{
+             .cardState = simPresent ? aidlSim::CardStatus::STATE_PRESENT
+@@ -255,7 +688,7 @@ ScopedAStatus BlancRadioSim::getIccCardStatus(int32_t serial) {
+             .imsSubscriptionAppIndex = -1,
+             .applications = {},
+             .atr = "",
+-            .iccid = simPresent ? getIccid().value_or(effectiveIccid(snap)) : "",
++            .iccid = simPresent ? iccid : "",
+             .eid = "",
+             .slotMap =
+                     {
+@@ -277,8 +710,17 @@ ScopedAStatus BlancRadioSim::getIccCardStatus(int32_t serial) {
+ 
+ ScopedAStatus BlancRadioSim::getImsiForApp(int32_t serial, const std::string& aid) {
+     LOG_CALL << aid;
++    if (!isPrimarySlot()) {
++        respond()->getImsiForAppResponse(errorResponse(serial, RadioError::SIM_ABSENT), "");
++        return ok();
++    }
+     ModemSnapshot snap = mBridge->getSnapshot();
+-    respond()->getImsiForAppResponse(noError(serial), effectiveImsi(snap));
++    std::string imsi = effectiveImsi(snap);
++    if (imsi.empty()) {
++        respond()->getImsiForAppResponse(errorResponse(serial, RadioError::SIM_ABSENT), "");
++        return ok();
++    }
++    respond()->getImsiForAppResponse(noError(serial), imsi);
+     return ok();
+ }
+ 
+@@ -319,17 +761,19 @@ aidlNet::RegStateResult BlancRadioNetwork::buildRegState(const ModemSnapshot& sn
+         regState = aidlNet::RegState::REG_ROAMING;
+     } else if (reg == "searching") {
+         regState = aidlNet::RegState::NOT_REG_MT_SEARCHING_OP;
+-    } else if (snap.dataConnected || !snap.operatorName.empty() || snap.state == "connected" ||
+-               snap.state == "registered") {
++    } else if (reg == "denied") {
++        regState = aidlNet::RegState::REG_DENIED;
++    } else if (snap.dataConnected || snap.state == "connected" || snap.state == "registered") {
+         regState = snap.roaming ? aidlNet::RegState::REG_ROAMING : aidlNet::RegState::REG_HOME;
+     }
+ 
+     const bool registered = (regState == aidlNet::RegState::REG_HOME ||
+                              regState == aidlNet::RegState::REG_ROAMING);
+-    const std::string mcc = effectiveMcc(snap);
+-    const std::string mnc = effectiveMnc(snap);
+-    const std::string plmn = mcc + mnc;
+-    const std::string opName = !snap.operatorName.empty() ? snap.operatorName : plmn;
++    const std::string mcc = registered ? registeredMcc(snap) : "";
++    const std::string mnc = registered ? registeredMnc(snap) : "";
++    const std::string plmn = (!mcc.empty() && !mnc.empty()) ? (mcc + mnc) : "";
++    const std::string opName = registered ? (!snap.operatorName.empty() ? snap.operatorName : plmn)
++                                          : "";
+ 
+     aidlNet::OperatorInfo opInfo{
+             .alphaLong = opName,
+@@ -457,6 +901,9 @@ aidlNet::SignalStrength BlancRadioNetwork::buildSignalStrength(const ModemSnapsh
+ }
+ 
+ void BlancRadioNetwork::onModemChanged(const ModemSnapshot& snap) {
++    if (!isPrimarySlot()) {
++        return;
++    }
+     indicate()->networkStateChanged(RadioIndicationType::UNSOLICITED);
+     indicate()->currentSignalStrength(RadioIndicationType::UNSOLICITED, buildSignalStrength(snap));
+     indicate()->cellInfoList(RadioIndicationType::UNSOLICITED, getCellInfoListBase());
+@@ -464,6 +911,10 @@ void BlancRadioNetwork::onModemChanged(const ModemSnapshot& snap) {
+ 
+ ScopedAStatus BlancRadioNetwork::getDataRegistrationState(int32_t serial) {
+     LOG_CALL;
++    if (!isPrimarySlot()) {
++        respond()->getDataRegistrationStateResponse(noError(serial), buildRegState({}));
++        return ok();
++    }
+     respond()->getDataRegistrationStateResponse(noError(serial),
+                                                 buildRegState(mBridge->getSnapshot()));
+     return ok();
+@@ -471,6 +922,10 @@ ScopedAStatus BlancRadioNetwork::getDataRegistrationState(int32_t serial) {
+ 
+ ScopedAStatus BlancRadioNetwork::getVoiceRegistrationState(int32_t serial) {
+     LOG_CALL;
++    if (!isPrimarySlot()) {
++        respond()->getVoiceRegistrationStateResponse(noError(serial), buildRegState({}));
++        return ok();
++    }
+     respond()->getVoiceRegistrationStateResponse(noError(serial),
+                                                  buildRegState(mBridge->getSnapshot()));
+     return ok();
+@@ -478,6 +933,10 @@ ScopedAStatus BlancRadioNetwork::getVoiceRegistrationState(int32_t serial) {
+ 
+ ScopedAStatus BlancRadioNetwork::getVoiceRadioTechnology(int32_t serial) {
+     LOG_CALL;
++    if (!isPrimarySlot()) {
++        respond()->getVoiceRadioTechnologyResponse(noError(serial), RadioTechnology::UNKNOWN);
++        return ok();
++    }
+     ModemSnapshot snap = mBridge->getSnapshot();
+     auto reg = buildRegState(snap);
+     respond()->getVoiceRadioTechnologyResponse(noError(serial), reg.rat);
+@@ -486,6 +945,11 @@ ScopedAStatus BlancRadioNetwork::getVoiceRadioTechnology(int32_t serial) {
+ 
+ ScopedAStatus BlancRadioNetwork::getSignalStrength(int32_t serial) {
+     LOG_CALL;
++    if (!isPrimarySlot()) {
++        respond()->getSignalStrengthResponse(noError(serial),
++                                             minimal::structs::makeSignalStrength());
++        return ok();
++    }
+     respond()->getSignalStrengthResponse(noError(serial),
+                                          buildSignalStrength(mBridge->getSnapshot()));
+     return ok();
+@@ -532,7 +996,11 @@ BlancRadioData::BlancRadioData(std::shared_ptr<minimal::SlotContext> context,
+     : minimal::RadioData(std::move(context)), mBridge(std::move(bridge)) {}
+ 
+ void BlancRadioData::onModemChanged(const ModemSnapshot& snap) {
+-    if (!snap.dataEnabled || !snap.dataConnected) {
++    if (!isPrimarySlot()) {
++        return;
++    }
++    const bool ready = snap.dataEnabled && snap.dataConnected;
++    if (!ready) {
+         auto active = getDataCallListBase();
+         if (!active.empty()) {
+             for (const auto& call : active) {
+@@ -542,11 +1010,20 @@ void BlancRadioData::onModemChanged(const ModemSnapshot& snap) {
+                 (void)netdevice::down(kCellularIfname);
+             }
+         }
++    } else if (!mLastDataConnected && getDataCallListBase().empty()) {
++        // Modem bearer just came back online (e.g. after Airplane Mode OFF):
++        // nudge DataNetworkController to call setupDataCall() right away.
++        indicate()->dataCallListChanged(RadioIndicationType::UNSOLICITED, {});
+     }
++    mLastDataConnected = ready;
+ }
+ 
+ ScopedAStatus BlancRadioData::setDataAllowed(int32_t serial, bool allow) {
+     LOG_CALL << allow;
++    if (!isPrimarySlot()) {
++        respond()->setDataAllowedResponse(noError(serial));
++        return ok();
++    }
+     mBridge->setDataEnabled(allow);
+     if (!allow) {
+         auto active = getDataCallListBase();
+@@ -564,6 +1041,10 @@ ScopedAStatus BlancRadioData::setDataAllowed(int32_t serial, bool allow) {
+ ScopedAStatus BlancRadioData::deactivateDataCall(int32_t serial, int32_t cid,
+                                                  aidlData::DataRequestReason reason) {
+     LOG_CALL << cid << ' ' << reason;
++    if (!isPrimarySlot()) {
++        respond()->deactivateDataCallResponse(noError(serial));
++        return ok();
++    }
+     deactivateDataCallBase(cid);
+     if (getDataCallListBase().empty() && netdevice::exists(kCellularIfname)) {
+         (void)netdevice::down(kCellularIfname);
+@@ -584,6 +1065,18 @@ ScopedAStatus BlancRadioData::setupDataCall(
+              << " pdu=" << pduSessId << " slice=" << sliceInfo.has_value()
+              << " matchAll=" << matchAllRuleAllowed;
+ 
++    if (!isPrimarySlot()) {
++        aidlData::SetupDataCallResult failResult{};
++        failResult.cause = aidlData::DataCallFailCause::NETWORK_FAILURE;
++        failResult.suggestedRetryTime = RadioConst::VALUE_UNAVAILABLE_LONG;
++        failResult.cid = -1;
++        failResult.active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
++        failResult.type = aidlData::PdpProtocolType::IP;
++        failResult.handoverFailureMode = aidlData::SetupDataCallResult::HANDOVER_FAILURE_MODE_LEGACY;
++        respond()->setupDataCallResponse(noError(serial), failResult);
++        return ok();
++    }
++
+     ModemSnapshot snap = mBridge->getSnapshot();
+     if (!snap.dataEnabled) {
+         mBridge->setDataEnabled(true);
+@@ -594,7 +1087,7 @@ ScopedAStatus BlancRadioData::setupDataCall(
+     if (!snap.dataEnabled || (!snap.dataConnected && snap.valid && snap.state != "connected")) {
+         aidlData::SetupDataCallResult failResult{};
+         failResult.cause = aidlData::DataCallFailCause::NETWORK_FAILURE;
+-        failResult.suggestedRetryTime = 15000;
++        failResult.suggestedRetryTime = 2000;
+         failResult.cid = -1;
+         failResult.active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
+         failResult.type = aidlData::PdpProtocolType::IP;
+@@ -635,6 +1128,19 @@ ScopedAStatus BlancRadioData::setupDataCall(
+         return ok();
+     }
+ 
++    std::vector<std::string> resolvedDns;
++    auto pushUniqueDns = [&](const std::string& ip) {
++        if (ip.empty()) return;
++        if (std::find(resolvedDns.begin(), resolvedDns.end(), ip) == resolvedDns.end()) {
++            resolvedDns.push_back(ip);
++        }
++    };
++    pushUniqueDns(snap.dns1);
++    pushUniqueDns(snap.dns2);
++    pushUniqueDns(rmnetGw);
++    pushUniqueDns("223.5.5.5");
++    pushUniqueDns("8.8.8.8");
++
+     aidlData::SetupDataCallResult result{
+             .cause = aidlData::DataCallFailCause::NONE,
+             .suggestedRetryTime = RadioConst::VALUE_UNAVAILABLE_LONG,
+@@ -648,7 +1154,7 @@ ScopedAStatus BlancRadioData::setupDataCall(
+                     .deprecationTime = RadioConst::VALUE_UNAVAILABLE_LONG,
+                     .expirationTime = RadioConst::VALUE_UNAVAILABLE_LONG,
+             }},
+-            .dnses = {rmnetGw, "8.8.8.8"},
++            .dnses = std::move(resolvedDns),
+             .gateways = {rmnetGw},
+             .pcscf = {},
+             .mtuV4 = 1500,
+diff --git a/radio/BlancRadioHals.h b/radio/BlancRadioHals.h
+index 8a2aa48..5cbf1a0 100644
+--- a/radio/BlancRadioHals.h
++++ b/radio/BlancRadioHals.h
+@@ -19,7 +19,9 @@
+ #include <libminradio/sim/RadioSim.h>
+ 
+ #include <memory>
++#include <mutex>
+ #include <optional>
++#include <string>
+ 
+ namespace android::hardware::radio::blanc {
+ 
+@@ -27,11 +29,23 @@ class BlancRadioConfig : public minimal::RadioConfig {
+   public:
+     explicit BlancRadioConfig(std::shared_ptr<ModemBridge> bridge);
+ 
++    void onModemChanged(const ModemSnapshot& snap);
++
+   protected:
++    ::ndk::ScopedAStatus getNumOfLiveModems(int32_t serial) override;
++    ::ndk::ScopedAStatus getPhoneCapability(int32_t serial) override;
++    ::ndk::ScopedAStatus setNumOfLiveModems(int32_t serial, int8_t numOfLiveModems) override;
++    ::ndk::ScopedAStatus setPreferredDataModem(int32_t serial, int8_t modemId) override;
+     ::ndk::ScopedAStatus getSimSlotsStatus(int32_t serial) override;
+ 
+   private:
++    static std::vector<::aidl::android::hardware::radio::config::SimSlotStatus> buildSlotsStatus(
++            const ModemSnapshot& snap);
++
+     std::shared_ptr<ModemBridge> mBridge;
++    std::mutex mMutex;
++    std::optional<bool> mLastSlotPresent;
++    std::string mLastSlotIccid;
+ };
+ 
+ class BlancRadioModem : public minimal::RadioModem {
+@@ -39,16 +53,27 @@ class BlancRadioModem : public minimal::RadioModem {
+     BlancRadioModem(std::shared_ptr<minimal::SlotContext> context,
+                     std::shared_ptr<ModemBridge> bridge);
+ 
++    void onModemChanged(const ModemSnapshot& snap);
++
+   protected:
++    void onUpdatedResponseFunctions() override;
+     ::ndk::ScopedAStatus getBasebandVersion(int32_t serial) override;
++    ::ndk::ScopedAStatus getDeviceIdentity(int32_t serial) override;
+     ::ndk::ScopedAStatus getHardwareConfig(int32_t serial) override;
+     ::ndk::ScopedAStatus getImei(int32_t serial) override;
+     ::ndk::ScopedAStatus setRadioPower(int32_t serial, bool powerOn, bool forEmergencyCall,
+                                        bool preferredForEmergencyCall) override;
+ 
+   private:
++    bool isPrimarySlot() const { return mContext->getSlotIndex() == 1; }
++    bool buildImeiInfo(const ModemSnapshot& snap,
++                       ::aidl::android::hardware::radio::modem::ImeiInfo& out) const;
++
+     std::shared_ptr<ModemBridge> mBridge;
++    std::mutex mMutex;
+     std::optional<bool> mLastPowerOn;
++    std::string mLastReportedImei;
++    std::string mLastReportedSvn;
+ };
+ 
+ class BlancRadioSim : public minimal::RadioSim {
+@@ -63,11 +88,15 @@ class BlancRadioSim : public minimal::RadioSim {
+     ::ndk::ScopedAStatus getImsiForApp(int32_t serial, const std::string& aid) override;
+ 
+   private:
+-    void syncSimMetadata(const ModemSnapshot& snap);
++    bool isPrimarySlot() const { return mContext->getSlotIndex() == 1; }
++    void syncSimMetadataLocked(const ModemSnapshot& snap);
+ 
+     std::shared_ptr<ModemBridge> mBridge;
+-    bool mLastSimPresent = false;
++    std::mutex mMutex;
++    std::optional<bool> mLastSimPresent;
+     std::string mLastIccid;
++    std::string mLastImsi;
++    std::string mLastSimMetaSig;
+ };
+ 
+ class BlancRadioNetwork : public minimal::RadioNetwork {
+@@ -88,6 +117,7 @@ class BlancRadioNetwork : public minimal::RadioNetwork {
+             ::aidl::android::hardware::radio::network::UsageSetting usageSetting) override;
+ 
+   private:
++    bool isPrimarySlot() const { return mContext->getSlotIndex() == 1; }
+     static ::aidl::android::hardware::radio::RadioTechnology mapRat(const ModemSnapshot& snap);
+     static ::aidl::android::hardware::radio::network::RegStateResult buildRegState(
+             const ModemSnapshot& snap);
+@@ -121,7 +151,9 @@ class BlancRadioData : public minimal::RadioData {
+             bool matchAllRuleAllowed) override;
+ 
+   private:
++    bool isPrimarySlot() const { return mContext->getSlotIndex() == 1; }
+     std::shared_ptr<ModemBridge> mBridge;
++    bool mLastDataConnected = false;
+ };
+ 
+ }  // namespace android::hardware::radio::blanc
+diff --git a/radio/BlancRadioMessaging.cpp b/radio/BlancRadioMessaging.cpp
+index 4cde128..b68be26 100644
+--- a/radio/BlancRadioMessaging.cpp
++++ b/radio/BlancRadioMessaging.cpp
+@@ -72,6 +72,9 @@ BlancRadioMessaging::BlancRadioMessaging(std::shared_ptr<minimal::SlotContext> c
+     : minimal::RadioSlotBase(std::move(context)), mBridge(std::move(bridge)) {}
+ 
+ void BlancRadioMessaging::onUpdatedResponseFunctions() {
++    if (mContext->getSlotIndex() != 1) {
++        return;
++    }
+     std::deque<std::vector<uint8_t>> toDeliver;
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+@@ -83,8 +86,10 @@ void BlancRadioMessaging::onUpdatedResponseFunctions() {
+ }
+ 
+ void BlancRadioMessaging::onSmsReceived(const SmsInfo& sms) {
+-    // Only deliver incoming messages; ignore outbound submit records.
+-    if (sms.pduType == "submit" || sms.state == "sent" || sms.state == "sending") {
++    // Only deliver fully assembled incoming messages; ignore outbound submit records
++    // and in-progress multipart assembly ("receiving", where Text is still empty).
++    if (sms.pduType == "submit" || sms.state == "sent" || sms.state == "sending" ||
++        sms.state == "receiving" || sms.state == "stored") {
+         return;
+     }
+ 
+@@ -153,6 +158,11 @@ void BlancRadioMessaging::handleSendSmsInternal(int32_t serial,
+         }
+     };
+ 
++    if (mContext->getSlotIndex() != 1) {
++        reply(errorResponse(serial, RadioError::SIM_ABSENT), makeSendSmsResult(0, "", 500));
++        return;
++    }
++
+     DecodedSubmitSms decoded;
+     if (!decodeSmsSubmitPdu(message.pdu, decoded)) {
+         LOG(WARNING) << "Failed to decode SMS-SUBMIT TPDU (len=" << message.pdu.size() << ")";
+diff --git a/radio/BlancRadioVoice.cpp b/radio/BlancRadioVoice.cpp
+index 4b7c311..7bd6f36 100644
+--- a/radio/BlancRadioVoice.cpp
++++ b/radio/BlancRadioVoice.cpp
+@@ -158,6 +158,9 @@ void BlancRadioVoice::notifyCallStateChanged() {
+ }
+ 
+ void BlancRadioVoice::onUpdatedResponseFunctions() {
++    if (mContext->getSlotIndex() != 1) {
++        return;
++    }
+     // If there are already active/incoming calls when Telephony attaches, prompt a poll.
+     std::vector<CallInfo> calls;
+     if (mBridge->listCalls(calls)) {
+@@ -216,6 +219,10 @@ ScopedAStatus BlancRadioVoice::setResponseFunctions(
+ 
+ ScopedAStatus BlancRadioVoice::dial(int32_t serial, const aidlVoice::Dial& dialInfo) {
+     LOG_CALL << dialInfo.address;
++    if (mContext->getSlotIndex() != 1) {
++        respond()->dialResponse(errorResponse(serial, RadioError::SIM_ABSENT));
++        return ok();
++    }
+     bool wasMuted = false;
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+@@ -272,6 +279,10 @@ ScopedAStatus BlancRadioVoice::emergencyDial(int32_t serial, const aidlVoice::Di
+         respond()->emergencyDialResponse(notSupported(serial));
+         return ok();
+     }
++    if (mContext->getSlotIndex() != 1) {
++        respond()->emergencyDialResponse(errorResponse(serial, RadioError::SIM_ABSENT));
++        return ok();
++    }
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
+         mMuted = false;
+@@ -431,6 +442,10 @@ ScopedAStatus BlancRadioVoice::rejectCall(int32_t serial) {
+ 
+ ScopedAStatus BlancRadioVoice::getCurrentCalls(int32_t serial) {
+     LOG_CALL;
++    if (mContext->getSlotIndex() != 1) {
++        respond()->getCurrentCallsResponse(noError(serial), {});
++        return ok();
++    }
+     std::vector<CallInfo> liveCalls;
+     bool okList = mBridge->listCalls(liveCalls);
+ 
+diff --git a/radio/ModemBridge.cpp b/radio/ModemBridge.cpp
+index fae0c90..fb5ed22 100644
+--- a/radio/ModemBridge.cpp
++++ b/radio/ModemBridge.cpp
+@@ -295,6 +295,37 @@ bool jsonGetObjectArray(const std::string& json, const char* key,
+     return true;
+ }
+ 
++std::string digitsOnlyStr(const std::string& in) {
++    std::string out;
++    out.reserve(in.size());
++    for (char c : in) {
++        if (std::isdigit(static_cast<unsigned char>(c))) {
++            out.push_back(c);
++        }
++    }
++    return out;
++}
++
++bool isTransientModemState(const ModemSnapshot& s) {
++    if (!s.valid || !s.available) return true;
++    return s.state.empty() || s.state == "unavailable" || s.state == "initializing" ||
++           s.state == "disabled" || s.state == "enabling" || s.state == "disabling" ||
++           s.state == "unknown";
++}
++
++bool snapshotCoreChanged(const ModemSnapshot& a, const ModemSnapshot& b) {
++    return a.valid != b.valid || a.available != b.available ||
++           a.hasRealSim != b.hasRealSim || a.simPresent != b.simPresent ||
++           a.simReady != b.simReady || a.simIccid != b.simIccid ||
++           a.simImsi != b.simImsi || a.simOperatorCode != b.simOperatorCode ||
++           a.simOperatorName != b.simOperatorName || a.simGid1 != b.simGid1 ||
++           a.simGid2 != b.simGid2 || a.state != b.state ||
++           a.registrationState != b.registrationState || a.roaming != b.roaming ||
++           a.operatorCode != b.operatorCode || a.operatorName != b.operatorName ||
++           a.dataEnabled != b.dataEnabled || a.dataConnected != b.dataConnected ||
++           a.imei != b.imei || a.imei2 != b.imei2 || a.imeiSv != b.imeiSv;
++}
++
+ }  // namespace
+ 
+ ModemBridge::ModemBridge() = default;
+@@ -396,7 +427,7 @@ bool ModemBridge::rpcExchange(const std::string& reqJson, int timeoutMs, std::st
+ }
+ 
+ bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
+-    ModemSnapshot s = out;
++    ModemSnapshot s;
+     bool any = false;
+     any |= jsonGetBool(json, "available", s.available);
+     any |= jsonGetBool(json, "present", s.present);
+@@ -414,6 +445,12 @@ bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
+     any |= jsonGetString(json, "simState", s.simState);
+     any |= jsonGetString(json, "simIccid", s.simIccid);
+     any |= jsonGetString(json, "simImsi", s.simImsi);
++    any |= jsonGetString(json, "simOperatorName", s.simOperatorName);
++    any |= jsonGetString(json, "simOperatorCode", s.simOperatorCode);
++    any |= jsonGetString(json, "simMcc", s.simMcc);
++    any |= jsonGetString(json, "simMnc", s.simMnc);
++    any |= jsonGetString(json, "simGid1", s.simGid1);
++    any |= jsonGetString(json, "simGid2", s.simGid2);
+     any |= jsonGetString(json, "operator", s.operatorName);
+     any |= jsonGetString(json, "operatorCode", s.operatorCode);
+     any |= jsonGetString(json, "mcc", s.mcc);
+@@ -423,9 +460,21 @@ bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
+     any |= jsonGetString(json, "accessTechCode", s.accessTechCode);
+     any |= jsonGetString(json, "apn", s.apn);
+     any |= jsonGetString(json, "ipv4", s.ipv4);
++    any |= jsonGetString(json, "dns", s.dns1);
++    any |= jsonGetString(json, "dns2", s.dns2);
+     any |= jsonGetString(json, "interface", s.interfaceName);
+     any |= jsonGetString(json, "phoneNumber", s.phoneNumber);
+     any |= jsonGetString(json, "imei", s.imei);
++    any |= jsonGetString(json, "imei2", s.imei2);
++    any |= jsonGetString(json, "imeiSv", s.imeiSv);
++
++    if (s.simMcc.empty() && s.simOperatorCode.size() >= 5) {
++        s.simMcc = s.simOperatorCode.substr(0, 3);
++        s.simMnc = s.simOperatorCode.substr(3);
++    }
++    if (s.simOperatorCode.empty() && !s.simMcc.empty() && !s.simMnc.empty()) {
++        s.simOperatorCode = s.simMcc + s.simMnc;
++    }
+ 
+     if (s.mcc.empty() && s.operatorCode.size() >= 5) {
+         s.mcc = s.operatorCode.substr(0, 3);
+@@ -441,6 +490,91 @@ bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
+     return any;
+ }
+ 
++void ModemBridge::applySimCacheLocked(ModemSnapshot& s) {
++    const std::string imei1Digits = digitsOnlyStr(s.imei);
++    const std::string imei2Digits = digitsOnlyStr(s.imei2);
++    const std::string imeiSvDigits = digitsOnlyStr(s.imeiSv);
++    if (imei1Digits.size() >= 14 && imei1Digits.size() <= 16) {
++        mCachedImei1 = imei1Digits;
++        s.imei = imei1Digits;
++    } else if (!mCachedImei1.empty()) {
++        s.imei = mCachedImei1;
++    }
++    if (imei2Digits.size() >= 14 && imei2Digits.size() <= 16) {
++        mCachedImei2 = imei2Digits;
++        s.imei2 = imei2Digits;
++    } else if (!mCachedImei2.empty()) {
++        s.imei2 = mCachedImei2;
++    }
++    if (!imeiSvDigits.empty()) {
++        mCachedImeiSv = imeiSvDigits;
++        s.imeiSv = imeiSvDigits;
++    } else if (!mCachedImeiSv.empty()) {
++        s.imeiSv = mCachedImeiSv;
++    }
++
++    const std::string iccidDigits = digitsOnlyStr(s.simIccid);
++    const std::string imsiDigits = digitsOnlyStr(s.simImsi);
++    const std::string simOpDigits = digitsOnlyStr(s.simOperatorCode);
++
++    const bool haveValidImsi = (imsiDigits.size() >= 14 && imsiDigits.size() <= 15);
++    const bool haveValidIccid = (iccidDigits.size() >= 10 && iccidDigits.size() <= 20);
++    const bool haveValidSimOp = (simOpDigits.size() == 5 || simOpDigits.size() == 6);
++
++    const bool liveRealSim = s.valid && s.available && (s.simPresent || s.simReady) &&
++                             (haveValidImsi || (haveValidIccid && haveValidSimOp));
++
++    if (liveRealSim) {
++        s.hasRealSim = true;
++        mCachedSim.valid = true;
++        mCachedSim.simState = s.simState.empty() ? "ready" : s.simState;
++        mCachedSim.simIccid = s.simIccid;
++        mCachedSim.simImsi = s.simImsi;
++        mCachedSim.simOperatorName = s.simOperatorName;
++        mCachedSim.simOperatorCode = s.simOperatorCode;
++        mCachedSim.simMcc = s.simMcc;
++        mCachedSim.simMnc = s.simMnc;
++        mCachedSim.simGid1 = s.simGid1;
++        mCachedSim.simGid2 = s.simGid2;
++        mCachedSim.phoneNumber = s.phoneNumber;
++        return;
++    }
++
++    if (isTransientModemState(s)) {
++        // Keep the last known REAL SIM across Airplane Mode / WWAN toggle / ModemManager
++        // re-enabling, but NEVER fabricate a fake SIM during cold boot before ModemManager
++        // has read the physical SIM card.
++        if (mCachedSim.valid) {
++            s.hasRealSim = true;
++            s.simPresent = true;
++            s.simReady = true;
++            s.simState = mCachedSim.simState;
++            s.simIccid = mCachedSim.simIccid;
++            s.simImsi = mCachedSim.simImsi;
++            s.simOperatorName = mCachedSim.simOperatorName;
++            s.simOperatorCode = mCachedSim.simOperatorCode;
++            s.simMcc = mCachedSim.simMcc;
++            s.simMnc = mCachedSim.simMnc;
++            s.simGid1 = mCachedSim.simGid1;
++            s.simGid2 = mCachedSim.simGid2;
++            if (s.phoneNumber.empty()) {
++                s.phoneNumber = mCachedSim.phoneNumber;
++            }
++        } else {
++            s.hasRealSim = false;
++            s.simPresent = false;
++            s.simReady = false;
++        }
++        return;
++    }
++
++    // Modem is in a steady active state without a SIM -> genuine SIM absence/removal.
++    if (!s.simPresent && !s.simReady) {
++        mCachedSim = {};
++    }
++    s.hasRealSim = false;
++}
++
+ bool ModemBridge::parseCallJson(const std::string& json, CallInfo& out) {
+     CallInfo c;
+     bool hasPath = jsonGetString(json, "path", c.path);
+@@ -473,7 +607,13 @@ bool ModemBridge::refreshNow() {
+         return false;
+     }
+     std::lock_guard<std::mutex> lock(mStateMutex);
+-    return parseModemJson(line, mSnapshot);
++    ModemSnapshot parsed;
++    if (!parseModemJson(line, parsed)) {
++        return false;
++    }
++    applySimCacheLocked(parsed);
++    mSnapshot = std::move(parsed);
++    return true;
+ }
+ 
+ ModemSnapshot ModemBridge::getSnapshot() {
+@@ -500,6 +640,18 @@ bool ModemBridge::setDataEnabled(bool enabled) {
+     return true;
+ }
+ 
++bool ModemBridge::setWwanEnabled(bool enabled) {
++    std::string req = std::string("{\"id\":1,\"cmd\":\"wwan_set_enabled\",\"enabled\":") +
++                      (enabled ? "true" : "false") + "}\n";
++    std::string line;
++    if (rpcExchange(req, 2000, line)) {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        mSnapshot.dataEnabled = enabled;
++        return true;
++    }
++    return setDataEnabled(enabled);
++}
++
+ bool ModemBridge::setAirplaneMode(bool enabled) {
+     std::string req = std::string("{\"id\":1,\"cmd\":\"airplane_set\",\"enabled\":") +
+                       (enabled ? "true" : "false") + "}\n";
+@@ -619,12 +771,60 @@ void ModemBridge::subscriberLoop() {
+         }
+ 
+         ALOGI("Subscribed to hal.sock network/calls/sms events");
++
++        // Re-sync right after subscribing so we never miss a ModemManager readiness
++        // transition that occurred before the subscription socket was established.
++        {
++            ModemSnapshot prev;
++            ChangeCallback cb;
++            {
++                std::lock_guard<std::mutex> lock(mStateMutex);
++                prev = mSnapshot;
++                cb = mCallback;
++            }
++            if (refreshNow()) {
++                ModemSnapshot curr;
++                {
++                    std::lock_guard<std::mutex> lock(mStateMutex);
++                    curr = mSnapshot;
++                }
++                if (cb && curr.valid && snapshotCoreChanged(prev, curr)) {
++                    cb(curr);
++                }
++            }
++        }
++
+         std::string buf;
+         char chunk[4096];
+         while (mRunning.load()) {
+             ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+             if (n < 0) {
+-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
++                if (errno == EINTR) {
++                    continue;
++                }
++                if (errno == EAGAIN || errno == EWOULDBLOCK) {
++                    // While still waiting for ModemManager to finish initial SIM discovery,
++                    // poll modem_state on the 5s recv timeout as a safety net.
++                    bool needSimPoll = false;
++                    ModemSnapshot prev;
++                    ChangeCallback cb;
++                    {
++                        std::lock_guard<std::mutex> lock(mStateMutex);
++                        needSimPoll = !mSnapshot.hasRealSim || mSnapshot.imei.empty() ||
++                                      mSnapshot.imei2.empty();
++                        prev = mSnapshot;
++                        cb = mCallback;
++                    }
++                    if (needSimPoll && refreshNow()) {
++                        ModemSnapshot curr;
++                        {
++                            std::lock_guard<std::mutex> lock(mStateMutex);
++                            curr = mSnapshot;
++                        }
++                        if (cb && curr.valid && snapshotCoreChanged(prev, curr)) {
++                            cb(curr);
++                        }
++                    }
+                     continue;
+                 }
+                 break;
+@@ -649,7 +849,10 @@ void ModemBridge::subscriberLoop() {
+                     ChangeCallback cb;
+                     {
+                         std::lock_guard<std::mutex> lock(mStateMutex);
+-                        if (parseModemJson(line, mSnapshot)) {
++                        ModemSnapshot parsed;
++                        if (parseModemJson(line, parsed)) {
++                            applySimCacheLocked(parsed);
++                            mSnapshot = std::move(parsed);
+                             updated = mSnapshot;
+                             cb = mCallback;
+                         }
+diff --git a/radio/ModemBridge.h b/radio/ModemBridge.h
+index e0e57f2..afc2435 100644
+--- a/radio/ModemBridge.h
++++ b/radio/ModemBridge.h
+@@ -26,6 +26,7 @@ struct ModemSnapshot {
+     bool present = false;
+     bool simPresent = false;
+     bool simReady = false;
++    bool hasRealSim = false;
+     bool roaming = false;
+     bool dataEnabled = true;
+     bool dataConnected = false;
+@@ -38,18 +39,28 @@ struct ModemSnapshot {
+     std::string simState;           // "ready", "absent", etc.
+     std::string simIccid;
+     std::string simImsi;
+-    std::string operatorName;       // e.g. "CHINA MOBILE"
+-    std::string operatorCode;       // e.g. "46000"
+-    std::string mcc;                // e.g. "460"
+-    std::string mnc;                // e.g. "00"
++    std::string simOperatorName;    // SIM SPN, e.g. "CMLink"
++    std::string simOperatorCode;    // SIM home PLMN, e.g. "45412"
++    std::string simMcc;             // SIM home MCC, e.g. "454"
++    std::string simMnc;             // SIM home MNC, e.g. "12"
++    std::string simGid1;            // uppercase hex GID1 (empty if absent/all-FF)
++    std::string simGid2;            // uppercase hex GID2 (empty if absent/all-FF)
++    std::string operatorName;       // registered/visited network name, e.g. "CHINA MOBILE"
++    std::string operatorCode;       // registered/visited PLMN, e.g. "46000"
++    std::string mcc;                // registered/visited MCC, e.g. "460"
++    std::string mnc;                // registered/visited MNC, e.g. "00"
+     std::string registrationState;  // "home", "roaming", "searching", "idle", ...
+     std::string accessTech;         // "LTE", "5G NR", ...
+     std::string accessTechCode;     // "5gnr", "lte", "umts", "gsm"
+     std::string apn;
+     std::string ipv4;
++    std::string dns1;
++    std::string dns2;
+     std::string interfaceName;
+     std::string phoneNumber;
+     std::string imei;
++    std::string imei2;
++    std::string imeiSv;
+ };
+ 
+ struct CallInfo {
+@@ -88,6 +99,7 @@ class ModemBridge {
+     ModemSnapshot getSnapshot();
+     bool refreshNow();
+     bool setDataEnabled(bool enabled);
++    bool setWwanEnabled(bool enabled);
+     bool setAirplaneMode(bool enabled);
+ 
+     // Voice call RPCs via hal.sock (ModemManager + callaudiod)
+@@ -104,6 +116,24 @@ class ModemBridge {
+     bool deleteSms(const std::string& path);
+ 
+   private:
++    struct CachedSimIdentity {
++        bool valid = false;
++        std::string simState;
++        std::string simIccid;
++        std::string simImsi;
++        std::string simOperatorName;
++        std::string simOperatorCode;
++        std::string simMcc;
++        std::string simMnc;
++        std::string simGid1;
++        std::string simGid2;
++        std::string phoneNumber;
++    };
++
++    std::string mCachedImei1;
++    std::string mCachedImei2;
++    std::string mCachedImeiSv;
++
+     static int connectHalSocket(int timeoutMs);
+     static bool sendLine(int fd, const std::string& line);
+     static bool readLine(int fd, std::string& out);
+@@ -111,11 +141,13 @@ class ModemBridge {
+     static bool parseModemJson(const std::string& json, ModemSnapshot& out);
+     static bool parseCallJson(const std::string& json, CallInfo& out);
+     static bool parseSmsJson(const std::string& json, SmsInfo& out);
++    void applySimCacheLocked(ModemSnapshot& snap);
+ 
+     void subscriberLoop();
+ 
+     std::mutex mStateMutex;
+     ModemSnapshot mSnapshot;
++    CachedSimIdentity mCachedSim;
+     ChangeCallback mCallback;
+     CallEventCallback mCallCallback;
+     SmsEventCallback mSmsCallback;
+diff --git a/radio/radio-blanc.rc b/radio/radio-blanc.rc
+index d9291c1..98f40b2 100644
+--- a/radio/radio-blanc.rc
++++ b/radio/radio-blanc.rc
+@@ -5,8 +5,14 @@ service vendor.radio-blanc /vendor/bin/hw/android.hardware.radio-service.blanc
+     capabilities NET_ADMIN NET_RAW
+     interface aidl android.hardware.radio.config.IRadioConfig/default
+     interface aidl android.hardware.radio.data.IRadioData/slot1
++    interface aidl android.hardware.radio.data.IRadioData/slot2
+     interface aidl android.hardware.radio.messaging.IRadioMessaging/slot1
++    interface aidl android.hardware.radio.messaging.IRadioMessaging/slot2
+     interface aidl android.hardware.radio.modem.IRadioModem/slot1
++    interface aidl android.hardware.radio.modem.IRadioModem/slot2
+     interface aidl android.hardware.radio.network.IRadioNetwork/slot1
++    interface aidl android.hardware.radio.network.IRadioNetwork/slot2
+     interface aidl android.hardware.radio.sim.IRadioSim/slot1
++    interface aidl android.hardware.radio.sim.IRadioSim/slot2
+     interface aidl android.hardware.radio.voice.IRadioVoice/slot1
++    interface aidl android.hardware.radio.voice.IRadioVoice/slot2
+diff --git a/radio/radio-blanc.xml b/radio/radio-blanc.xml
+index da48189..50ed682 100644
+--- a/radio/radio-blanc.xml
++++ b/radio/radio-blanc.xml
+@@ -7,31 +7,37 @@
+     <hal format="aidl">
+         <name>android.hardware.radio.data</name>
+         <fqname>IRadioData/slot1</fqname>
++        <fqname>IRadioData/slot2</fqname>
+         <version>4</version>
+     </hal>
+     <hal format="aidl">
+         <name>android.hardware.radio.messaging</name>
+         <fqname>IRadioMessaging/slot1</fqname>
++        <fqname>IRadioMessaging/slot2</fqname>
+         <version>4</version>
+     </hal>
+     <hal format="aidl">
+         <name>android.hardware.radio.modem</name>
+         <fqname>IRadioModem/slot1</fqname>
++        <fqname>IRadioModem/slot2</fqname>
+         <version>4</version>
+     </hal>
+     <hal format="aidl">
+         <name>android.hardware.radio.network</name>
+         <fqname>IRadioNetwork/slot1</fqname>
++        <fqname>IRadioNetwork/slot2</fqname>
+         <version>4</version>
+     </hal>
+     <hal format="aidl">
+         <name>android.hardware.radio.sim</name>
+         <fqname>IRadioSim/slot1</fqname>
++        <fqname>IRadioSim/slot2</fqname>
+         <version>4</version>
+     </hal>
+     <hal format="aidl">
+         <name>android.hardware.radio.voice</name>
+         <fqname>IRadioVoice/slot1</fqname>
++        <fqname>IRadioVoice/slot2</fqname>
+         <version>4</version>
+     </hal>
+ </manifest>
+diff --git a/radio/service.cpp b/radio/service.cpp
+index b32718c..bae8bb5 100644
+--- a/radio/service.cpp
++++ b/radio/service.cpp
+@@ -27,13 +27,15 @@ using namespace std::string_literals;
+ 
+ static std::vector<std::shared_ptr<ndk::ICInterface>> gPublishedHals;
+ 
+-static void publishRadioConfig(const std::shared_ptr<ModemBridge>& bridge) {
++static std::shared_ptr<BlancRadioConfig> publishRadioConfig(
++        const std::shared_ptr<ModemBridge>& bridge) {
+     const auto instance = BlancRadioConfig::descriptor + "/default"s;
+     LOG(INFO) << "Publishing " << instance;
+     auto aidlHal = ndk::SharedRefBase::make<BlancRadioConfig>(bridge);
+     gPublishedHals.push_back(aidlHal);
+     const auto status = AServiceManager_addService(aidlHal->asBinder().get(), instance.c_str());
+     CHECK_EQ(status, STATUS_OK);
++    return aidlHal;
+ }
+ 
+ template <typename T>
+@@ -64,31 +66,49 @@ void runService() {
+     ABinderProcess_startThreadPool();
+ 
+     auto bridge = std::make_shared<ModemBridge>();
++    // Pre-fetch initial modem & dual-IMEI snapshot before marking slots connected so
++    // early getImei() / getSimSlotsStatus() requests get real values immediately.
++    (void)bridge->refreshNow();
++
+     auto slot1Context = std::make_shared<minimal::SlotContext>(1);
++    auto slot2Context = std::make_shared<minimal::SlotContext>(2);
++
++    auto configHal = publishRadioConfig(bridge);
++
++    auto dataHal1 = publishRadioHal<BlancRadioData>("slot1", slot1Context, bridge);
++    auto msgHal1 = publishRadioHal<BlancRadioMessaging>("slot1", slot1Context, bridge);
++    auto modemHal1 = publishRadioHal<BlancRadioModem>("slot1", slot1Context, bridge);
++    auto netHal1 = publishRadioHal<BlancRadioNetwork>("slot1", slot1Context, bridge);
++    auto simHal1 = publishRadioHal<BlancRadioSim>("slot1", slot1Context, bridge);
++    auto voiceHal1 = publishRadioHal<BlancRadioVoice>("slot1", slot1Context, bridge);
+ 
+-    publishRadioConfig(bridge);
+-    auto dataHal = publishRadioHal<BlancRadioData>("slot1", slot1Context, bridge);
+-    auto msgHal = publishRadioHal<BlancRadioMessaging>("slot1", slot1Context, bridge);
+-    publishRadioHal<BlancRadioModem>("slot1", slot1Context, bridge);
+-    auto netHal = publishRadioHal<BlancRadioNetwork>("slot1", slot1Context, bridge);
+-    auto simHal = publishRadioHal<BlancRadioSim>("slot1", slot1Context, bridge);
+-    auto voiceHal = publishRadioHal<BlancRadioVoice>("slot1", slot1Context, bridge);
++    publishRadioHal<BlancRadioData>("slot2", slot2Context, bridge);
++    publishRadioHal<BlancRadioMessaging>("slot2", slot2Context, bridge);
++    auto modemHal2 = publishRadioHal<BlancRadioModem>("slot2", slot2Context, bridge);
++    publishRadioHal<BlancRadioNetwork>("slot2", slot2Context, bridge);
++    publishRadioHal<BlancRadioSim>("slot2", slot2Context, bridge);
++    publishRadioHal<BlancRadioVoice>("slot2", slot2Context, bridge);
+ 
+-    // Mark slot connected before starting async bridge sync so early RIL polls
++    // Mark slots connected before starting async bridge sync so early RIL polls
+     // never fail with IllegalStateException: Service not connected.
+     slot1Context->setConnected();
++    slot2Context->setConnected();
+ 
+-    bridge->setCallCallback([voiceHal](const CallInfo& call) {
+-        if (voiceHal) voiceHal->onCallStateEvent(call);
++    bridge->setCallCallback([voiceHal1](const CallInfo& call) {
++        if (voiceHal1) voiceHal1->onCallStateEvent(call);
+     });
+-    bridge->setSmsCallback([msgHal](const SmsInfo& sms) {
+-        if (msgHal) msgHal->onSmsReceived(sms);
++    bridge->setSmsCallback([msgHal1](const SmsInfo& sms) {
++        if (msgHal1) msgHal1->onSmsReceived(sms);
+     });
+ 
+-    bridge->start([netHal, simHal, dataHal](const ModemSnapshot& snap) {
+-        if (simHal) simHal->onModemChanged(snap);
+-        if (netHal) netHal->onModemChanged(snap);
+-        if (dataHal) dataHal->onModemChanged(snap);
++    bridge->start([configHal, modemHal1, modemHal2, netHal1, simHal1,
++                   dataHal1](const ModemSnapshot& snap) {
++        if (configHal) configHal->onModemChanged(snap);
++        if (modemHal1) modemHal1->onModemChanged(snap);
++        if (modemHal2) modemHal2->onModemChanged(snap);
++        if (simHal1) simHal1->onModemChanged(snap);
++        if (netHal1) netHal1->onModemChanged(snap);
++        if (dataHal1) dataHal1->onModemChanged(snap);
+     });
+ 
+     LOG(INFO) << "Blanc Radio AIDL HAL service is operational";
+diff --git a/sensors/Sensors.cpp b/sensors/Sensors.cpp
+index 18f656b..b12442a 100644
+--- a/sensors/Sensors.cpp
++++ b/sensors/Sensors.cpp
+@@ -25,6 +25,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <cutils/properties.h>
+ #include <poll.h>
+ #include <sys/eventfd.h>
+ #include <sys/socket.h>
+@@ -47,8 +48,9 @@ constexpr int32_t kHandleLight = 3;
+ constexpr int32_t kHandleProx = 4;
+ constexpr int32_t kHandleHinge = 5;
+ constexpr int32_t kHandleMag = 6;
++constexpr int32_t kHandleGravity = 7;
+ constexpr int32_t kAllHandles[] = {
+-    kHandleAccel, kHandleGyro, kHandleLight, kHandleProx, kHandleHinge, kHandleMag
++    kHandleAccel, kHandleGyro, kHandleLight, kHandleProx, kHandleHinge, kHandleMag, kHandleGravity
+ };
+ constexpr SensorType kSensorTypeHingeAngle = static_cast<SensorType>(36);
+ constexpr size_t kMaxRpcRespBytes = 16384;
+@@ -218,6 +220,7 @@ const char* handleToName(int32_t handle) {
+         case kHandleProx: return "proximity";
+         case kHandleHinge: return "hinge_angle";
+         case kHandleMag: return "magnetic_field";
++        case kHandleGravity: return "gravity";
+         default: return nullptr;
+     }
+ }
+@@ -334,8 +337,8 @@ void Sensors::closeSubSocketLocked() {
+  * and automatically drops sensors on disconnect. */
+ bool Sensors::syncSubConfigLocked() {
+     if (mSubFd < 0) return false;
+-    bool activeSnap[7] = {};
+-    int32_t periodSnap[7] = {};
++    bool activeSnap[8] = {};
++    int32_t periodSnap[8] = {};
+     bool dirty = false;
+     {
+         std::lock_guard<std::mutex> lock(mLock);
+@@ -343,6 +346,7 @@ bool Sensors::syncSubConfigLocked() {
+         if (dirty) {
+             mSubConfigDirty = false;
+             for (int32_t h : kAllHandles) {
++                if (h < 0 || h >= 8) continue;
+                 activeSnap[h] = mActive[h];
+                 auto it = mPeriodMs.find(h);
+                 periodSnap[h] = (it != mPeriodMs.end() && it->second > 0) ? it->second : 50;
+@@ -352,18 +356,10 @@ bool Sensors::syncSubConfigLocked() {
+     if (!dirty) return true;
+ 
+     std::string batch;
+-    batch.reserve(640);
+-    int32_t minPeriod = 1000;
+-    bool anyActive = false;
+-    for (int32_t h : kAllHandles) {
+-        if (activeSnap[h]) {
+-            anyActive = true;
+-            if (periodSnap[h] < minPeriod) minPeriod = periodSnap[h];
+-        }
+-    }
+-    if (!anyActive) minPeriod = 50;
++    batch.reserve(768);
+ 
+     for (int32_t h : kAllHandles) {
++        if (h < 0 || h >= 8) continue;
+         const char* name = handleToName(h);
+         if (!name) continue;
+         char line[192];
+@@ -372,7 +368,7 @@ bool Sensors::syncSubConfigLocked() {
+             n = snprintf(
+                 line, sizeof(line),
+                 "{\"id\":2,\"cmd\":\"sensors_set_active\",\"sensor\":\"%s\",\"enabled\":true,\"periodMs\":%d}\n",
+-                name, minPeriod);
++                name, periodSnap[h]);
+         } else {
+             n = snprintf(
+                 line, sizeof(line),
+@@ -432,32 +428,45 @@ Return<void> Sensors::getSensorsList(getSensorsList_cb _hidl_cb) {
+         list.push_back(info);
+     };
+ 
++    const bool isBlanc = property_get_bool("ro.blanc.phone", false);
+     std::string obj;
+-    if (jsonFindSensorObj(resp, "accelerometer", &obj)) {
++    obj.clear();
++    if (jsonFindSensorObj(resp, "accelerometer", &obj) || isBlanc) {
+         addFromObj(obj, kHandleAccel, "blanc Accelerometer", "Qualcomm SSC",
+                    SensorType::ACCELEROMETER, "android.sensor.accelerometer",
+                    78.4532f, 0.0024f, 10000,
+                    static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
+     }
+-    if (jsonFindSensorObj(resp, "gyroscope", &obj)) {
++    obj.clear();
++    if (jsonFindSensorObj(resp, "gyroscope", &obj) || isBlanc) {
+         addFromObj(obj, kHandleGyro, "blanc Gyroscope", "Qualcomm SSC",
+                    SensorType::GYROSCOPE, "android.sensor.gyroscope",
+                    34.9066f, 0.0011f, 10000,
+                    static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
+     }
+-    if (jsonFindSensorObj(resp, "magnetic_field", &obj)) {
++    obj.clear();
++    if (jsonFindSensorObj(resp, "magnetic_field", &obj) || isBlanc) {
+         addFromObj(obj, kHandleMag, "blanc Magnetometer", "Qualcomm SSC",
+                    SensorType::MAGNETIC_FIELD, "android.sensor.magnetic_field",
+                    4912.0f, 0.15f, 10000,
+                    static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
+     }
+-    if (jsonFindSensorObj(resp, "light", &obj)) {
++    obj.clear();
++    if (jsonFindSensorObj(resp, "gravity", &obj) || isBlanc) {
++        addFromObj(obj, kHandleGravity, "blanc Gravity", "Qualcomm SSC",
++                   SensorType::GRAVITY, "android.sensor.gravity",
++                   19.6133f, 0.0024f, 10000,
++                   static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
++    }
++    obj.clear();
++    if (jsonFindSensorObj(resp, "light", &obj) || isBlanc) {
+         addFromObj(obj, kHandleLight, "blanc Ambient Light", "Qualcomm SSC",
+                    SensorType::LIGHT, "android.sensor.light",
+                    40000.0f, 1.0f, 0,
+                    static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE));
+     }
+-    if (jsonFindSensorObj(resp, "proximity", &obj)) {
++    obj.clear();
++    if (jsonFindSensorObj(resp, "proximity", &obj) || isBlanc) {
+         addFromObj(obj, kHandleProx, "blanc Proximity", "Qualcomm SSC",
+                    SensorType::PROXIMITY, "android.sensor.proximity",
+                    5.0f, 5.0f, 0,
+@@ -466,7 +475,8 @@ Return<void> Sensors::getSensorsList(getSensorsList_cb _hidl_cb) {
+     }
+ 
+     // Always expose hinge angle sensor (continuous SSC hinge_angle if available,
+-    // otherwise Motorola Razr Fold Hall hinge 0/180 deg fallback)
++    // otherwise Motorola Razr Fold Hall hinge 0/180 deg fallback).
++    // Force exact name "blanc Hall Hinge" so device_state_configuration.xml always matches.
+     obj.clear();
+     (void)jsonFindSensorObj(resp, "hinge_angle", &obj);
+     addFromObj(obj, kHandleHinge, "blanc Hall Hinge", "Motorola",
+@@ -474,6 +484,9 @@ Return<void> Sensors::getSensorsList(getSensorsList_cb _hidl_cb) {
+                180.0f, 1.0f, 0,
+                static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE) |
+                static_cast<uint32_t>(SensorFlagBits::WAKE_UP));
++    if (!list.empty() && list.back().sensorHandle == kHandleHinge) {
++        list.back().name = "blanc Hall Hinge";
++    }
+ 
+     hidl_vec<SensorInfo> out(list);
+     _hidl_cb(out);
+@@ -501,6 +514,9 @@ Return<Result> Sensors::activate(int32_t handle, bool enabled) {
+                 mProxDirty = true;
+                 mNeedInitialQuery = true;
+             }
++        } else if (handle == kHandleGravity) {
++            mGravityLpfValid = false;
++            mGravityLpfTsNs = 0;
+         }
+     }
+     wakePoll();
+@@ -692,18 +708,64 @@ Return<void> Sensors::poll(int32_t maxCount, poll_cb _hidl_cb) {
+ 
+         if (isSample) {
+             float v[3];
++            float accelV[3] = {0.0f, 0.0f, 0.0f};
+             bool hasAccel = true;
+             (void)jsonGetBool(line, "hasAccel", &hasAccel);
+-            if (mActive[kHandleAccel] && hasAccel &&
+-                static_cast<int32_t>(events.size()) < maxCount &&
+-                jsonGetVec3(line, "accel", v)) {
++            bool gotAccel = hasAccel && jsonGetVec3(line, "accel", accelV);
++            if (mActive[kHandleAccel] && gotAccel &&
++                static_cast<int32_t>(events.size()) < maxCount) {
+                 Event ev {};
+                 ev.timestamp = nextMonotonicTsLocked(kHandleAccel, rawTs);
+                 ev.sensorHandle = kHandleAccel;
+                 ev.sensorType = SensorType::ACCELEROMETER;
++                ev.u.vec3.x = accelV[0];
++                ev.u.vec3.y = accelV[1];
++                ev.u.vec3.z = accelV[2];
++                ev.u.vec3.status = accuracyFromJson(line, "accelAccuracy");
++                events.push_back(ev);
++            }
++
++            bool hasGravity = false;
++            (void)jsonGetBool(line, "hasGravity", &hasGravity);
++            bool emittedGravity = false;
++            if (mActive[kHandleGravity] && hasGravity &&
++                static_cast<int32_t>(events.size()) < maxCount &&
++                jsonGetVec3(line, "gravity", v)) {
++                Event ev {};
++                ev.timestamp = nextMonotonicTsLocked(kHandleGravity, rawTs);
++                ev.sensorHandle = kHandleGravity;
++                ev.sensorType = SensorType::GRAVITY;
+                 ev.u.vec3.x = v[0];
+                 ev.u.vec3.y = v[1];
+                 ev.u.vec3.z = v[2];
++                ev.u.vec3.status = accuracyFromJson(line, "gravityAccuracy");
++                events.push_back(ev);
++                emittedGravity = true;
++            } else if (mActive[kHandleGravity] && !emittedGravity && gotAccel &&
++                       static_cast<int32_t>(events.size()) < maxCount) {
++                int64_t ts = nextMonotonicTsLocked(kHandleGravity, rawTs);
++                if (!mGravityLpfValid || mGravityLpfTsNs <= 0 || ts <= mGravityLpfTsNs) {
++                    mGravityLpf[0] = accelV[0];
++                    mGravityLpf[1] = accelV[1];
++                    mGravityLpf[2] = accelV[2];
++                    mGravityLpfValid = true;
++                } else {
++                    float dt = static_cast<float>(ts - mGravityLpfTsNs) * 1e-9f;
++                    if (dt < 0.005f) dt = 0.005f;
++                    if (dt > 1.0f) dt = 1.0f;
++                    float alpha = dt / (0.25f + dt);
++                    for (int i = 0; i < 3; i++) {
++                        mGravityLpf[i] += alpha * (accelV[i] - mGravityLpf[i]);
++                    }
++                }
++                mGravityLpfTsNs = ts;
++                Event ev {};
++                ev.timestamp = ts;
++                ev.sensorHandle = kHandleGravity;
++                ev.sensorType = SensorType::GRAVITY;
++                ev.u.vec3.x = mGravityLpf[0];
++                ev.u.vec3.y = mGravityLpf[1];
++                ev.u.vec3.z = mGravityLpf[2];
+                 ev.u.vec3.status = accuracyFromJson(line, "accelAccuracy");
+                 events.push_back(ev);
+             }
+diff --git a/sensors/Sensors.h b/sensors/Sensors.h
+index b59a5b5..72503b8 100644
+--- a/sensors/Sensors.h
++++ b/sensors/Sensors.h
+@@ -95,6 +95,9 @@ struct Sensors : public ::android::hardware::sensors::V1_0::ISensors {
+     bool mLightDirty = true;
+     float mLastProxCm = -1.0f;
+     bool mProxDirty = true;
++    bool mGravityLpfValid = false;
++    float mGravityLpf[3] = {0.0f, 0.0f, 0.0f};
++    int64_t mGravityLpfTsNs = 0;
+ };
+ 
+ }  // namespace implementation

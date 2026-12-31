@@ -1,0 +1,31 @@
+From 81ad3b65318a5c090eb0d666a50a1b9c135edb6a Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 04:41:33 +0800
+Subject: [PATCH 14/17] blanc: enable SurfaceFlinger sync framework,
+ backpressure, and disable unsignaled latch bypass
+
+---
+ system.prop | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/system.prop b/system.prop
+index 64d79a8..386708f 100644
+--- a/system.prop
++++ b/system.prop
+@@ -18,13 +18,13 @@ dalvik.vm.heapmaxfree=16m
+ 
+ # SurfaceFlinger
+ ro.surface_flinger.max_frame_buffer_acquired_buffers=3
+-ro.surface_flinger.running_without_sync_framework=true
++ro.surface_flinger.running_without_sync_framework=false
+ ro.surface_flinger.supports_background_blur=1
+ ro.surface_flinger.vsync_event_phase_offset_ns=2000000
+ ro.surface_flinger.vsync_sf_event_phase_offset_ns=6000000
+ ro.sf.blurs_are_expensive=1
+-debug.sf.latch_unsignaled=1
+-debug.sf.disable_backpressure=1
++debug.sf.latch_unsignaled=0
++debug.sf.disable_backpressure=0
+ 
+ # Disable RescueParty
+ persist.sys.disable_rescue=true

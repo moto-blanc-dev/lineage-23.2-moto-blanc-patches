@@ -1,0 +1,49 @@
+From 5d5fef1ff2fda6ef7f326afd2e3bda5020df1c37 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 18:18:45 +0800
+Subject: [PATCH 06/17] blanc: add BlancLinuxHost privileged Linux window host
+ and privapp permissions
+
+---
+ configs/privapp-permissions-blanc-linux.xml | 13 +++++++++++++
+ device.mk                                   |  7 +++++++
+ 2 files changed, 20 insertions(+)
+ create mode 100644 configs/privapp-permissions-blanc-linux.xml
+
+diff --git a/configs/privapp-permissions-blanc-linux.xml b/configs/privapp-permissions-blanc-linux.xml
+new file mode 100644
+index 0000000..a57d74b
+--- /dev/null
++++ b/configs/privapp-permissions-blanc-linux.xml
+@@ -0,0 +1,13 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++    Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++    SPDX-License-Identifier: Apache-2.0
++-->
++<permissions>
++    <privapp-permissions package="org.blanc.linuxhost">
++        <permission name="android.permission.REAL_GET_TASKS" />
++        <permission name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
++        <permission name="android.permission.START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
++        <permission name="android.permission.START_TASKS_FROM_RECENTS" />
++    </privapp-permissions>
++</permissions>
+diff --git a/device.mk b/device.mk
+index d484bd7..0bedaa6 100644
+--- a/device.mk
++++ b/device.mk
+@@ -353,6 +353,13 @@ PRODUCT_PACKAGES += \
+     android.hardware.biometrics.fingerprint-service.blanc \
+     Dialer
+ 
++# Native Linux Wayland/XWayland Window Host (managed by Android WMS & SurfaceFlinger)
++PRODUCT_PACKAGES += \
++    BlancLinuxHost
++
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/privapp-permissions-blanc-linux.xml:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/permissions/privapp-permissions-blanc-linux.xml
++
+ # Blanc mainline Linux defaults
+ PRODUCT_PROPERTY_OVERRIDES += \
+     ro.blanc.phone=1 \

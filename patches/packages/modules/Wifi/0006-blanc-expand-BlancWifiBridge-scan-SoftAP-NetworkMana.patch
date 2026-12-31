@@ -1,0 +1,592 @@
+From 8c0dfcec40b14fab9abecc237cf4c694dca35b92 Mon Sep 17 00:00:00 2001
+From: moto-blanc-dev <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 13:33:43 +0800
+Subject: [PATCH 6/6] blanc: expand BlancWifiBridge scan/SoftAP/NetworkManager
+ sync
+
+Change-Id: Iaca9dc1738da0ed4f4047cd5ef3fea7ac19b5650
+---
+ .../android/server/wifi/BlancWifiBridge.java  | 418 +++++++++++++++++-
+ .../android/server/wifi/WifiServiceImpl.java  |   7 +
+ 2 files changed, 415 insertions(+), 10 deletions(-)
+
+diff --git a/service/java/com/android/server/wifi/BlancWifiBridge.java b/service/java/com/android/server/wifi/BlancWifiBridge.java
+index 5222bf9..56b3ada 100644
+--- a/service/java/com/android/server/wifi/BlancWifiBridge.java
++++ b/service/java/com/android/server/wifi/BlancWifiBridge.java
+@@ -58,6 +58,8 @@ import java.io.InputStreamReader;
+ import java.io.OutputStream;
+ import java.net.InetAddress;
+ import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.SecureRandom;
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.HashMap;
+@@ -109,11 +111,30 @@ final class BlancWifiBridge {
+     private int mLinkSpeedMbps = 0;
+     private String mSecurity = "";
+     private String mIpv4 = "";
++    private String mFactoryMacAddress = "";
++    private String mActiveMacAddress = "";
++    private String mActiveMacRandomization = "device";
+ 
+     private final Map<String, Integer> mSsidToNetId = new HashMap<>();
+     private final Map<Integer, String> mNetIdToSsid = new HashMap<>();
++    private final Map<String, SavedNetMeta> mSavedNets = new LinkedHashMap<>();
+     private int mNextNetId = 1;
+ 
++    private static final class SavedNetMeta {
++        final String ssid;
++        String security;
++        int macRandomizationSetting;
++        String randomizedMac;
++
++        SavedNetMeta(String ssid, String security, int macRandomizationSetting,
++                String randomizedMac) {
++            this.ssid = ssid;
++            this.security = security != null ? security : "";
++            this.macRandomizationSetting = macRandomizationSetting;
++            this.randomizedMac = randomizedMac != null ? randomizedMac : "";
++        }
++    }
++
+     private static final String DEFAULT_AP_SSID = "Razr Fold";
+     private static final String DEFAULT_AP_IFACE = "wlp1s0";
+     private static final int[] SOFTAP_2G_CHANNELS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+@@ -488,7 +509,12 @@ final class BlancWifiBridge {
+             }
+             info.setIsPrimary(true);
+             info.setTrusted(true);
+-            info.setMacAddress("02:00:00:00:00:00");
++            String activeMac = isValidNonDefaultMac(mActiveMacAddress)
++                    ? mActiveMacAddress
++                    : (isValidNonDefaultMac(mFactoryMacAddress)
++                            ? mFactoryMacAddress
++                            : WifiInfo.DEFAULT_MAC_ADDRESS);
++            info.setMacAddress(activeMac);
+             if (!TextUtils.isEmpty(mIpv4)) {
+                 try {
+                     InetAddress addr = InetAddresses.parseNumericAddress(mIpv4);
+@@ -500,6 +526,25 @@ final class BlancWifiBridge {
+         }
+     }
+ 
++    @NonNull
++    String[] getFactoryMacAddresses() {
++        ensureInitialState();
++        String mac;
++        synchronized (mLock) {
++            mac = mFactoryMacAddress;
++        }
++        if (!isValidNonDefaultMac(mac)) {
++            refreshStateFromHost(false);
++            synchronized (mLock) {
++                mac = mFactoryMacAddress;
++            }
++        }
++        if (isValidNonDefaultMac(mac)) {
++            return new String[] { mac };
++        }
++        return new String[0];
++    }
++
+     @NonNull
+     List<WifiConfiguration> getConfiguredNetworks() {
+         ensureInitialState();
+@@ -514,6 +559,11 @@ final class BlancWifiBridge {
+                     bySsid.put(ap.ssid, buildConfigLocked(ap.ssid, ap.security, ap.connected));
+                 }
+             }
++            for (SavedNetMeta meta : mSavedNets.values()) {
++                if (!TextUtils.isEmpty(meta.ssid) && !bySsid.containsKey(meta.ssid)) {
++                    bySsid.put(meta.ssid, buildConfigLocked(meta.ssid, meta.security, false));
++                }
++            }
+             return new ArrayList<>(bySsid.values());
+         }
+     }
+@@ -556,16 +606,44 @@ final class BlancWifiBridge {
+         final String ssid;
+         final String password;
+         final String security;
++        final String macRandMode;
++        final String randomizedMac;
+         if (config != null && !TextUtils.isEmpty(config.SSID)) {
+             ssid = stripQuotes(config.SSID);
+-            password = stripQuotes(config.preSharedKey);
++            String rawPw = stripQuotes(config.preSharedKey);
++            password = "********".equals(rawPw) ? "" : rawPw;
+             security = extractSecurityString(config);
++            int randSetting = config.macRandomizationSetting;
++            macRandMode = toHostMacRandomization(randSetting);
+             synchronized (mLock) {
+                 getOrAssignNetIdLocked(ssid);
++                SavedNetMeta meta = getOrCreateSavedMetaLocked(ssid, security);
++                meta.macRandomizationSetting = randSetting;
++                if ("randomized".equals(macRandMode)) {
++                    MacAddress cfgMac = config.getRandomizedMacAddress();
++                    String chosen = (cfgMac != null
++                            && isValidLocallyAdministeredUnicastMac(cfgMac.toString()))
++                            ? cfgMac.toString().toLowerCase(Locale.US)
++                            : getOrCreateRandomizedMacLocked(ssid);
++                    meta.randomizedMac = chosen;
++                    randomizedMac = chosen;
++                } else {
++                    randomizedMac = "";
++                }
+             }
+         } else {
+             synchronized (mLock) {
+                 ssid = mNetIdToSsid.get(netId);
++                SavedNetMeta meta = (ssid != null) ? mSavedNets.get(ssid) : null;
++                if (meta != null) {
++                    macRandMode = toHostMacRandomization(meta.macRandomizationSetting);
++                    randomizedMac = "randomized".equals(macRandMode)
++                            ? getOrCreateRandomizedMacLocked(ssid)
++                            : "";
++                } else {
++                    macRandMode = "";
++                    randomizedMac = "";
++                }
+             }
+             password = "";
+             security = "";
+@@ -588,6 +666,12 @@ final class BlancWifiBridge {
+                 if (!TextUtils.isEmpty(security)) {
+                     req.put("security", security);
+                 }
++                if (!TextUtils.isEmpty(macRandMode)) {
++                    req.put("macRandomization", macRandMode);
++                    if ("randomized".equals(macRandMode) && isValidNonDefaultMac(randomizedMac)) {
++                        req.put("randomizedMac", randomizedMac);
++                    }
++                }
+                 JSONObject resp = rpcCall(req, CONNECT_TIMEOUT_MS);
+                 boolean ok = resp != null && resp.optBoolean("ok", false);
+                 if (ok) {
+@@ -608,15 +692,101 @@ final class BlancWifiBridge {
+     }
+ 
+     void save(@Nullable WifiConfiguration config, @Nullable IActionListener callback) {
+-        if (config != null && !TextUtils.isEmpty(config.SSID)) {
+-            synchronized (mLock) {
+-                getOrAssignNetIdLocked(stripQuotes(config.SSID));
+-            }
+-            notifyActionSuccess(callback);
+-            broadcastConfiguredNetworksChanged();
+-        } else {
++        if (config == null || TextUtils.isEmpty(config.SSID)) {
+             notifyActionFailure(callback, WifiManager.ActionListener.FAILURE_INTERNAL_ERROR);
++            return;
++        }
++        final String ssid = stripQuotes(config.SSID);
++        final int randSetting = config.macRandomizationSetting;
++        final String hostMode = toHostMacRandomization(randSetting);
++        final String targetRandMac;
++        synchronized (mLock) {
++            getOrAssignNetIdLocked(ssid);
++            SavedNetMeta meta = getOrCreateSavedMetaLocked(ssid, extractSecurityString(config));
++            meta.macRandomizationSetting = randSetting;
++            if ("randomized".equals(hostMode)) {
++                MacAddress cfgMac = config.getRandomizedMacAddress();
++                String chosen = (cfgMac != null
++                        && isValidLocallyAdministeredUnicastMac(cfgMac.toString()))
++                        ? cfgMac.toString().toLowerCase(Locale.US)
++                        : getOrCreateRandomizedMacLocked(ssid);
++                meta.randomizedMac = chosen;
++                targetRandMac = chosen;
++            } else {
++                targetRandMac = "";
++            }
+         }
++
++        mExecutor.execute(() -> {
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 39);
++                req.put("cmd", "wifi_set_mac_randomization");
++                req.put("ssid", ssid);
++                req.put("macRandomization", hostMode);
++                if ("randomized".equals(hostMode) && isValidNonDefaultMac(targetRandMac)) {
++                    req.put("randomizedMac", targetRandMac);
++                }
++                JSONObject resp = rpcCall(req, RPC_TIMEOUT_MS);
++                boolean ok = resp != null && resp.optBoolean("ok", false);
++                if (ok) {
++                    String appliedMac = normalizeMac(resp.optString("clonedMacAddress", ""));
++                    if (!appliedMac.isEmpty()) {
++                        synchronized (mLock) {
++                            SavedNetMeta meta = mSavedNets.get(ssid);
++                            if (meta != null) {
++                                meta.randomizedMac = appliedMac;
++                            }
++                        }
++                    }
++                    notifyActionSuccess(callback);
++                } else {
++                    String err = resp != null ? resp.optString("error", "") : "";
++                    if ("saved wifi connection not found".equals(err)) {
++                        // Network not yet created in NM; cached setting will be applied on connect()
++                        notifyActionSuccess(callback);
++                    } else {
++                        Log.w(TAG, "wifi_set_mac_randomization failed for ssid=" + ssid
++                                + " resp=" + resp);
++                        notifyActionFailure(callback,
++                                WifiManager.ActionListener.FAILURE_INTERNAL_ERROR);
++                    }
++                }
++                broadcastConfiguredNetworksChanged();
++            } catch (Exception e) {
++                Log.w(TAG, "wifi_set_mac_randomization exception: " + e.getMessage());
++                notifyActionFailure(callback, WifiManager.ActionListener.FAILURE_INTERNAL_ERROR);
++            }
++        });
++    }
++
++    void refreshMacRandomization(int netId) {
++        final String ssid;
++        final String newMac;
++        synchronized (mLock) {
++            ssid = mNetIdToSsid.get(netId);
++            if (TextUtils.isEmpty(ssid)) return;
++            SavedNetMeta meta = mSavedNets.get(ssid);
++            if (meta == null || meta.macRandomizationSetting == WifiConfiguration.RANDOMIZATION_NONE) {
++                return;
++            }
++            newMac = generateFreshRandomMac();
++            meta.randomizedMac = newMac;
++        }
++        mExecutor.execute(() -> {
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 40);
++                req.put("cmd", "wifi_set_mac_randomization");
++                req.put("ssid", ssid);
++                req.put("macRandomization", "randomized");
++                req.put("randomizedMac", newMac);
++                rpcCall(req, RPC_TIMEOUT_MS);
++                broadcastConfiguredNetworksChanged();
++            } catch (Exception e) {
++                Log.w(TAG, "refreshMacRandomization failed: " + e.getMessage());
++            }
++        });
+     }
+ 
+     boolean disconnect() {
+@@ -652,6 +822,9 @@ final class BlancWifiBridge {
+                 JSONObject resp = rpcCall(req, RPC_TIMEOUT_MS);
+                 boolean ok = resp != null && resp.optBoolean("ok", false);
+                 if (ok) {
++                    synchronized (mLock) {
++                        mSavedNets.remove(ssid);
++                    }
+                     notifyActionSuccess(callback);
+                     refreshStateFromHost(true);
+                     refreshApListFromHost(false);
+@@ -1007,6 +1180,8 @@ final class BlancWifiBridge {
+             boolean oldConnected = mConnected;
+             String oldSsid = mSsid;
+             int oldRssi = mRssiDbm;
++            String oldActiveMac = mActiveMacAddress;
++            String oldMacRand = mActiveMacRandomization;
+ 
+             mEnabled = obj.optBoolean("enabled", mEnabled);
+             mConnected = mEnabled && obj.optBoolean("connected", false);
+@@ -1028,8 +1203,38 @@ final class BlancWifiBridge {
+                 ip = obj.optString("ip", "");
+             }
+             mIpv4 = ip;
++
++            String factoryMac = normalizeMac(obj.optString("factoryMac", ""));
++            if (!factoryMac.isEmpty()) {
++                mFactoryMacAddress = factoryMac;
++            }
++            String activeMac = normalizeMac(obj.optString("macAddress", ""));
++            if (mConnected) {
++                if (!activeMac.isEmpty()) {
++                    mActiveMacAddress = activeMac;
++                }
++            } else {
++                mActiveMacAddress = activeMac;
++            }
++            String macRand = obj.optString("macRandomization", "");
++            if (!TextUtils.isEmpty(macRand)) {
++                mActiveMacRandomization = macRand;
++            }
++            String clonedMac = normalizeMac(obj.optString("clonedMacAddress", ""));
++
+             if (mConnected && !TextUtils.isEmpty(mSsid)) {
+                 getOrAssignNetIdLocked(mSsid);
++                SavedNetMeta meta = getOrCreateSavedMetaLocked(mSsid, mSecurity);
++                if (!TextUtils.isEmpty(macRand)) {
++                    meta.macRandomizationSetting = parseHostMacRandomization(macRand);
++                }
++                if (!clonedMac.isEmpty() && !clonedMac.equalsIgnoreCase(mFactoryMacAddress)) {
++                    meta.randomizedMac = clonedMac;
++                } else if (meta.macRandomizationSetting != WifiConfiguration.RANDOMIZATION_NONE
++                        && !activeMac.isEmpty()
++                        && !activeMac.equalsIgnoreCase(mFactoryMacAddress)) {
++                    meta.randomizedMac = activeMac;
++                }
+             }
+ 
+             boolean firstInit = !mHasState;
+@@ -1039,9 +1244,11 @@ final class BlancWifiBridge {
+                     : WifiManager.WIFI_STATE_DISABLED;
+             newState = mEnabled ? WifiManager.WIFI_STATE_ENABLED
+                     : WifiManager.WIFI_STATE_DISABLED;
++            boolean macChanged = !oldActiveMac.equals(mActiveMacAddress)
++                    || !oldMacRand.equals(mActiveMacRandomization);
+             enabledChanged = firstInit || needInitialBroadcast || (oldEnabled != mEnabled);
+             connChanged = firstInit || needInitialBroadcast
+-                    || (oldConnected != mConnected) || !oldSsid.equals(mSsid);
++                    || (oldConnected != mConnected) || !oldSsid.equals(mSsid) || macChanged;
+             rssiChanged = Math.abs(oldRssi - mRssiDbm) >= 3;
+             newRssi = mRssiDbm;
+             nowEnabled = mEnabled;
+@@ -1081,6 +1288,7 @@ final class BlancWifiBridge {
+             }
+             JSONArray aps = resp.optJSONArray("aps");
+             List<ApEntry> parsed = new ArrayList<>();
++            Map<String, SavedNetMeta> apSavedHints = new LinkedHashMap<>();
+             if (aps != null) {
+                 for (int i = 0; i < aps.length(); i++) {
+                     JSONObject ap = aps.optJSONObject(i);
+@@ -1095,11 +1303,55 @@ final class BlancWifiBridge {
+                     boolean conn = ap.optBoolean("connected", false);
+                     boolean saved = ap.optBoolean("saved", false);
+                     parsed.add(new ApEntry(ssid, bssid, strength, rssi, freq, sec, conn, saved));
++                    if (saved) {
++                        String mr = ap.optString("macRandomization", "");
++                        String cm = normalizeMac(ap.optString("clonedMacAddress", ""));
++                        apSavedHints.put(ssid, new SavedNetMeta(
++                                ssid, sec, parseHostMacRandomization(mr), cm));
++                    }
+                 }
+             }
++            JSONArray savedArr = resp.optJSONArray("savedNetworks");
+             synchronized (mLock) {
+                 mCachedAps.clear();
+                 mCachedAps.addAll(parsed);
++                if (savedArr != null) {
++                    Map<String, SavedNetMeta> nextSaved = new LinkedHashMap<>();
++                    for (int i = 0; i < savedArr.length(); i++) {
++                        JSONObject sn = savedArr.optJSONObject(i);
++                        if (sn == null) continue;
++                        String ssid = sn.optString("ssid", "");
++                        if (TextUtils.isEmpty(ssid)) continue;
++                        String sec = sn.optString("security", "");
++                        int setting = parseHostMacRandomization(sn.optString("macRandomization", ""));
++                        String cm = normalizeMac(sn.optString("clonedMacAddress", ""));
++                        SavedNetMeta prev = mSavedNets.get(ssid);
++                        if (cm.isEmpty() && prev != null && isValidNonDefaultMac(prev.randomizedMac)) {
++                            cm = prev.randomizedMac;
++                        }
++                        if (TextUtils.isEmpty(sec) && prev != null) {
++                            sec = prev.security;
++                        }
++                        nextSaved.put(ssid, new SavedNetMeta(ssid, sec, setting, cm));
++                        getOrAssignNetIdLocked(ssid);
++                    }
++                    if (mConnected && !TextUtils.isEmpty(mSsid) && !nextSaved.containsKey(mSsid)) {
++                        SavedNetMeta cur = mSavedNets.get(mSsid);
++                        if (cur != null) {
++                            nextSaved.put(mSsid, cur);
++                        }
++                    }
++                    mSavedNets.clear();
++                    mSavedNets.putAll(nextSaved);
++                } else {
++                    for (SavedNetMeta hint : apSavedHints.values()) {
++                        SavedNetMeta existing = getOrCreateSavedMetaLocked(hint.ssid, hint.security);
++                        existing.macRandomizationSetting = hint.macRandomizationSetting;
++                        if (!hint.randomizedMac.isEmpty()) {
++                            existing.randomizedMac = hint.randomizedMac;
++                        }
++                    }
++                }
+                 for (ApEntry ap : parsed) {
+                     if (ap.saved || ap.connected) {
+                         getOrAssignNetIdLocked(ap.ssid);
+@@ -1171,9 +1423,155 @@ final class BlancWifiBridge {
+                 || secType == WifiConfiguration.SECURITY_TYPE_SAE) {
+             cfg.preSharedKey = "\"********\"";
+         }
++        SavedNetMeta meta = mSavedNets.get(ssid);
++        int randSetting;
++        if (meta != null) {
++            randSetting = meta.macRandomizationSetting;
++        } else if (connected && ssid.equals(mSsid)) {
++            randSetting = parseHostMacRandomization(mActiveMacRandomization);
++        } else {
++            randSetting = WifiConfiguration.RANDOMIZATION_NONE;
++        }
++        cfg.macRandomizationSetting = randSetting;
++        String randMac = (meta != null && isValidNonDefaultMac(meta.randomizedMac))
++                ? meta.randomizedMac
++                : getOrCreateRandomizedMacLocked(ssid);
++        if (connected && ssid.equals(mSsid)
++                && randSetting != WifiConfiguration.RANDOMIZATION_NONE
++                && isValidNonDefaultMac(mActiveMacAddress)
++                && !mActiveMacAddress.equalsIgnoreCase(mFactoryMacAddress)) {
++            randMac = mActiveMacAddress;
++        }
++        try {
++            cfg.setRandomizedMacAddress(MacAddress.fromString(randMac));
++        } catch (IllegalArgumentException ignored) {
++        }
+         return cfg;
+     }
+ 
++    private SavedNetMeta getOrCreateSavedMetaLocked(@NonNull String ssid,
++            @Nullable String security) {
++        getOrAssignNetIdLocked(ssid);
++        SavedNetMeta meta = mSavedNets.get(ssid);
++        if (meta == null) {
++            meta = new SavedNetMeta(ssid, security, WifiConfiguration.RANDOMIZATION_NONE, "");
++            mSavedNets.put(ssid, meta);
++        } else if (!TextUtils.isEmpty(security)) {
++            meta.security = security;
++        }
++        return meta;
++    }
++
++    private String getOrCreateRandomizedMacLocked(@NonNull String ssid) {
++        SavedNetMeta meta = mSavedNets.get(ssid);
++        if (meta != null && isValidNonDefaultMac(meta.randomizedMac)) {
++            return meta.randomizedMac;
++        }
++        String generated = computeDeterministicRandomMac(mFactoryMacAddress, ssid);
++        if (meta != null) {
++            meta.randomizedMac = generated;
++        }
++        return generated;
++    }
++
++    private static String computeDeterministicRandomMac(@Nullable String seedMac,
++            @NonNull String ssid) {
++        try {
++            MessageDigest md = MessageDigest.getInstance("SHA-256");
++            String input = "blanc-rand-mac:" + (seedMac != null ? seedMac : "") + ":" + ssid;
++            byte[] d = md.digest(input.getBytes(StandardCharsets.UTF_8));
++            int b0 = (d[0] & 0xFE) | 0x02;
++            int b1 = d[1] & 0xFF;
++            int b2 = d[2] & 0xFF;
++            int b3 = d[3] & 0xFF;
++            int b4 = d[4] & 0xFF;
++            int b5 = d[5] & 0xFF;
++            if (b0 == 0x02 && b1 == 0 && b2 == 0 && b3 == 0 && b4 == 0 && b5 == 0) {
++                b5 = 0x01;
++            }
++            return String.format(Locale.US, "%02x:%02x:%02x:%02x:%02x:%02x",
++                    b0, b1, b2, b3, b4, b5);
++        } catch (Exception e) {
++            return generateFreshRandomMac();
++        }
++    }
++
++    private static String generateFreshRandomMac() {
++        byte[] d = new byte[6];
++        new SecureRandom().nextBytes(d);
++        int b0 = (d[0] & 0xFE) | 0x02;
++        int b1 = d[1] & 0xFF;
++        int b2 = d[2] & 0xFF;
++        int b3 = d[3] & 0xFF;
++        int b4 = d[4] & 0xFF;
++        int b5 = d[5] & 0xFF;
++        if (b0 == 0x02 && b1 == 0 && b2 == 0 && b3 == 0 && b4 == 0 && b5 == 0) {
++            b5 = 0x01;
++        }
++        return String.format(Locale.US, "%02x:%02x:%02x:%02x:%02x:%02x",
++                b0, b1, b2, b3, b4, b5);
++    }
++
++    private static boolean isValidNonDefaultMac(@Nullable String mac) {
++        if (mac == null || mac.length() != 17) return false;
++        if (WifiInfo.DEFAULT_MAC_ADDRESS.equalsIgnoreCase(mac)
++                || "00:00:00:00:00:00".equals(mac)
++                || "ff:ff:ff:ff:ff:ff".equalsIgnoreCase(mac)) {
++            return false;
++        }
++        try {
++            MacAddress.fromString(mac);
++            return true;
++        } catch (IllegalArgumentException e) {
++            return false;
++        }
++    }
++
++    private static boolean isValidLocallyAdministeredUnicastMac(@Nullable String mac) {
++        if (!isValidNonDefaultMac(mac)) return false;
++        try {
++            int firstByte = Integer.parseInt(mac.substring(0, 2), 16);
++            return (firstByte & 0x03) == 0x02;
++        } catch (NumberFormatException e) {
++            return false;
++        }
++    }
++
++    @NonNull
++    private static String normalizeMac(@Nullable String mac) {
++        return isValidNonDefaultMac(mac) ? mac.toLowerCase(Locale.US) : "";
++    }
++
++    private static int parseHostMacRandomization(@Nullable String mode) {
++        if (mode == null) return WifiConfiguration.RANDOMIZATION_NONE;
++        switch (mode.toLowerCase(Locale.US)) {
++            case "randomized":
++            case "stable":
++            case "auto":
++            case "persistent":
++                return WifiConfiguration.RANDOMIZATION_AUTO;
++            case "non_persistent":
++            case "random":
++                return WifiConfiguration.RANDOMIZATION_NON_PERSISTENT;
++            case "device":
++            case "permanent":
++            case "none":
++            default:
++                return WifiConfiguration.RANDOMIZATION_NONE;
++        }
++    }
++
++    @NonNull
++    private static String toHostMacRandomization(int setting) {
++        if (setting == WifiConfiguration.RANDOMIZATION_NONE) {
++            return "device";
++        }
++        if (setting == WifiConfiguration.RANDOMIZATION_NON_PERSISTENT) {
++            return "non_persistent";
++        }
++        return "randomized";
++    }
++
+     private int getOrAssignNetIdLocked(String ssid) {
+         Integer existing = mSsidToNetId.get(ssid);
+         if (existing != null) return existing;
+diff --git a/service/java/com/android/server/wifi/WifiServiceImpl.java b/service/java/com/android/server/wifi/WifiServiceImpl.java
+index 122f620..d890625 100644
+--- a/service/java/com/android/server/wifi/WifiServiceImpl.java
++++ b/service/java/com/android/server/wifi/WifiServiceImpl.java
+@@ -7239,6 +7239,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+             throw new SecurityException("App not allowed to get Wi-Fi factory MAC address "
+                     + "(uid = " + uid + ")");
+         }
++        if (mBlancWifiBridge.isActive()) {
++            return mBlancWifiBridge.getFactoryMacAddresses();
++        }
+         // Check the ConfigStore cache first
+         if (mWifiGlobals.isSaveFactoryMacToConfigStoreEnabled()) {
+             String factoryMacAddressStr = mSettingsConfigStore.get(WIFI_STA_FACTORY_MAC_ADDRESS);
+@@ -9952,6 +9955,10 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         if (mVerboseLoggingEnabled) {
+             mLog.info("refreshMacRandomization uid=% netId=%").c(uid).c(netId).flush();
+         }
++        if (mBlancWifiBridge.isActive()) {
++            mBlancWifiBridge.refreshMacRandomization(netId);
++            return;
++        }
+         mWifiThreadRunner.post(() -> mWifiConfigManager.refreshMacRandomization(netId),
+                 TAG + "refreshMacRandomization");
+     }

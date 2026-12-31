@@ -1,0 +1,388 @@
+From 453e05d5a7c95697f602604eba18074f25d833f3 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:06:04 +0800
+Subject: [PATCH 2/3] blanc: fix Wi-Fi NetworkAgent 217ms churn and exclude
+ rmnet* from EthernetTracker
+
+Change-Id: I029c480ca6482c8d5ca9e6569a4c42d0bea5f561
+---
+ .../server/ethernet/BlancNetworkBridge.java   | 122 +++++++++++++-----
+ .../server/ethernet/EthernetNetworkAgent.java |   6 +-
+ .../ethernet/EthernetNetworkFactory.java      |  72 ++++++++---
+ .../server/ethernet/EthernetTracker.java      |   4 +
+ 4 files changed, 148 insertions(+), 56 deletions(-)
+
+diff --git a/service-t/src/com/android/server/ethernet/BlancNetworkBridge.java b/service-t/src/com/android/server/ethernet/BlancNetworkBridge.java
+index 51e502a..0898057 100644
+--- a/service-t/src/com/android/server/ethernet/BlancNetworkBridge.java
++++ b/service-t/src/com/android/server/ethernet/BlancNetworkBridge.java
+@@ -11,11 +11,12 @@
+ package com.android.server.ethernet;
+ 
+ import android.annotation.NonNull;
+-import android.annotation.Nullable;
+ import android.content.Context;
++import android.net.ConnectivityManager;
+ import android.net.EthernetNetworkSpecifier;
+ import android.net.LocalSocket;
+ import android.net.LocalSocketAddress;
++import android.net.Network;
+ import android.net.NetworkCapabilities;
+ import android.net.wifi.SupplicantState;
+ import android.net.wifi.WifiInfo;
+@@ -38,9 +39,10 @@ import java.util.Locale;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ 
+ /**
+- * Mirrors host NetworkManager (Wi-Fi) and ModemManager (5G/LTE Cellular) transport
+- * identity onto Waydroid's container eth0 NetworkCapabilities while preserving
+- * uninterrupted L3 routing through eth0/waydroid0.
++ * Mirrors host NetworkManager (Wi-Fi) onto Waydroid's container eth0 NetworkAgent
++ * while keeping the NetworkOffer static (preventing unregister/recreate storms on
++ * RSSI updates) and stepping aside cleanly when Wi-Fi disconnects and rmnet0
++ * cellular data is active.
+  */
+ final class BlancNetworkBridge {
+     private static final String TAG = "BlancNetworkBridge";
+@@ -68,7 +70,6 @@ final class BlancNetworkBridge {
+     private int mWifiSignal = 0;
+ 
+     private boolean mModemDataConnected = false;
+-    private boolean mModemRoaming = false;
+ 
+     BlancNetworkBridge(@NonNull Context context, @NonNull Handler handler,
+             @NonNull Listener listener) {
+@@ -96,12 +97,73 @@ final class BlancNetworkBridge {
+ 
+     void schedulePostProvisionRefresh() {
+         if (!mActive) return;
+-        mHandler.postDelayed(mListener::onHostNetworkChanged, 3000L);
+-        mHandler.postDelayed(mListener::onHostNetworkChanged, 8000L);
++        // One-shot refreshes after boot so WifiManager's full isPrimary=true + networkKey
++        // WifiInfo attaches to the live NetworkAgent in-place without touching NetworkOffer.
++        mHandler.postDelayed(mListener::onHostNetworkChanged, 2500L);
++        mHandler.postDelayed(mListener::onHostNetworkChanged, 6000L);
+     }
+ 
++    /**
++     * When host Wi-Fi is disconnected AND Android already has an active cellular
++     * (rmnet0) network, pause eth0 so ConnectivityService promotes cellular to default.
++     */
++    boolean shouldPauseEth0() {
++        if (!mActive) return false;
++        ensureSnapshot();
++        final boolean wifiConnected;
++        final boolean modemDataConnected;
++        synchronized (mLock) {
++            wifiConnected = mWifiConnected && !TextUtils.isEmpty(mWifiSsid);
++            modemDataConnected = mModemDataConnected;
++        }
++        if (wifiConnected || !modemDataConnected) {
++            return false;
++        }
++        return hasActiveCellularNetwork();
++    }
++
++    private boolean hasActiveCellularNetwork() {
++        try {
++            ConnectivityManager cm = mContext.getSystemService(ConnectivityManager.class);
++            if (cm == null) return false;
++            for (Network n : cm.getAllNetworks()) {
++                NetworkCapabilities nc = cm.getNetworkCapabilities(n);
++                if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
++                        && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
++                    return true;
++                }
++            }
++        } catch (Exception ignored) {
++        }
++        return false;
++    }
++
++    /**
++     * Builds STATIC capabilities for NetworkOffer registration (never contains
++     * dynamic TransportInfo or SignalStrength so offer stays stable across RSSI ticks).
++     */
+     @NonNull
+-    NetworkCapabilities buildCapabilitiesFor(@NonNull String ifaceName,
++    NetworkCapabilities buildOfferCapabilitiesFor(@NonNull String ifaceName,
++            @NonNull NetworkCapabilities baseCaps) {
++        if (!mActive || !"eth0".equals(ifaceName)) {
++            return new NetworkCapabilities.Builder(baseCaps)
++                    .setNetworkSpecifier(new EthernetNetworkSpecifier(ifaceName))
++                    .build();
++        }
++        ensureSnapshot();
++        final boolean wifiConnected;
++        synchronized (mLock) {
++            wifiConnected = mWifiConnected && !TextUtils.isEmpty(mWifiSsid);
++        }
++        return buildBaseBuilder(ifaceName, wifiConnected).build();
++    }
++
++    /**
++     * Builds LIVE capabilities for the registered NetworkAgent (includes current
++     * primary WifiInfo with wifiNetworkKey and RSSI when Wi-Fi is connected).
++     */
++    @NonNull
++    NetworkCapabilities buildAgentCapabilitiesFor(@NonNull String ifaceName,
+             @NonNull NetworkCapabilities baseCaps) {
+         if (!mActive || !"eth0".equals(ifaceName)) {
+             return new NetworkCapabilities.Builder(baseCaps)
+@@ -116,18 +178,26 @@ final class BlancNetworkBridge {
+         final String wifiBssid;
+         final int wifiRssi;
+         final int wifiSignal;
+-        final boolean modemDataConnected;
+-        final boolean modemRoaming;
+         synchronized (mLock) {
+             wifiConnected = mWifiConnected && !TextUtils.isEmpty(mWifiSsid);
+             wifiSsid = mWifiSsid;
+             wifiBssid = mWifiBssid;
+             wifiRssi = mWifiRssi;
+             wifiSignal = mWifiSignal;
+-            modemDataConnected = mModemDataConnected;
+-            modemRoaming = mModemRoaming;
+         }
+ 
++        NetworkCapabilities.Builder b = buildBaseBuilder(ifaceName, wifiConnected);
++        if (wifiConnected) {
++            WifiInfo info = resolveWifiInfo(wifiSsid, wifiBssid, wifiRssi, wifiSignal);
++            b.setSignalStrength(info.getRssi())
++                    .setTransportInfo(info);
++        }
++        return b.build();
++    }
++
++    @NonNull
++    private static NetworkCapabilities.Builder buildBaseBuilder(@NonNull String ifaceName,
++            boolean wifiConnected) {
+         NetworkCapabilities.Builder b = NetworkCapabilities.Builder.withoutDefaultCapabilities()
+                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+@@ -137,35 +207,21 @@ final class BlancNetworkBridge {
+                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)
+                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VCN_MANAGED)
+                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+                 .setLinkUpstreamBandwidthKbps(100_000)
+                 .setLinkDownstreamBandwidthKbps(100_000);
+-
+         if (wifiConnected) {
+-            WifiInfo info = resolveWifiInfo(wifiSsid, wifiBssid, wifiRssi, wifiSignal);
+-            b.addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+-                    .setSignalStrength(info.getRssi())
+-                    .setTransportInfo(info);
+-        } else if (modemDataConnected) {
+-            b.addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR);
+-            if (!modemRoaming) {
+-                b.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING);
+-            }
++            b.addTransportType(NetworkCapabilities.TRANSPORT_WIFI);
+         } else {
+             b.addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+                     .setNetworkSpecifier(new EthernetNetworkSpecifier(ifaceName));
+         }
+-
+-        return b.build();
++        return b;
+     }
+ 
+     @NonNull
+     private WifiInfo resolveWifiInfo(String ssid, String bssid, int rssiDbm, int signalPct) {
+-        // Prefer WifiServiceImpl's full primary WifiInfo (includes isPrimary=true and exact
+-        // networkId matching WifiPickerTracker's configured network cache).
+         try {
+             WifiManager wm = mContext.getSystemService(WifiManager.class);
+             if (wm != null) {
+@@ -263,12 +319,8 @@ final class BlancNetworkBridge {
+     private boolean applyModemJson(@NonNull JSONObject obj) {
+         synchronized (mLock) {
+             boolean dataConn = obj.optBoolean("dataConnected", false);
+-            boolean roaming = obj.optBoolean("roaming", false);
+-            boolean changed = !mHasSnapshot
+-                    || (mModemDataConnected != dataConn)
+-                    || (mModemRoaming != roaming);
++            boolean changed = !mHasSnapshot || (mModemDataConnected != dataConn);
+             mModemDataConnected = dataConn;
+-            mModemRoaming = roaming;
+             mHasSnapshot = true;
+             return changed;
+         }
+diff --git a/service-t/src/com/android/server/ethernet/EthernetNetworkAgent.java b/service-t/src/com/android/server/ethernet/EthernetNetworkAgent.java
+index ec42777..6242b1c 100644
+--- a/service-t/src/com/android/server/ethernet/EthernetNetworkAgent.java
++++ b/service-t/src/com/android/server/ethernet/EthernetNetworkAgent.java
+@@ -45,7 +45,11 @@ public class EthernetNetworkAgent extends NetworkAgent {
+             @NonNull NetworkAgentConfig config,
+             @Nullable NetworkProvider provider,
+             @NonNull Callbacks cb) {
+-        super(context, looper, TAG, nc, lp, new NetworkScore.Builder().build(), config, provider);
++        super(context, looper, TAG, nc, lp,
++                nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
++                        ? new NetworkScore.Builder().setTransportPrimary(true).build()
++                        : new NetworkScore.Builder().build(),
++                config, provider);
+         mCallbacks = cb;
+     }
+ 
+diff --git a/service-t/src/com/android/server/ethernet/EthernetNetworkFactory.java b/service-t/src/com/android/server/ethernet/EthernetNetworkFactory.java
+index 1ceaa02..c291a4a 100644
+--- a/service-t/src/com/android/server/ethernet/EthernetNetworkFactory.java
++++ b/service-t/src/com/android/server/ethernet/EthernetNetworkFactory.java
+@@ -138,9 +138,12 @@ public class EthernetNetworkFactory {
+     private void refreshBlancCapabilities() {
+         final NetworkInterfaceState iface = mTrackingInterfaces.get("eth0");
+         if (iface == null || !mBlancNetworkBridge.isActive()) return;
+-        final NetworkCapabilities updated =
+-                mBlancNetworkBridge.buildCapabilitiesFor("eth0", iface.mCapabilities);
+-        iface.updateBlancCapabilities(updated);
++        final boolean shouldPause = mBlancNetworkBridge.shouldPauseEth0();
++        final NetworkCapabilities offerCaps =
++                mBlancNetworkBridge.buildOfferCapabilitiesFor("eth0", iface.mCapabilities);
++        final NetworkCapabilities agentCaps =
++                mBlancNetworkBridge.buildAgentCapabilitiesFor("eth0", iface.mCapabilities);
++        iface.updateBlancCapabilities(offerCaps, agentCaps, shouldPause);
+     }
+ 
+     /**
+@@ -191,7 +194,9 @@ public class EthernetNetworkFactory {
+             return;
+         }
+ 
+-        final NetworkCapabilities nc = mBlancNetworkBridge.buildCapabilitiesFor(
++        final NetworkCapabilities nc = mBlancNetworkBridge.buildOfferCapabilitiesFor(
++                ifaceName, capabilities);
++        final NetworkCapabilities agentNc = mBlancNetworkBridge.buildAgentCapabilitiesFor(
+                 ifaceName, capabilities);
+ 
+         if (DBG) {
+@@ -199,7 +204,7 @@ public class EthernetNetworkFactory {
+         }
+ 
+         final NetworkInterfaceState iface = new NetworkInterfaceState(
+-                port, trackingReason, mHandler, mContext, ipConfig, nc, mProvider, mDeps,
++                port, trackingReason, mHandler, mContext, ipConfig, nc, agentNc, mProvider, mDeps,
+                 mBlancNetworkBridge);
+         mTrackingInterfaces.put(ifaceName, iface);
+     }
+@@ -332,6 +337,8 @@ public class EthernetNetworkFactory {
+ 
+         private volatile @Nullable IpClientManager mIpClient;
+         private NetworkCapabilities mCapabilities;
++        private @Nullable NetworkCapabilities mAgentCapabilities;
++        private boolean mBlancPaused = false;
+         private @Nullable EthernetIpClientCallback mIpClientCallback;
+         private @Nullable EthernetNetworkAgent mNetworkAgent;
+         private @Nullable EthernetNetworkAgent.Callbacks mNetworkAgentCallback;
+@@ -547,12 +554,15 @@ public class EthernetNetworkFactory {
+ 
+         NetworkInterfaceState(EthernetPort port, EnumSet<TrackingReason> trackingReason,
+                 Handler handler, Context context, IpConfiguration ipConfig,
+-                NetworkCapabilities capabilities, NetworkProvider networkProvider,
+-                Dependencies deps, BlancNetworkBridge blancNetworkBridge) {
++                NetworkCapabilities capabilities, @Nullable NetworkCapabilities agentCapabilities,
++                NetworkProvider networkProvider, Dependencies deps,
++                BlancNetworkBridge blancNetworkBridge) {
+             mPort = port;
+             mTrackingReason = trackingReason;
+             mIpConfig = Objects.requireNonNull(ipConfig);
+             mCapabilities = Objects.requireNonNull(capabilities);
++            mAgentCapabilities = agentCapabilities != null
++                    ? new NetworkCapabilities(agentCapabilities) : null;
+             mLegacyType = getLegacyType(mCapabilities);
+             mHandler = handler;
+             mContext = context;
+@@ -601,18 +611,35 @@ public class EthernetNetworkFactory {
+             }
+         }
+ 
+-        void updateBlancCapabilities(@NonNull final NetworkCapabilities newCaps) {
+-            if (Objects.equals(mCapabilities, newCaps)) return;
+-            final boolean transportChanged =
+-                    !java.util.Arrays.equals(mCapabilities.getTransportTypes(),
+-                            newCaps.getTransportTypes());
+-            if (!transportChanged && mMode == Mode.GLOBAL && mNetworkAgent != null) {
+-                mCapabilities = new NetworkCapabilities(newCaps);
+-                maybeRegisterOrUpdateNetworkOffer();
+-                mNetworkAgent.sendNetworkCapabilitiesImpl(newCaps);
++        void updateBlancCapabilities(@NonNull final NetworkCapabilities offerCaps,
++                @NonNull final NetworkCapabilities agentCaps, boolean shouldPause) {
++            if (shouldPause) {
++                if (!mBlancPaused) {
++                    mBlancPaused = true;
++                    unregisterNetworkOfferAndStop();
++                }
+                 return;
+             }
+-            updateInterface(null, newCaps);
++            if (mBlancPaused) {
++                mBlancPaused = false;
++                mAgentCapabilities = new NetworkCapabilities(agentCaps);
++                setCapabilities(offerCaps);
++                return;
++            }
++
++            final boolean offerChanged = !Objects.equals(mCapabilities, offerCaps);
++            final boolean agentChanged = !Objects.equals(mAgentCapabilities, agentCaps);
++            mAgentCapabilities = new NetworkCapabilities(agentCaps);
++
++            if (!offerChanged) {
++                // Keep NetworkOffer completely untouched across RSSI/SSID/WifiInfo updates so
++                // ConnectivityService never unregisters the offer or tears down the NetworkAgent.
++                if (agentChanged && mMode == Mode.GLOBAL && mNetworkAgent != null) {
++                    mNetworkAgent.sendNetworkCapabilitiesImpl(agentCaps);
++                }
++                return;
++            }
++            updateInterface(null, offerCaps);
+         }
+ 
+         void updateInterface(@Nullable final IpConfiguration ipConfig,
+@@ -706,10 +733,11 @@ public class EthernetNetworkFactory {
+                 // Only configure legacy config options for global mode.
+                 networkAgentConfig = new NetworkAgentConfig.Builder()
+                         .setLegacyType(mLegacyType)
+-                        .setLegacyTypeName(NETWORK_TYPE)
++                        .setLegacyTypeName(mLegacyType == ConnectivityManager.TYPE_WIFI
++                                ? "WIFI" : NETWORK_TYPE)
+                         .setLegacyExtraInfo(mPort.getMacAddress().toString())
+                         .build();
+-                capabilities = mCapabilities;
++                capabilities = (mAgentCapabilities != null) ? mAgentCapabilities : mCapabilities;
+             } else {
+                 networkAgentConfig = new NetworkAgentConfig.Builder().build();
+                 capabilities = LOCAL_NCM_CAPABILITIES;
+@@ -837,7 +865,11 @@ public class EthernetNetworkFactory {
+             if (mNetworkOfferCallback == null) {
+                 mNetworkOfferCallback = new EthernetNetworkOfferCallback();
+             }
+-            mNetworkProvider.registerNetworkOffer(NETWORK_SCORE,
++            final NetworkScore offerScore = mCapabilities.hasTransport(
++                    NetworkCapabilities.TRANSPORT_WIFI)
++                    ? new NetworkScore.Builder().setTransportPrimary(true).build()
++                    : NETWORK_SCORE;
++            mNetworkProvider.registerNetworkOffer(offerScore,
+                     new NetworkCapabilities(mCapabilities), cmd -> mHandler.post(cmd),
+                     mNetworkOfferCallback);
+         }
+diff --git a/service-t/src/com/android/server/ethernet/EthernetTracker.java b/service-t/src/com/android/server/ethernet/EthernetTracker.java
+index 5ba2096..2b1c639 100644
+--- a/service-t/src/com/android/server/ethernet/EthernetTracker.java
++++ b/service-t/src/com/android/server/ethernet/EthernetTracker.java
+@@ -882,6 +882,10 @@ public class EthernetTracker {
+      */
+     private EnumSet<TrackingReason> inferTrackingReason(String iface) {
+         final EnumSet<TrackingReason> reasons = EnumSet.noneOf(TrackingReason.class);
++        if (iface != null && iface.startsWith("rmnet")) {
++            // Reserved for cellular RadioData HAL (BlancRadioData) on Razr Fold.
++            return reasons;
++        }
+         if (mIfaceMatch.matcher(iface).matches()) {
+             reasons.add(TrackingReason.REGEX);
+         }

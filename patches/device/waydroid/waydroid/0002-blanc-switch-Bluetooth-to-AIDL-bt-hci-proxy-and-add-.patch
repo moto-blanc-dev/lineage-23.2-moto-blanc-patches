@@ -1,0 +1,51 @@
+From db3aa5dab9dafde183812b010f995f19799b9c80 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 15:18:58 +0800
+Subject: [PATCH 02/17] blanc: switch Bluetooth to AIDL bt-hci proxy and add
+ AIDL Radio HAL
+
+---
+ device.mk    | 8 ++++++--
+ manifest.xml | 9 ---------
+ 2 files changed, 6 insertions(+), 11 deletions(-)
+
+diff --git a/device.mk b/device.mk
+index c955d6a..589ed38 100644
+--- a/device.mk
++++ b/device.mk
+@@ -68,9 +68,13 @@ PRODUCT_COPY_FILES += \
+     frameworks/av/services/audiopolicy/config/r_submix_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/r_submix_audio_policy_configuration.xml \
+     frameworks/av/services/audiopolicy/config/usb_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/usb_audio_policy_configuration.xml
+ 
+-# Bluetooth HAL
++# Bluetooth HAL (real Qualcomm BT 6.0 hci0 proxy via /run/robot-bridge/bt-hci.sock)
+ PRODUCT_PACKAGES += \
+-    android.hardware.bluetooth@1.1-service.sim
++    android.hardware.bluetooth-service.blanc
++
++# Radio / Cellular Telephony AIDL HAL (bridged to host modemmanager-blanc via hal.sock)
++PRODUCT_PACKAGES += \
++    android.hardware.radio-service.blanc
+ 
+ # Camera
+ USE_CAMERA_V4L2_HAL := true
+diff --git a/manifest.xml b/manifest.xml
+index 1ff948b..8c2675c 100644
+--- a/manifest.xml
++++ b/manifest.xml
+@@ -44,15 +44,6 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+             <instance>default</instance>
+         </interface>
+     </hal>
+-    <hal format="hidl">
+-        <name>android.hardware.bluetooth</name>
+-        <transport>hwbinder</transport>
+-        <version>1.1</version>
+-        <interface>
+-            <name>IBluetoothHci</name>
+-            <instance>default</instance>
+-        </interface>
+-    </hal>
+     <hal format="aidl">
+         <name>android.hardware.camera.provider</name>
+         <version>1</version>

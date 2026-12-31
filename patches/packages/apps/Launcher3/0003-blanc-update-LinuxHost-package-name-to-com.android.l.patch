@@ -1,0 +1,51 @@
+From 083ed9ddfa3f89fd31e04153fae497e7f01228eb Mon Sep 17 00:00:00 2001
+From: moto-blanc-dev <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 13:33:43 +0800
+Subject: [PATCH 3/3] blanc: update LinuxHost package name to
+ com.android.linuxhost
+
+Change-Id: Id82cac048e2185ee993970e3c2c4ec1b4928b3a5
+---
+ quickstep/src/com/android/quickstep/TaskIconCache.kt      | 2 +-
+ quickstep/src/com/android/quickstep/TaskUtils.java        | 2 +-
+ quickstep/src/com/android/quickstep/util/IconLabelUtil.kt | 2 +-
+ 3 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/quickstep/src/com/android/quickstep/TaskIconCache.kt b/quickstep/src/com/android/quickstep/TaskIconCache.kt
+index ad7429b..e99b7cf 100644
+--- a/quickstep/src/com/android/quickstep/TaskIconCache.kt
++++ b/quickstep/src/com/android/quickstep/TaskIconCache.kt
+@@ -476,6 +476,6 @@ class TaskIconCache(
+     }
+ 
+     companion object {
+-        private const val LINUX_HOST_PACKAGE = "org.blanc.linuxhost"
++        private const val LINUX_HOST_PACKAGE = "com.android.linuxhost"
+     }
+ }
+diff --git a/quickstep/src/com/android/quickstep/TaskUtils.java b/quickstep/src/com/android/quickstep/TaskUtils.java
+index 960fc78..152757d 100644
+--- a/quickstep/src/com/android/quickstep/TaskUtils.java
++++ b/quickstep/src/com/android/quickstep/TaskUtils.java
+@@ -53,7 +53,7 @@ public final class TaskUtils {
+      */
+     public static CharSequence getTitle(Context context, Task task) {
+         if (task != null && task.taskDescription != null
+-                && "org.blanc.linuxhost".equals(task.key.getPackageName())) {
++                && "com.android.linuxhost".equals(task.key.getPackageName())) {
+             CharSequence customLabel = task.taskDescription.getLabel();
+             if (customLabel != null && customLabel.length() > 0) {
+                 UserHandle user = UserHandle.of(task.key.userId);
+diff --git a/quickstep/src/com/android/quickstep/util/IconLabelUtil.kt b/quickstep/src/com/android/quickstep/util/IconLabelUtil.kt
+index 829baa7..f952776 100644
+--- a/quickstep/src/com/android/quickstep/util/IconLabelUtil.kt
++++ b/quickstep/src/com/android/quickstep/util/IconLabelUtil.kt
+@@ -33,7 +33,7 @@ object IconLabelUtil {
+     ): String {
+         val packageManager = context.packageManager
+         var taskLabel = taskDescription?.let { Utilities.trim(it.label) }
+-        if ("org.blanc.linuxhost" == info.packageName && !taskLabel.isNullOrEmpty()) {
++        if ("com.android.linuxhost" == info.packageName && !taskLabel.isNullOrEmpty()) {
+             return if (userId != UserHandle.myUserId()) {
+                 packageManager
+                     .getUserBadgedLabel(taskLabel, UserHandle.of(userId))

@@ -1,0 +1,474 @@
+From 12de32a7ca2c1105bc0b08014fe1171c00c99931 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 15:18:58 +0800
+Subject: [PATCH 1/3] blanc: mirror host Wi-Fi/Cellular transport and WifiInfo
+ onto eth0 NetworkCapabilities
+
+Change-Id: I3eeae40ee92fa1f50ba7dfc09e934ad511a02550
+---
+ .../server/ethernet/BlancNetworkBridge.java   | 324 ++++++++++++++++++
+ .../server/ethernet/EthernetNetworkAgent.java |   4 +
+ .../ethernet/EthernetNetworkFactory.java      |  42 ++-
+ 3 files changed, 365 insertions(+), 5 deletions(-)
+ create mode 100644 service-t/src/com/android/server/ethernet/BlancNetworkBridge.java
+
+diff --git a/service-t/src/com/android/server/ethernet/BlancNetworkBridge.java b/service-t/src/com/android/server/ethernet/BlancNetworkBridge.java
+new file mode 100644
+index 0000000..51e502a
+--- /dev/null
++++ b/service-t/src/com/android/server/ethernet/BlancNetworkBridge.java
+@@ -0,0 +1,324 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++package com.android.server.ethernet;
++
++import android.annotation.NonNull;
++import android.annotation.Nullable;
++import android.content.Context;
++import android.net.EthernetNetworkSpecifier;
++import android.net.LocalSocket;
++import android.net.LocalSocketAddress;
++import android.net.NetworkCapabilities;
++import android.net.wifi.SupplicantState;
++import android.net.wifi.WifiInfo;
++import android.net.wifi.WifiManager;
++import android.os.Handler;
++import android.os.SystemClock;
++import android.text.TextUtils;
++import android.util.Log;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.Locale;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++/**
++ * Mirrors host NetworkManager (Wi-Fi) and ModemManager (5G/LTE Cellular) transport
++ * identity onto Waydroid's container eth0 NetworkCapabilities while preserving
++ * uninterrupted L3 routing through eth0/waydroid0.
++ */
++final class BlancNetworkBridge {
++    private static final String TAG = "BlancNetworkBridge";
++    private static final String BRIDGE_DIR = "/run/robot-bridge";
++    private static final String HAL_SOCK = "/run/robot-bridge/hal.sock";
++    private static final int RPC_TIMEOUT_MS = 2000;
++
++    interface Listener {
++        void onHostNetworkChanged();
++    }
++
++    private final Context mContext;
++    private final Handler mHandler;
++    private final Listener mListener;
++    private final boolean mActive;
++    private final AtomicBoolean mStarted = new AtomicBoolean(false);
++
++    private final Object mLock = new Object();
++    private boolean mHasSnapshot = false;
++    private boolean mWifiEnabled = false;
++    private boolean mWifiConnected = false;
++    private String mWifiSsid = "";
++    private String mWifiBssid = "";
++    private int mWifiRssi = WifiInfo.INVALID_RSSI;
++    private int mWifiSignal = 0;
++
++    private boolean mModemDataConnected = false;
++    private boolean mModemRoaming = false;
++
++    BlancNetworkBridge(@NonNull Context context, @NonNull Handler handler,
++            @NonNull Listener listener) {
++        mContext = context;
++        mHandler = handler;
++        mListener = listener;
++        mActive = new File(BRIDGE_DIR).isDirectory();
++        if (mActive) {
++            Log.i(TAG, "Blanc host network transport bridge enabled");
++        }
++    }
++
++    boolean isActive() {
++        return mActive;
++    }
++
++    void start() {
++        if (!mActive || !mStarted.compareAndSet(false, true)) {
++            return;
++        }
++        Thread t = new Thread(this::subscriberLoop, "BlancNetworkBridge-Sub");
++        t.setDaemon(true);
++        t.start();
++    }
++
++    void schedulePostProvisionRefresh() {
++        if (!mActive) return;
++        mHandler.postDelayed(mListener::onHostNetworkChanged, 3000L);
++        mHandler.postDelayed(mListener::onHostNetworkChanged, 8000L);
++    }
++
++    @NonNull
++    NetworkCapabilities buildCapabilitiesFor(@NonNull String ifaceName,
++            @NonNull NetworkCapabilities baseCaps) {
++        if (!mActive || !"eth0".equals(ifaceName)) {
++            return new NetworkCapabilities.Builder(baseCaps)
++                    .setNetworkSpecifier(new EthernetNetworkSpecifier(ifaceName))
++                    .build();
++        }
++
++        ensureSnapshot();
++
++        final boolean wifiConnected;
++        final String wifiSsid;
++        final String wifiBssid;
++        final int wifiRssi;
++        final int wifiSignal;
++        final boolean modemDataConnected;
++        final boolean modemRoaming;
++        synchronized (mLock) {
++            wifiConnected = mWifiConnected && !TextUtils.isEmpty(mWifiSsid);
++            wifiSsid = mWifiSsid;
++            wifiBssid = mWifiBssid;
++            wifiRssi = mWifiRssi;
++            wifiSignal = mWifiSignal;
++            modemDataConnected = mModemDataConnected;
++            modemRoaming = mModemRoaming;
++        }
++
++        NetworkCapabilities.Builder b = NetworkCapabilities.Builder.withoutDefaultCapabilities()
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VCN_MANAGED)
++                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED)
++                .setLinkUpstreamBandwidthKbps(100_000)
++                .setLinkDownstreamBandwidthKbps(100_000);
++
++        if (wifiConnected) {
++            WifiInfo info = resolveWifiInfo(wifiSsid, wifiBssid, wifiRssi, wifiSignal);
++            b.addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
++                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
++                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
++                    .setSignalStrength(info.getRssi())
++                    .setTransportInfo(info);
++        } else if (modemDataConnected) {
++            b.addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR);
++            if (!modemRoaming) {
++                b.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING);
++            }
++        } else {
++            b.addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
++                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
++                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
++                    .setNetworkSpecifier(new EthernetNetworkSpecifier(ifaceName));
++        }
++
++        return b.build();
++    }
++
++    @NonNull
++    private WifiInfo resolveWifiInfo(String ssid, String bssid, int rssiDbm, int signalPct) {
++        // Prefer WifiServiceImpl's full primary WifiInfo (includes isPrimary=true and exact
++        // networkId matching WifiPickerTracker's configured network cache).
++        try {
++            WifiManager wm = mContext.getSystemService(WifiManager.class);
++            if (wm != null) {
++                WifiInfo wmInfo = wm.getConnectionInfo();
++                if (wmInfo != null && wmInfo.getSupplicantState() == SupplicantState.COMPLETED
++                        && wmInfo.getNetworkId() >= 0) {
++                    return wmInfo;
++                }
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "WifiManager.getConnectionInfo fallback: " + e.getMessage());
++        }
++
++        int rssi = (rssiDbm < -10 && rssiDbm >= -127)
++                ? rssiDbm
++                : (-100 + (Math.max(0, Math.min(100, signalPct)) * 50) / 100);
++        String mac = (bssid != null && bssid.length() == 17 && bssid.charAt(2) == ':')
++                ? bssid.toLowerCase(Locale.US)
++                : "02:00:00:00:00:01";
++        return new WifiInfo.Builder()
++                .setSsid(ssid.getBytes(StandardCharsets.UTF_8))
++                .setBssid(mac)
++                .setRssi(rssi)
++                .setNetworkId(1)
++                .build();
++    }
++
++    private void ensureSnapshot() {
++        synchronized (mLock) {
++            if (mHasSnapshot) return;
++        }
++        fetchSnapshot();
++    }
++
++    private void fetchSnapshot() {
++        LocalSocket sock = new LocalSocket();
++        try {
++            sock.connect(new LocalSocketAddress(HAL_SOCK, LocalSocketAddress.Namespace.FILESYSTEM));
++            sock.setSoTimeout(RPC_TIMEOUT_MS);
++            OutputStream os = sock.getOutputStream();
++            os.write("{\"id\":1,\"cmd\":\"network_snapshot\"}\n".getBytes(StandardCharsets.UTF_8));
++            os.flush();
++            BufferedReader reader = new BufferedReader(
++                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
++            String line = reader.readLine();
++            if (line != null && !line.isEmpty()) {
++                JSONObject obj = new JSONObject(line);
++                if (obj.optBoolean("ok", false)) {
++                    JSONObject wifi = obj.optJSONObject("wifi");
++                    JSONObject modem = obj.optJSONObject("modem");
++                    if (wifi != null) applyWifiJson(wifi);
++                    if (modem != null) applyModemJson(modem);
++                    synchronized (mLock) {
++                        mHasSnapshot = true;
++                    }
++                }
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "network_snapshot RPC failed: " + e.getMessage());
++        } finally {
++            try {
++                sock.close();
++            } catch (IOException ignored) {
++            }
++        }
++    }
++
++    private boolean applyWifiJson(@NonNull JSONObject obj) {
++        synchronized (mLock) {
++            boolean enabled = obj.optBoolean("enabled", mWifiEnabled);
++            boolean connected = enabled && obj.optBoolean("connected", false);
++            String ssid = connected ? obj.optString("ssid", "") : "";
++            String bssid = connected ? obj.optString("bssid", "") : "";
++            int signal = obj.optInt("signal", mWifiSignal);
++            int rssi = obj.optInt("rssiDbm", 0);
++            if (rssi >= 0) {
++                rssi = -100 + (Math.max(0, Math.min(100, signal)) * 50) / 100;
++            }
++            boolean changed = !mHasSnapshot
++                    || (mWifiEnabled != enabled)
++                    || (mWifiConnected != connected)
++                    || !mWifiSsid.equals(ssid)
++                    || Math.abs(mWifiRssi - rssi) >= 4;
++            mWifiEnabled = enabled;
++            mWifiConnected = connected;
++            mWifiSsid = ssid;
++            mWifiBssid = bssid;
++            mWifiSignal = signal;
++            mWifiRssi = rssi;
++            mHasSnapshot = true;
++            return changed;
++        }
++    }
++
++    private boolean applyModemJson(@NonNull JSONObject obj) {
++        synchronized (mLock) {
++            boolean dataConn = obj.optBoolean("dataConnected", false);
++            boolean roaming = obj.optBoolean("roaming", false);
++            boolean changed = !mHasSnapshot
++                    || (mModemDataConnected != dataConn)
++                    || (mModemRoaming != roaming);
++            mModemDataConnected = dataConn;
++            mModemRoaming = roaming;
++            mHasSnapshot = true;
++            return changed;
++        }
++    }
++
++    private void subscriberLoop() {
++        fetchSnapshot();
++        mHandler.post(mListener::onHostNetworkChanged);
++
++        while (true) {
++            LocalSocket sock = null;
++            try {
++                sock = new LocalSocket();
++                sock.connect(new LocalSocketAddress(HAL_SOCK, LocalSocketAddress.Namespace.FILESYSTEM));
++                OutputStream os = sock.getOutputStream();
++                os.write("{\"id\":1,\"cmd\":\"subscribe\",\"topics\":[\"network\"]}\n"
++                        .getBytes(StandardCharsets.UTF_8));
++                os.flush();
++
++                BufferedReader reader = new BufferedReader(
++                        new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
++                String line;
++                while ((line = reader.readLine()) != null) {
++                    if (line.isEmpty()) continue;
++                    try {
++                        JSONObject obj = new JSONObject(line);
++                        String ev = obj.optString("event", "");
++                        boolean changed = false;
++                        if ("wifi_changed".equals(ev)) {
++                            changed = applyWifiJson(obj);
++                        } else if ("modem_changed".equals(ev)) {
++                            changed = applyModemJson(obj);
++                        }
++                        if (changed) {
++                            mHandler.post(mListener::onHostNetworkChanged);
++                        }
++                    } catch (JSONException ignored) {
++                    }
++                }
++            } catch (IOException e) {
++                Log.w(TAG, "hal.sock network subscriber disconnected: " + e.getMessage());
++            } finally {
++                if (sock != null) {
++                    try {
++                        sock.close();
++                    } catch (IOException ignored) {
++                    }
++                }
++            }
++            SystemClock.sleep(2000);
++        }
++    }
++}
+diff --git a/service-t/src/com/android/server/ethernet/EthernetNetworkAgent.java b/service-t/src/com/android/server/ethernet/EthernetNetworkAgent.java
+index 57fbce7..ec42777 100644
+--- a/service-t/src/com/android/server/ethernet/EthernetNetworkAgent.java
++++ b/service-t/src/com/android/server/ethernet/EthernetNetworkAgent.java
+@@ -59,6 +59,10 @@ public class EthernetNetworkAgent extends NetworkAgent {
+         sendLinkProperties(lp);
+     }
+ 
++    public void sendNetworkCapabilitiesImpl(NetworkCapabilities nc) {
++        sendNetworkCapabilities(nc);
++    }
++
+     public Callbacks getCallbacks() {
+         return mCallbacks;
+     }
+diff --git a/service-t/src/com/android/server/ethernet/EthernetNetworkFactory.java b/service-t/src/com/android/server/ethernet/EthernetNetworkFactory.java
+index 00c70e1..1ceaa02 100644
+--- a/service-t/src/com/android/server/ethernet/EthernetNetworkFactory.java
++++ b/service-t/src/com/android/server/ethernet/EthernetNetworkFactory.java
+@@ -86,6 +86,7 @@ public class EthernetNetworkFactory {
+     private final Context mContext;
+     private final NetworkProvider mProvider;
+     final Dependencies mDeps;
++    private final BlancNetworkBridge mBlancNetworkBridge;
+ 
+     public static class Dependencies {
+         public void makeIpClient(Context context, String iface, IpClientCallbacks callbacks) {
+@@ -130,6 +131,16 @@ public class EthernetNetworkFactory {
+         mContext = context;
+         mProvider = provider;
+         mDeps = deps;
++        mBlancNetworkBridge = new BlancNetworkBridge(context, handler,
++                this::refreshBlancCapabilities);
++    }
++
++    private void refreshBlancCapabilities() {
++        final NetworkInterfaceState iface = mTrackingInterfaces.get("eth0");
++        if (iface == null || !mBlancNetworkBridge.isActive()) return;
++        final NetworkCapabilities updated =
++                mBlancNetworkBridge.buildCapabilitiesFor("eth0", iface.mCapabilities);
++        iface.updateBlancCapabilities(updated);
+     }
+ 
+     /**
+@@ -137,6 +148,7 @@ public class EthernetNetworkFactory {
+      */
+     public void register() {
+         mContext.getSystemService(ConnectivityManager.class).registerNetworkProvider(mProvider);
++        mBlancNetworkBridge.start();
+     }
+ 
+     /** Returns an unordered(!) list of EthernetPort objects tracked by this factory. */
+@@ -179,16 +191,16 @@ public class EthernetNetworkFactory {
+             return;
+         }
+ 
+-        final NetworkCapabilities nc = new NetworkCapabilities.Builder(capabilities)
+-                .setNetworkSpecifier(new EthernetNetworkSpecifier(ifaceName))
+-                .build();
++        final NetworkCapabilities nc = mBlancNetworkBridge.buildCapabilitiesFor(
++                ifaceName, capabilities);
+ 
+         if (DBG) {
+             Log.d(TAG, "addInterface, iface: " + ifaceName + ", capabilities: " + nc);
+         }
+ 
+         final NetworkInterfaceState iface = new NetworkInterfaceState(
+-                port, trackingReason, mHandler, mContext, ipConfig, nc, mProvider, mDeps);
++                port, trackingReason, mHandler, mContext, ipConfig, nc, mProvider, mDeps,
++                mBlancNetworkBridge);
+         mTrackingInterfaces.put(ifaceName, iface);
+     }
+ 
+@@ -308,6 +320,7 @@ public class EthernetNetworkFactory {
+         private final Context mContext;
+         private final NetworkProvider mNetworkProvider;
+         private final Dependencies mDeps;
++        private final BlancNetworkBridge mBlancNetworkBridge;
+         @Nullable private NetworkProvider.NetworkOfferCallback mNetworkOfferCallback;
+         @Nullable private NetworkProvider.NetworkOfferCallback mLocalNetworkOfferCallback;
+ 
+@@ -535,7 +548,7 @@ public class EthernetNetworkFactory {
+         NetworkInterfaceState(EthernetPort port, EnumSet<TrackingReason> trackingReason,
+                 Handler handler, Context context, IpConfiguration ipConfig,
+                 NetworkCapabilities capabilities, NetworkProvider networkProvider,
+-                Dependencies deps) {
++                Dependencies deps, BlancNetworkBridge blancNetworkBridge) {
+             mPort = port;
+             mTrackingReason = trackingReason;
+             mIpConfig = Objects.requireNonNull(ipConfig);
+@@ -545,6 +558,7 @@ public class EthernetNetworkFactory {
+             mContext = context;
+             mNetworkProvider = networkProvider;
+             mDeps = deps;
++            mBlancNetworkBridge = blancNetworkBridge;
+         }
+ 
+         /** Returns the EthernetPort object */
+@@ -587,6 +601,20 @@ public class EthernetNetworkFactory {
+             }
+         }
+ 
++        void updateBlancCapabilities(@NonNull final NetworkCapabilities newCaps) {
++            if (Objects.equals(mCapabilities, newCaps)) return;
++            final boolean transportChanged =
++                    !java.util.Arrays.equals(mCapabilities.getTransportTypes(),
++                            newCaps.getTransportTypes());
++            if (!transportChanged && mMode == Mode.GLOBAL && mNetworkAgent != null) {
++                mCapabilities = new NetworkCapabilities(newCaps);
++                maybeRegisterOrUpdateNetworkOffer();
++                mNetworkAgent.sendNetworkCapabilitiesImpl(newCaps);
++                return;
++            }
++            updateInterface(null, newCaps);
++        }
++
+         void updateInterface(@Nullable final IpConfiguration ipConfig,
+                 @Nullable final NetworkCapabilities capabilities) {
+             if (DBG) {
+@@ -693,6 +721,10 @@ public class EthernetNetworkFactory {
+                     mNetworkAgentCallback);
+             mNetworkAgent.register();
+             mNetworkAgent.markConnected();
++            if (mMode == Mode.GLOBAL && mBlancNetworkBridge != null
++                    && "eth0".equals(mPort.getInterfaceName())) {
++                mBlancNetworkBridge.schedulePostProvisionRefresh();
++            }
+         }
+ 
+         private void handleOnProvisioningFailure() {

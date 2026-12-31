@@ -1,0 +1,97 @@
+From 8ed460c6e79f1cd223e876d9d39b70b33f4fe4c3 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:06:04 +0800
+Subject: [PATCH 03/17] blanc: add foldable DeviceState config and unfold
+ transition overlays
+
+---
+ configs/device_state_configuration.xml        | 40 +++++++++++++++++++
+ device.mk                                     |  3 +-
+ .../base/core/res/res/values/config.xml       | 15 +++++++
+ 3 files changed, 57 insertions(+), 1 deletion(-)
+ create mode 100644 configs/device_state_configuration.xml
+
+diff --git a/configs/device_state_configuration.xml b/configs/device_state_configuration.xml
+new file mode 100644
+index 0000000..b2b8eee
+--- /dev/null
++++ b/configs/device_state_configuration.xml
+@@ -0,0 +1,40 @@
++<device-state-config>
++    <device-state>
++        <identifier>0</identifier>
++        <name>CLOSED</name>
++        <properties>
++            <property>com.android.server.policy.PROPERTY_POLICY_CANCEL_OVERRIDE_REQUESTS</property>
++            <property>com.android.server.policy.PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_CLOSED</property>
++            <property>com.android.server.policy.PROPERTY_FOLDABLE_DISPLAY_CONFIGURATION_OUTER_PRIMARY</property>
++        </properties>
++        <conditions>
++            <sensor>
++                <type>android.sensor.hinge_angle</type>
++                <name>blanc Hall Hinge</name>
++                <value>
++                    <min-inclusive>0</min-inclusive>
++                    <max-inclusive>30</max-inclusive>
++                </value>
++            </sensor>
++        </conditions>
++    </device-state>
++    <device-state>
++        <identifier>2</identifier>
++        <name>OPENED</name>
++        <properties>
++            <property>com.android.server.policy.PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_OPEN</property>
++            <property>com.android.server.policy.PROPERTY_FOLDABLE_DISPLAY_CONFIGURATION_INNER_PRIMARY</property>
++            <property>com.android.server.policy.PROPERTY_POWER_CONFIGURATION_TRIGGER_WAKE</property>
++        </properties>
++        <conditions>
++            <sensor>
++                <type>android.sensor.hinge_angle</type>
++                <name>blanc Hall Hinge</name>
++                <value>
++                    <min>30</min>
++                    <max-inclusive>180</max-inclusive>
++                </value>
++            </sensor>
++        </conditions>
++    </device-state>
++</device-state-config>
+diff --git a/device.mk b/device.mk
+index 589ed38..97bb34e 100644
+--- a/device.mk
++++ b/device.mk
+@@ -187,7 +187,8 @@ PRODUCT_PACKAGES += \
+     waydroid-preinit
+ 
+ PRODUCT_COPY_FILES += \
+-    $(LOCAL_PATH)/configs/init.waydroid.vendor.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.waydroid.vendor.rc
++    $(LOCAL_PATH)/configs/init.waydroid.vendor.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.waydroid.vendor.rc \
++    $(LOCAL_PATH)/configs/device_state_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/devicestate/device_state_configuration.xml
+ 
+ # Keymaster
+ PRODUCT_PACKAGES += \
+diff --git a/overlay/frameworks/base/core/res/res/values/config.xml b/overlay/frameworks/base/core/res/res/values/config.xml
+index 9f2c366..6870cd9 100644
+--- a/overlay/frameworks/base/core/res/res/values/config.xml
++++ b/overlay/frameworks/base/core/res/res/values/config.xml
+@@ -43,4 +43,19 @@
+          dynamically switched to inner DSI-2 (2080,0,152,116) when unfolded -->
+     <string translatable="false" name="config_mainBuiltInDisplayCutout">@left M 502,0 L 578,0 L 578,116 L 502,116 Z</string>
+     <bool name="config_fillMainBuiltInDisplayCutout">false</bool>
++
++    <!-- Motorola Razr Fold (blanc) foldable device states & unfold transition -->
++    <integer-array name="config_foldedDeviceStates">
++        <item>0</item>
++    </integer-array>
++    <integer-array name="config_openDeviceStates">
++        <item>2</item>
++    </integer-array>
++    <integer-array name="config_deviceStatesOnWhichToWakeUp">
++        <item>2</item>
++    </integer-array>
++    <bool name="config_unfoldTransitionEnabled">true</bool>
++    <bool name="config_unfoldTransitionHingeAngle">false</bool>
++    <bool name="config_windowManagerPauseRotationWhenUnfolding">true</bool>
++    <integer name="config_pauseRotationWhenUnfolding_displaySwitchTimeout">800</integer>
+ </resources>

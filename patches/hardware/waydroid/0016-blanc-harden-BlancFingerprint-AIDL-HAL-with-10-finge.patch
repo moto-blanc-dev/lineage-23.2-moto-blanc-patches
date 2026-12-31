@@ -1,0 +1,1586 @@
+From 216a1c88beb3a1b7ed89a195742a17a0a5f46869 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 03:10:36 +0800
+Subject: [PATCH 16/20] blanc: harden BlancFingerprint AIDL HAL with 10-finger
+ map, persistent state, lockout, and retry loop
+
+---
+ fingerprint/BlancFingerprint.cpp | 1294 ++++++++++++++++++++++++++----
+ 1 file changed, 1125 insertions(+), 169 deletions(-)
+
+diff --git a/fingerprint/BlancFingerprint.cpp b/fingerprint/BlancFingerprint.cpp
+index 99159ef..ccf96e0 100644
+--- a/fingerprint/BlancFingerprint.cpp
++++ b/fingerprint/BlancFingerprint.cpp
+@@ -2,7 +2,7 @@
+  * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
+  * SPDX-License-Identifier: Apache-2.0
+  *
+- * Minimal Android Biometrics Fingerprint AIDL V4 HAL bridging Goodix side-mounted
++ * Android Biometrics Fingerprint AIDL V4 HAL bridging Goodix side-mounted
+  * fingerprint sensor via robot-linux-bridge (/run/robot-bridge/auth.sock -> fprintd).
+  */
+ 
+@@ -21,23 +21,33 @@
+ #include <android/binder_manager.h>
+ #include <android/binder_process.h>
+ 
++#include <algorithm>
+ #include <atomic>
++#include <cctype>
+ #include <cerrno>
+ #include <chrono>
++#include <condition_variable>
+ #include <csignal>
++#include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <fcntl.h>
+ #include <functional>
++#include <limits>
+ #include <mutex>
+ #include <poll.h>
+ #include <random>
+ #include <string>
++#include <sys/random.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/time.h>
+ #include <sys/un.h>
+ #include <thread>
++#include <time.h>
+ #include <unistd.h>
++#include <unordered_set>
+ #include <vector>
+ 
+ namespace aidl::android::hardware::biometrics::fingerprint {
+@@ -46,9 +56,230 @@ namespace common = aidl::android::hardware::biometrics::common;
+ namespace keymaster = aidl::android::hardware::keymaster;
+ 
+ namespace {
++
+ constexpr const char* kAuthSockPath = "/run/robot-bridge/auth.sock";
+ constexpr int32_t kSensorId = 1;
+ constexpr int32_t kMaxEnrollments = 5;
++constexpr int32_t kTotalFingerSlots = 10;
++
++constexpr int32_t kTimedLockoutThreshold = 5;
++constexpr int32_t kPermanentLockoutThreshold = 20;
++constexpr int64_t kTimedLockoutDurationMs = 30000;
++constexpr int64_t kVerifyRetryDelayMs = 150;
++
++constexpr uint32_t kStateMagic = 0x424C4650u;  // 'BLFP'
++constexpr uint32_t kStateVersion = 1u;
++
++// Deterministic bidirectional slot map covering all 10 standard fprintd fingers.
++// Slots 1..5 are used for Android enrollments (capped at kMaxEnrollments = 5);
++// slots 6..10 allow prints enrolled via Linux fprintd-enroll to enumerate & delete cleanly.
++constexpr const char* kFingerSlots[kTotalFingerSlots] = {
++    "right-index-finger",   // 1
++    "right-thumb",          // 2
++    "left-index-finger",    // 3
++    "left-thumb",           // 4
++    "right-middle-finger",  // 5
++    "left-middle-finger",   // 6
++    "right-ring-finger",    // 7
++    "left-ring-finger",     // 8
++    "right-little-finger",  // 9
++    "left-little-finger",   // 10
++};
++
++struct PersistentFpState {
++    uint32_t magic;
++    uint32_t version;
++    int64_t userSecureId;
++    int64_t authenticatorId;
++    int32_t failedAttempts;
++    int32_t reserved;
++    int64_t timedLockoutUntilBootMs;
++    char bootId[40];
++};
++
++int32_t fingerNameToId(const std::string& name) {
++    for (int32_t i = 0; i < kTotalFingerSlots; ++i) {
++        if (name == kFingerSlots[i]) return i + 1;
++    }
++    return 0;
++}
++
++const char* idToFingerName(int32_t id) {
++    if (id >= 1 && id <= kTotalFingerSlots) {
++        return kFingerSlots[id - 1];
++    }
++    return nullptr;
++}
++
++int64_t bootTimeMs() {
++    struct timespec ts {};
++    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) return 0;
++    return static_cast<int64_t>(ts.tv_sec) * 1000LL +
++           static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
++}
++
++void readCurrentBootId(char out[40]) {
++    memset(out, 0, 40);
++    int fd = ::open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
++    if (fd < 0) return;
++    ssize_t n = ::read(fd, out, 39);
++    ::close(fd);
++    if (n <= 0) {
++        out[0] = '\0';
++        return;
++    }
++    out[n] = '\0';
++    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) {
++        out[--n] = '\0';
++    }
++}
++
++int64_t generateRandomNonZero64() {
++    uint64_t val = 0;
++    size_t got = 0;
++    uint8_t* ptr = reinterpret_cast<uint8_t*>(&val);
++    while (got < sizeof(val)) {
++        ssize_t n = ::getrandom(ptr + got, sizeof(val) - got, 0);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            std::random_device rd;
++            val = (static_cast<uint64_t>(rd()) << 32) | static_cast<uint64_t>(rd());
++            break;
++        }
++        got += static_cast<size_t>(n);
++    }
++    int64_t res = static_cast<int64_t>(val);
++    return (res == 0) ? 1 : res;
++}
++
++bool writeAllFd(int fd, const void* data, size_t len) {
++    const uint8_t* p = static_cast<const uint8_t*>(data);
++    size_t off = 0;
++    while (off < len) {
++        ssize_t n = ::write(fd, p + off, len - off);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (n == 0) return false;
++        off += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++bool readAllFd(int fd, void* data, size_t len) {
++    uint8_t* p = static_cast<uint8_t*>(data);
++    size_t off = 0;
++    while (off < len) {
++        ssize_t n = ::read(fd, p + off, len - off);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (n == 0) return false;
++        off += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++// Lightweight JSON extractors for bridge NDJSON replies/events.
++size_t findJsonKeyValuePos(const std::string& json, const char* key) {
++    std::string needle = std::string("\"") + key + "\"";
++    size_t pos = 0;
++    while ((pos = json.find(needle, pos)) != std::string::npos) {
++        size_t after = pos + needle.size();
++        while (after < json.size() && std::isspace(static_cast<unsigned char>(json[after]))) {
++            ++after;
++        }
++        if (after < json.size() && json[after] == ':') {
++            ++after;
++            while (after < json.size() && std::isspace(static_cast<unsigned char>(json[after]))) {
++                ++after;
++            }
++            return after;
++        }
++        pos = after;
++    }
++    return std::string::npos;
++}
++
++bool jsonExtractString(const std::string& json, const char* key, std::string* out) {
++    size_t pos = findJsonKeyValuePos(json, key);
++    if (pos == std::string::npos || pos >= json.size() || json[pos] != '"') {
++        return false;
++    }
++    ++pos;
++    std::string res;
++    while (pos < json.size()) {
++        char c = json[pos++];
++        if (c == '\\' && pos < json.size()) {
++            char esc = json[pos++];
++            switch (esc) {
++                case 'n': res.push_back('\n'); break;
++                case 'r': res.push_back('\r'); break;
++                case 't': res.push_back('\t'); break;
++                default: res.push_back(esc); break;
++            }
++            continue;
++        }
++        if (c == '"') {
++            if (out) *out = std::move(res);
++            return true;
++        }
++        res.push_back(c);
++    }
++    return false;
++}
++
++bool jsonExtractUint64(const std::string& json, const char* key, uint64_t* out) {
++    size_t pos = findJsonKeyValuePos(json, key);
++    if (pos == std::string::npos || pos >= json.size()) return false;
++    if (!std::isdigit(static_cast<unsigned char>(json[pos]))) return false;
++    char* endPtr = nullptr;
++    errno = 0;
++    unsigned long long v = std::strtoull(json.c_str() + pos, &endPtr, 10);
++    if (errno != 0 || endPtr == json.c_str() + pos) return false;
++    if (out) *out = static_cast<uint64_t>(v);
++    return true;
++}
++
++bool jsonExtractInt64(const std::string& json, const char* key, int64_t* out) {
++    size_t pos = findJsonKeyValuePos(json, key);
++    if (pos == std::string::npos || pos >= json.size()) return false;
++    char c = json[pos];
++    if (c != '-' && !std::isdigit(static_cast<unsigned char>(c))) return false;
++    char* endPtr = nullptr;
++    errno = 0;
++    long long v = std::strtoll(json.c_str() + pos, &endPtr, 10);
++    if (errno != 0 || endPtr == json.c_str() + pos) return false;
++    if (out) *out = static_cast<int64_t>(v);
++    return true;
++}
++
++bool jsonExtractInt32(const std::string& json, const char* key, int32_t* out) {
++    int64_t v = 0;
++    if (!jsonExtractInt64(json, key, &v)) return false;
++    if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
++        return false;
++    }
++    if (out) *out = static_cast<int32_t>(v);
++    return true;
++}
++
++AcquiredInfo mapRetryMessageToAcquiredInfo(const std::string& msg) {
++    if (msg.find("too-short") != std::string::npos ||
++        msg.find("too-fast") != std::string::npos) {
++        return AcquiredInfo::TOO_FAST;
++    }
++    if (msg.find("not-centered") != std::string::npos) {
++        return AcquiredInfo::PARTIAL;
++    }
++    if (msg.find("remove-and-retry") != std::string::npos ||
++        msg.find("retry-scan") != std::string::npos) {
++        return AcquiredInfo::INSUFFICIENT;
++    }
++    return AcquiredInfo::INSUFFICIENT;
++}
+ 
+ int connectAuthSock(int sndTimeoutMs, int rcvTimeoutMs) {
+     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+@@ -100,9 +331,8 @@ std::string authRpc(const std::string& req) {
+     }
+     std::string out;
+     char buf[1024];
+-    ssize_t n;
+     while (true) {
+-        n = ::read(fd, buf, sizeof(buf));
++        ssize_t n = ::read(fd, buf, sizeof(buf));
+         if (n < 0) {
+             if (errno == EINTR) continue;
+             break;
+@@ -115,9 +345,17 @@ std::string authRpc(const std::string& req) {
+     return out;
+ }
+ 
++void sendStopWithSeq(const char* cmd, uint64_t sessionSeq) {
++    if (!cmd || sessionSeq == 0) return;
++    std::string req = std::string("{\"id\":11,\"cmd\":\"") + cmd +
++                      "\",\"sessionSeq\":" + std::to_string(sessionSeq) + "}\n";
++    (void)authRpc(req);
++}
++
+ struct FpListResult {
+     bool available = false;
+     std::vector<int32_t> ids;
++    std::vector<std::string> fingers;
+ };
+ 
+ FpListResult queryFpList() {
+@@ -132,22 +370,61 @@ FpListResult queryFpList() {
+     size_t end = resp.find(']', pos);
+     if (end == std::string::npos) return res;
+     std::string arr = resp.substr(pos, end - pos);
+-    int32_t idx = 1;
++    int32_t fallbackIdx = 100;
+     size_t q = 0;
+     while ((q = arr.find('"', q)) != std::string::npos) {
+         size_t q2 = arr.find('"', q + 1);
+         if (q2 == std::string::npos) break;
+         if (q2 > q + 1) {
+-            res.ids.push_back(idx++);
++            std::string fname = arr.substr(q + 1, q2 - q - 1);
++            res.fingers.push_back(fname);
++            int32_t id = fingerNameToId(fname);
++            res.ids.push_back(id > 0 ? id : fallbackIdx++);
+         }
+         q = q2 + 1;
+     }
+     return res;
+ }
+ 
+-std::vector<int32_t> queryEnrolledIds() {
+-    return queryFpList().ids;
+-}
++struct OpControl {
++    explicit OpControl(const char* stopCommand) : stopCmd(stopCommand) {}
++
++    const char* stopCmd = nullptr;
++    std::atomic<bool> cancelled{false};
++    std::atomic<bool> finished{false};
++    std::mutex mu;
++    int activeFd = -1;
++    uint64_t sessionSeq = 0;
++
++    bool setFd(int fd) {
++        std::lock_guard<std::mutex> lock(mu);
++        if (cancelled.load()) return false;
++        activeFd = fd;
++        return true;
++    }
++
++    void clearFd() {
++        std::lock_guard<std::mutex> lock(mu);
++        activeFd = -1;
++    }
++
++    void setSessionSeq(uint64_t seq) {
++        std::lock_guard<std::mutex> lock(mu);
++        sessionSeq = seq;
++    }
++
++    uint64_t getSessionSeq() {
++        std::lock_guard<std::mutex> lock(mu);
++        return sessionSeq;
++    }
++
++    void wakeSocket() {
++        std::lock_guard<std::mutex> lock(mu);
++        if (activeFd >= 0) {
++            ::shutdown(activeFd, SHUT_RDWR);
++        }
++    }
++};
+ 
+ class BlancCancelSignal : public common::BnCancellationSignal {
+   public:
+@@ -158,6 +435,7 @@ class BlancCancelSignal : public common::BnCancellationSignal {
+         }
+         return ndk::ScopedAStatus::ok();
+     }
++
+   private:
+     std::atomic<bool> mCancelled{false};
+     std::function<void()> mOnCancel;
+@@ -167,45 +445,63 @@ class BlancSession : public BnSession {
+   public:
+     BlancSession(int32_t sensorId, int32_t userId, std::shared_ptr<ISessionCallback> cb)
+         : mSensorId(sensorId), mUserId(userId), mCb(std::move(cb)) {
+-        std::random_device rd;
+-        mAuthId = (static_cast<int64_t>(rd()) << 32) | rd();
+-        if (mAuthId == 0) mAuthId = 1;
++        readCurrentBootId(mCurrentBootId);
++        loadState();
+     }
+ 
+     ~BlancSession() override {
++        mClosed.store(true);
+         stopActiveOp();
++        stopLockoutTimer();
++    }
++
++    void stopForReplacement() {
++        mClosed.store(true);
++        stopActiveOp();
++        stopLockoutTimer();
+     }
+ 
+     ndk::ScopedAStatus generateChallenge() override {
+-        std::random_device rd;
+-        int64_t ch = (static_cast<int64_t>(rd()) << 32) | rd();
+-        if (ch == 0) ch = 42;
+-        mChallenge = ch;
++        int64_t ch = generateRandomNonZero64();
++        {
++            std::lock_guard<std::mutex> lock(mStateLock);
++            mActiveChallenges.insert(ch);
++        }
+         mCb->onChallengeGenerated(ch);
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+     ndk::ScopedAStatus revokeChallenge(int64_t challenge) override {
++        {
++            std::lock_guard<std::mutex> lock(mStateLock);
++            mActiveChallenges.erase(challenge);
++        }
+         mCb->onChallengeRevoked(challenge);
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+-    ndk::ScopedAStatus enroll(const keymaster::HardwareAuthToken&,
++    ndk::ScopedAStatus enroll(const keymaster::HardwareAuthToken& hat,
+                               std::shared_ptr<common::ICancellationSignal>* out) override {
+         stopActiveOp();
+-        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+-        auto finishedFlag = std::make_shared<std::atomic<bool>>(false);
++        auto opCtrl = std::make_shared<OpControl>("fp_enroll_stop");
+         {
+             std::lock_guard<std::mutex> lock(mOpLock);
+-            mCancelFlag = cancelFlag;
+-            mOpThread = std::thread([this, cancelFlag, finishedFlag]() {
+-                runEnroll(cancelFlag, finishedFlag);
+-            });
++            if (mClosed.load()) {
++                opCtrl->finished.store(true);
++                *out = ndk::SharedRefBase::make<BlancCancelSignal>(nullptr);
++                return ndk::ScopedAStatus::ok();
++            }
++            mActiveOp = opCtrl;
++            mOpThread = std::thread([this, hat, opCtrl]() { runEnroll(hat, opCtrl); });
+         }
+-        *out = ndk::SharedRefBase::make<BlancCancelSignal>([cancelFlag, finishedFlag]() {
+-            cancelFlag->store(true);
+-            if (!finishedFlag->load()) {
+-                (void)authRpc("{\"id\":10,\"cmd\":\"fp_enroll_stop\"}\n");
++        *out = ndk::SharedRefBase::make<BlancCancelSignal>([opCtrl]() {
++            opCtrl->cancelled.store(true);
++            opCtrl->wakeSocket();
++            if (!opCtrl->finished.load()) {
++                uint64_t seq = opCtrl->getSessionSeq();
++                if (seq > 0) {
++                    sendStopWithSeq("fp_enroll_stop", seq);
++                }
+             }
+         });
+         return ndk::ScopedAStatus::ok();
+@@ -214,19 +510,27 @@ class BlancSession : public BnSession {
+     ndk::ScopedAStatus authenticate(int64_t operationId,
+                                     std::shared_ptr<common::ICancellationSignal>* out) override {
+         stopActiveOp();
+-        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+-        auto finishedFlag = std::make_shared<std::atomic<bool>>(false);
++        auto opCtrl = std::make_shared<OpControl>("fp_verify_stop");
+         {
+             std::lock_guard<std::mutex> lock(mOpLock);
+-            mCancelFlag = cancelFlag;
+-            mOpThread = std::thread([this, operationId, cancelFlag, finishedFlag]() {
+-                runAuthenticate(operationId, cancelFlag, finishedFlag);
++            if (mClosed.load()) {
++                opCtrl->finished.store(true);
++                *out = ndk::SharedRefBase::make<BlancCancelSignal>(nullptr);
++                return ndk::ScopedAStatus::ok();
++            }
++            mActiveOp = opCtrl;
++            mOpThread = std::thread([this, operationId, opCtrl]() {
++                runAuthenticate(operationId, opCtrl);
+             });
+         }
+-        *out = ndk::SharedRefBase::make<BlancCancelSignal>([cancelFlag, finishedFlag]() {
+-            cancelFlag->store(true);
+-            if (!finishedFlag->load()) {
+-                (void)authRpc("{\"id\":11,\"cmd\":\"fp_verify_stop\"}\n");
++        *out = ndk::SharedRefBase::make<BlancCancelSignal>([opCtrl]() {
++            opCtrl->cancelled.store(true);
++            opCtrl->wakeSocket();
++            if (!opCtrl->finished.load()) {
++                uint64_t seq = opCtrl->getSessionSeq();
++                if (seq > 0) {
++                    sendStopWithSeq("fp_verify_stop", seq);
++                }
+             }
+         });
+         return ndk::ScopedAStatus::ok();
+@@ -234,43 +538,164 @@ class BlancSession : public BnSession {
+ 
+     ndk::ScopedAStatus detectInteraction(
+             std::shared_ptr<common::ICancellationSignal>* out) override {
+-        return authenticate(0, out);
++        // supportsDetectInteraction == false; never delegate to authenticate().
++        stopActiveOp();
++        auto opCtrl = std::make_shared<OpControl>(nullptr);
++        {
++            std::lock_guard<std::mutex> lock(mOpLock);
++            if (mClosed.load()) {
++                opCtrl->finished.store(true);
++                *out = ndk::SharedRefBase::make<BlancCancelSignal>(nullptr);
++                return ndk::ScopedAStatus::ok();
++            }
++            mActiveOp = opCtrl;
++            mOpThread = std::thread([this, opCtrl]() {
++                opCtrl->finished.store(true);
++                if (!mClosed.load()) {
++                    mCb->onError(Error::UNABLE_TO_PROCESS, 0);
++                }
++            });
++        }
++        *out = ndk::SharedRefBase::make<BlancCancelSignal>([opCtrl]() {
++            opCtrl->cancelled.store(true);
++        });
++        return ndk::ScopedAStatus::ok();
+     }
+ 
+     ndk::ScopedAStatus enumerateEnrollments() override {
+-        auto ids = queryEnrolledIds();
+-        mCb->onEnrollmentsEnumerated(ids);
++        auto list = queryFpList();
++        for (int attempt = 0; !list.available && attempt < 3 && !mClosed.load(); ++attempt) {
++            ::usleep(250000);
++            list = queryFpList();
++        }
++        mCb->onEnrollmentsEnumerated(list.ids);
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+     ndk::ScopedAStatus removeEnrollments(const std::vector<int32_t>& enrollmentIds) override {
+-        (void)authRpc("{\"id\":12,\"cmd\":\"fp_delete\"}\n");
+-        mCb->onEnrollmentsRemoved(enrollmentIds);
++        auto current = queryFpList();
++        if (!current.available) {
++            LOG(WARNING) << "sensor " << mSensorId
++                         << ": fprintd unavailable during removeEnrollments; reporting empty removal";
++            mCb->onEnrollmentsRemoved({});
++            return ndk::ScopedAStatus::ok();
++        }
++        std::vector<int32_t> removed;
++        bool hadUnknownPresent = false;
++
++        for (int32_t id : enrollmentIds) {
++            bool isPresent = std::find(current.ids.begin(), current.ids.end(), id) !=
++                             current.ids.end();
++            const char* fname = idToFingerName(id);
++            if (!isPresent) {
++                // Already absent on host: report removed so Android FingerprintUtils stays synced.
++                removed.push_back(id);
++                continue;
++            }
++            if (fname) {
++                std::string req = std::string("{\"id\":12,\"cmd\":\"fp_delete\",\"finger\":\"") +
++                                  fname + "\"}\n";
++                std::string resp = authRpc(req);
++                if (resp.find("\"ok\":true") != std::string::npos ||
++                    resp.find("no_enrolled_prints") != std::string::npos) {
++                    removed.push_back(id);
++                } else {
++                    LOG(WARNING) << "sensor " << mSensorId << ": fp_delete failed for finger "
++                                 << fname << ": " << resp;
++                }
++            } else {
++                hadUnknownPresent = true;
++            }
++        }
++
++        if (hadUnknownPresent && !enrollmentIds.empty() && current.available &&
++            enrollmentIds.size() >= current.ids.size()) {
++            std::string resp = authRpc("{\"id\":12,\"cmd\":\"fp_delete\"}\n");
++            if (resp.find("\"ok\":true") != std::string::npos ||
++                resp.find("no_enrolled_prints") != std::string::npos) {
++                removed = enrollmentIds;
++            }
++        }
++
++        auto after = queryFpList();
++        if (after.available && after.ids.empty()) {
++            std::lock_guard<std::mutex> lock(mStateLock);
++            if (mAuthId != 0) {
++                mAuthId = 0;
++                saveStateLocked();
++            }
++        }
++
++        mCb->onEnrollmentsRemoved(removed);
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+     ndk::ScopedAStatus getAuthenticatorId() override {
+-        auto ids = queryEnrolledIds();
+-        mCb->onAuthenticatorIdRetrieved(ids.empty() ? 0 : mAuthId);
++        auto list = queryFpList();
++        int64_t authId = 0;
++        {
++            std::lock_guard<std::mutex> lock(mStateLock);
++            if (list.ids.empty()) {
++                if (list.available && mAuthId != 0) {
++                    mAuthId = 0;
++                    saveStateLocked();
++                }
++                authId = 0;
++            } else {
++                if (mAuthId == 0) {
++                    mAuthId = generateRandomNonZero64();
++                    saveStateLocked();
++                }
++                authId = mAuthId;
++            }
++        }
++        mCb->onAuthenticatorIdRetrieved(authId);
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+     ndk::ScopedAStatus invalidateAuthenticatorId() override {
+-        std::random_device rd;
+-        mAuthId = (static_cast<int64_t>(rd()) << 32) | rd();
+-        if (mAuthId == 0) mAuthId = 1;
+-        mCb->onAuthenticatorIdInvalidated(mAuthId);
++        auto list = queryFpList();
++        int64_t newAuthId = 0;
++        {
++            std::lock_guard<std::mutex> lock(mStateLock);
++            if (!list.available) {
++                newAuthId = mAuthId;
++            } else if (list.ids.empty()) {
++                mAuthId = 0;
++                newAuthId = 0;
++                saveStateLocked();
++            } else {
++                newAuthId = generateRandomNonZero64();
++                if (newAuthId == mAuthId) {
++                    newAuthId = (mAuthId == std::numeric_limits<int64_t>::max()) ? 1 : (mAuthId + 1);
++                }
++                mAuthId = newAuthId;
++                saveStateLocked();
++            }
++        }
++        mCb->onAuthenticatorIdInvalidated(newAuthId);
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+-    ndk::ScopedAStatus resetLockout(const keymaster::HardwareAuthToken&) override {
++    ndk::ScopedAStatus resetLockout(const keymaster::HardwareAuthToken& hat) override {
++        stopLockoutTimer();
++        {
++            std::lock_guard<std::mutex> lock(mStateLock);
++            mFailedAttempts = 0;
++            mTimedLockoutUntilBootMs = 0;
++            if (mUserSecureId == 0 && hat.userId != 0) {
++                mUserSecureId = hat.userId;
++            }
++            saveStateLocked();
++        }
+         mCb->onLockoutCleared();
+         return ndk::ScopedAStatus::ok();
+     }
+ 
+     ndk::ScopedAStatus close() override {
++        mClosed.store(true);
+         stopActiveOp();
+-        mClosed = true;
++        stopLockoutTimer();
+         mCb->onSessionClosed();
+         return ndk::ScopedAStatus::ok();
+     }
+@@ -318,108 +743,471 @@ class BlancSession : public BnSession {
+     bool isClosed() const { return mClosed.load(); }
+ 
+   private:
++    std::string stateDirPath() const {
++        return "/data/vendor_de/" + std::to_string(mUserId) + "/fpdata";
++    }
++
++    std::string stateFilePath() const {
++        return stateDirPath() + "/blanc_fp_state.dat";
++    }
++
++    void loadState() {
++        std::lock_guard<std::mutex> lock(mStateLock);
++        mUserSecureId = 0;
++        mAuthId = 0;
++        mFailedAttempts = 0;
++        mTimedLockoutUntilBootMs = 0;
++
++        int fd = ::open(stateFilePath().c_str(), O_RDONLY | O_CLOEXEC);
++        if (fd < 0) return;
++
++        PersistentFpState st {};
++        bool ok = readAllFd(fd, &st, sizeof(st));
++        ::close(fd);
++        if (!ok || st.magic != kStateMagic || st.version != kStateVersion) {
++            LOG(WARNING) << "sensor " << mSensorId << ": ignoring invalid state file "
++                         << stateFilePath();
++            return;
++        }
++        st.bootId[sizeof(st.bootId) - 1] = '\0';
++        mUserSecureId = st.userSecureId;
++        mAuthId = st.authenticatorId;
++        mFailedAttempts = std::max<int32_t>(0, st.failedAttempts);
++        if (mCurrentBootId[0] != '\0' && std::strcmp(st.bootId, mCurrentBootId) == 0 &&
++            st.timedLockoutUntilBootMs > 0) {
++            int64_t now = bootTimeMs();
++            if (st.timedLockoutUntilBootMs > now &&
++                st.timedLockoutUntilBootMs - now <= kTimedLockoutDurationMs) {
++                mTimedLockoutUntilBootMs = st.timedLockoutUntilBootMs;
++            }
++        }
++    }
++
++    void saveStateLocked() {
++        std::string userDir = "/data/vendor_de/" + std::to_string(mUserId);
++        (void)::mkdir(userDir.c_str(), 0700);
++        std::string dir = stateDirPath();
++        if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
++            LOG(WARNING) << "sensor " << mSensorId << ": mkdir(" << dir
++                         << ") failed: " << strerror(errno);
++            return;
++        }
++
++        PersistentFpState st {};
++        st.magic = kStateMagic;
++        st.version = kStateVersion;
++        st.userSecureId = mUserSecureId;
++        st.authenticatorId = mAuthId;
++        st.failedAttempts = mFailedAttempts;
++        st.reserved = 0;
++        st.timedLockoutUntilBootMs = mTimedLockoutUntilBootMs;
++        std::strncpy(st.bootId, mCurrentBootId, sizeof(st.bootId) - 1);
++
++        std::string path = stateFilePath();
++        std::string tmpPath = path + ".tmp";
++        int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++        if (fd < 0) {
++            LOG(WARNING) << "sensor " << mSensorId << ": open(" << tmpPath
++                         << ") failed: " << strerror(errno);
++            return;
++        }
++        (void)::fchmod(fd, 0600);
++        bool ok = writeAllFd(fd, &st, sizeof(st)) && (::fsync(fd) == 0);
++        ::close(fd);
++        if (!ok) {
++            LOG(WARNING) << "sensor " << mSensorId << ": write/fsync(" << tmpPath
++                         << ") failed: " << strerror(errno);
++            (void)::unlink(tmpPath.c_str());
++            return;
++        }
++        if (::rename(tmpPath.c_str(), path.c_str()) != 0) {
++            LOG(WARNING) << "sensor " << mSensorId << ": rename(" << tmpPath << ", " << path
++                         << ") failed: " << strerror(errno);
++            (void)::unlink(tmpPath.c_str());
++            return;
++        }
++        int dirFd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++        if (dirFd >= 0) {
++            (void)::fsync(dirFd);
++            ::close(dirFd);
++        }
++    }
++
++    void stopLockoutTimer() {
++        std::thread toJoin;
++        {
++            std::lock_guard<std::mutex> lock(mLockoutTimerLock);
++            mLockoutTimerStop = true;
++            mLockoutTimerCv.notify_all();
++            if (mLockoutThread.joinable()) {
++                if (mLockoutThread.get_id() == std::this_thread::get_id()) {
++                    mLockoutThread.detach();
++                } else {
++                    toJoin = std::move(mLockoutThread);
++                }
++            }
++        }
++        if (toJoin.joinable()) {
++            toJoin.join();
++        }
++    }
++
++    void scheduleLockoutTimer(int64_t delayMs) {
++        stopLockoutTimer();
++        if (delayMs <= 0 || mClosed.load()) return;
++        std::lock_guard<std::mutex> lock(mLockoutTimerLock);
++        if (mClosed.load()) return;
++        mLockoutTimerStop = false;
++        mLockoutThread = std::thread([this, delayMs]() {
++            std::unique_lock<std::mutex> ul(mLockoutTimerLock);
++            bool aborted = mLockoutTimerCv.wait_for(
++                    ul, std::chrono::milliseconds(delayMs),
++                    [this]() { return mLockoutTimerStop; });
++            if (aborted || mClosed.load()) return;
++            ul.unlock();
++
++            bool notifyCleared = false;
++            {
++                std::lock_guard<std::mutex> sl(mStateLock);
++                if (mFailedAttempts < kPermanentLockoutThreshold &&
++                    mTimedLockoutUntilBootMs > 0 &&
++                    bootTimeMs() >= mTimedLockoutUntilBootMs) {
++                    mTimedLockoutUntilBootMs = 0;
++                    saveStateLocked();
++                    notifyCleared = true;
++                }
++            }
++            if (notifyCleared && !mClosed.load()) {
++                mCb->onLockoutCleared();
++            }
++        });
++    }
++
+     void stopActiveOp() {
++        std::shared_ptr<OpControl> ctrl;
+         std::thread toJoin;
+         {
+             std::lock_guard<std::mutex> lock(mOpLock);
+-            if (mCancelFlag) mCancelFlag->store(true);
+-            if (mOpThread.joinable()) toJoin = std::move(mOpThread);
++            ctrl = mActiveOp;
++            mActiveOp.reset();
++            if (ctrl) {
++                ctrl->cancelled.store(true);
++                ctrl->wakeSocket();
++            }
++            if (mOpThread.joinable()) {
++                toJoin = std::move(mOpThread);
++            }
++        }
++        if (ctrl && !ctrl->finished.load()) {
++            uint64_t seq = ctrl->getSessionSeq();
++            if (seq > 0 && ctrl->stopCmd != nullptr) {
++                sendStopWithSeq(ctrl->stopCmd, seq);
++            }
++        }
++        if (toJoin.joinable()) {
++            toJoin.join();
+         }
+-        if (toJoin.joinable()) toJoin.join();
+     }
+ 
+-    void runAuthenticate(int64_t operationId,
+-                         std::shared_ptr<std::atomic<bool>> cancelFlag,
+-                         std::shared_ptr<std::atomic<bool>> finishedFlag) {
+-        if (cancelFlag->load()) {
+-            finishedFlag->store(true);
+-            mCb->onError(Error::CANCELED, 0);
++    void runAuthenticate(int64_t operationId, std::shared_ptr<OpControl> opCtrl) {
++        if (opCtrl->cancelled.load()) {
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::CANCELED, 0);
++            return;
++        }
++
++        // 1. Pre-check lockout before touching auth.sock.
++        bool lockoutPermanent = false;
++        int64_t lockoutRemMs = 0;
++        bool expiredLockoutCleared = false;
++        {
++            std::lock_guard<std::mutex> lock(mStateLock);
++            if (mFailedAttempts >= kPermanentLockoutThreshold) {
++                lockoutPermanent = true;
++            } else if (mTimedLockoutUntilBootMs > 0) {
++                int64_t now = bootTimeMs();
++                if (now < mTimedLockoutUntilBootMs) {
++                    lockoutRemMs = mTimedLockoutUntilBootMs - now;
++                } else {
++                    mTimedLockoutUntilBootMs = 0;
++                    saveStateLocked();
++                    expiredLockoutCleared = true;
++                }
++            }
++        }
++        if (lockoutPermanent) {
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onLockoutPermanent();
++            return;
++        }
++        if (lockoutRemMs > 0) {
++            opCtrl->finished.store(true);
++            scheduleLockoutTimer(lockoutRemMs);
++            if (!mClosed.load()) mCb->onLockoutTimed(lockoutRemMs);
+             return;
+         }
+-        if (!queryFpList().available) {
++        if (expiredLockoutCleared && !mClosed.load()) {
++            mCb->onLockoutCleared();
++        }
++
++        // 2. Verify sensor availability and enrolled templates.
++        auto list = queryFpList();
++        if (!list.available) {
+             LOG(WARNING) << "sensor " << mSensorId
+                          << ": fprintd reports available=false; returning ERROR_HW_UNAVAILABLE";
+-            finishedFlag->store(true);
+-            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::HW_UNAVAILABLE, 0);
++            return;
++        }
++        if (list.ids.empty()) {
++            LOG(WARNING) << "sensor " << mSensorId
++                         << ": no enrolled prints available for authentication";
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::UNABLE_TO_PROCESS, 0);
+             return;
+         }
++
+         int fd = connectAuthSock(1000, 0);
+         if (fd < 0) {
+-            finishedFlag->store(true);
+-            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::HW_UNAVAILABLE, 0);
+             return;
+         }
+-        const char* req = "{\"id\":20,\"cmd\":\"fp_verify_start\",\"finger\":\"any\"}\n";
+-        if (!sendAll(fd, req, strlen(req))) {
++        if (!opCtrl->setFd(fd)) {
+             ::close(fd);
+-            finishedFlag->store(true);
+-            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::CANCELED, 0);
+             return;
+         }
+ 
++        int64_t reqId = 20;
+         std::string buf;
+-        char tmp[512];
++        char tmp[1024];
+         bool done = false;
+-        while (!done && !cancelFlag->load()) {
+-            struct pollfd pfd { .fd = fd, .events = POLLIN, .revents = 0 };
+-            int pr = ::poll(&pfd, 1, 200);
+-            if (pr < 0) {
+-                if (errno == EINTR) continue;
+-                break;
+-            }
+-            if (pr == 0) continue;
+-            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+-                if (!(pfd.revents & POLLIN)) break;
+-            }
+-            ssize_t n = ::read(fd, tmp, sizeof(tmp));
+-            if (n < 0) {
+-                if (errno == EINTR) continue;
++        bool connBroken = false;
++
++        // 3. Keep a single streaming auth.sock connection and loop across verify_no_match retries.
++        while (!done && !connBroken && !opCtrl->cancelled.load()) {
++            int64_t expectedReqId = reqId++;
++            std::string req = "{\"id\":" + std::to_string(expectedReqId) +
++                              ",\"cmd\":\"fp_verify_start\",\"finger\":\"any\"}\n";
++            if (!sendAll(fd, req.data(), req.size())) {
++                connBroken = true;
+                 break;
+             }
+-            if (n == 0) break;
+-            buf.append(tmp, static_cast<size_t>(n));
+-            size_t nl;
+-            while ((nl = buf.find('\n')) != std::string::npos) {
+-                std::string line = buf.substr(0, nl);
+-                buf.erase(0, nl + 1);
+-                if (line.find("\"ok\":false") != std::string::npos) {
+-                    finishedFlag->store(true);
+-                    mCb->onError(Error::HW_UNAVAILABLE, 0);
+-                    done = true;
++
++            bool attemptFinished = false;
++            uint64_t activeSeq = 0;
++
++            while (!done && !attemptFinished && !connBroken && !opCtrl->cancelled.load()) {
++                struct pollfd pfd { .fd = fd, .events = POLLIN, .revents = 0 };
++                int pr = ::poll(&pfd, 1, 200);
++                if (pr < 0) {
++                    if (errno == EINTR) continue;
++                    connBroken = true;
+                     break;
+                 }
+-                if (line.find("\"state\":\"verify_match\"") != std::string::npos) {
+-                    keymaster::HardwareAuthToken hat {};
+-                    hat.challenge = operationId;
+-                    hat.userId = mUserId;
+-                    hat.authenticatorId = mAuthId;
+-                    hat.authenticatorType = keymaster::HardwareAuthenticatorType::FINGERPRINT;
+-                    hat.timestamp.milliSeconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+-                            std::chrono::steady_clock::now().time_since_epoch()).count();
+-                    hat.mac.assign(32, 0);
+-                    finishedFlag->store(true);
+-                    mCb->onAuthenticationSucceeded(1, hat);
+-                    done = true;
++                if (pr == 0) continue;
++                if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
++                    connBroken = true;
+                     break;
+-                } else if (line.find("\"state\":\"verify_no_match\"") != std::string::npos) {
+-                    finishedFlag->store(true);
+-                    mCb->onAuthenticationFailed();
+-                    done = true;
++                }
++                ssize_t n = ::read(fd, tmp, sizeof(tmp));
++                if (n < 0) {
++                    if (errno == EINTR) continue;
++                    connBroken = true;
+                     break;
+-                } else if (line.find("\"state\":\"verify_retry\"") != std::string::npos) {
+-                    mCb->onAcquired(AcquiredInfo::PARTIAL, 0);
+-                } else if (line.find("\"state\":\"error\"") != std::string::npos) {
+-                    finishedFlag->store(true);
+-                    mCb->onError(Error::UNABLE_TO_PROCESS, 0);
+-                    done = true;
++                }
++                if (n == 0) {
++                    connBroken = true;
+                     break;
+                 }
++                buf.append(tmp, static_cast<size_t>(n));
++                size_t nl;
++                while ((nl = buf.find('\n')) != std::string::npos) {
++                    std::string line = buf.substr(0, nl);
++                    buf.erase(0, nl + 1);
++                    if (line.empty()) continue;
++
++                    if (line.find("\"ok\":true") != std::string::npos) {
++                        int64_t replyId = 0;
++                        if (!jsonExtractInt64(line, "id", &replyId) || replyId != expectedReqId) {
++                            continue;
++                        }
++                        uint64_t seq = 0;
++                        if (jsonExtractUint64(line, "sessionSeq", &seq) && seq > 0) {
++                            activeSeq = seq;
++                            opCtrl->setSessionSeq(seq);
++                        }
++                        continue;
++                    }
++                    if (line.find("\"ok\":false") != std::string::npos) {
++                        int64_t replyId = 0;
++                        if (!jsonExtractInt64(line, "id", &replyId) || replyId != expectedReqId) {
++                            continue;
++                        }
++                        std::string errStr;
++                        jsonExtractString(line, "error", &errStr);
++                        Error halErr = Error::HW_UNAVAILABLE;
++                        if (errStr == "no_enrolled_prints" || errStr == "busy" ||
++                            errStr == "invalid_finger") {
++                            halErr = Error::UNABLE_TO_PROCESS;
++                        }
++                        opCtrl->finished.store(true);
++                        if (!mClosed.load()) mCb->onError(halErr, 0);
++                        done = true;
++                        break;
++                    }
++
++                    uint64_t evSeq = 0;
++                    if (activeSeq > 0 && jsonExtractUint64(line, "sessionSeq", &evSeq) &&
++                        evSeq > 0 && evSeq != activeSeq) {
++                        continue;
++                    }
++
++                    std::string state;
++                    if (!jsonExtractString(line, "state", &state)) continue;
++                    std::string msg;
++                    jsonExtractString(line, "message", &msg);
++
++                    if (state == "verify_match") {
++                        std::string evFinger;
++                        jsonExtractString(line, "finger", &evFinger);
++
++                        int32_t matchedId = 0;
++                        if (!evFinger.empty() && evFinger != "any") {
++                            matchedId = fingerNameToId(evFinger);
++                        }
++                        if (matchedId <= 0) {
++                            auto curList = queryFpList();
++                            if (!curList.ids.empty()) {
++                                matchedId = curList.ids[0];
++                            } else if (!list.ids.empty()) {
++                                matchedId = list.ids[0];
++                            }
++                        }
++                        if (matchedId <= 0) {
++                            opCtrl->finished.store(true);
++                            if (!mClosed.load()) mCb->onError(Error::UNABLE_TO_PROCESS, 0);
++                            done = true;
++                            break;
++                        }
++
++                        stopLockoutTimer();
++                        int64_t authId = 0;
++                        int64_t userSid = 0;
++                        {
++                            std::lock_guard<std::mutex> lock(mStateLock);
++                            mFailedAttempts = 0;
++                            mTimedLockoutUntilBootMs = 0;
++                            if (mAuthId == 0) {
++                                mAuthId = generateRandomNonZero64();
++                            }
++                            authId = mAuthId;
++                            userSid = (mUserSecureId != 0) ? mUserSecureId
++                                                           : static_cast<int64_t>(mUserId);
++                            saveStateLocked();
++                        }
++
++                        keymaster::HardwareAuthToken hat {};
++                        hat.challenge = operationId;
++                        hat.userId = userSid;
++                        hat.authenticatorId = authId;
++                        hat.authenticatorType = keymaster::HardwareAuthenticatorType::FINGERPRINT;
++                        hat.timestamp.milliSeconds = bootTimeMs();
++                        hat.mac.assign(32, 0);
++
++                        opCtrl->finished.store(true);
++                        if (!mClosed.load()) {
++                            mCb->onAcquired(AcquiredInfo::GOOD, 0);
++                            mCb->onAuthenticationSucceeded(matchedId, hat);
++                        }
++                        done = true;
++                        break;
++                    } else if (state == "verify_no_match") {
++                        if (!mClosed.load()) {
++                            mCb->onAcquired(AcquiredInfo::GOOD, 0);
++                            mCb->onAuthenticationFailed();
++                        }
++
++                        bool permanent = false;
++                        int64_t timedDuration = 0;
++                        {
++                            std::lock_guard<std::mutex> lock(mStateLock);
++                            mFailedAttempts++;
++                            if (mFailedAttempts >= kPermanentLockoutThreshold) {
++                                permanent = true;
++                                mTimedLockoutUntilBootMs = 0;
++                            } else if (mFailedAttempts >= kTimedLockoutThreshold &&
++                                       (mFailedAttempts % kTimedLockoutThreshold) == 0) {
++                                timedDuration = kTimedLockoutDurationMs;
++                                mTimedLockoutUntilBootMs = bootTimeMs() + timedDuration;
++                            }
++                            saveStateLocked();
++                        }
++
++                        if (permanent) {
++                            stopLockoutTimer();
++                            opCtrl->finished.store(true);
++                            if (!mClosed.load()) mCb->onLockoutPermanent();
++                            done = true;
++                            break;
++                        } else if (timedDuration > 0) {
++                            opCtrl->finished.store(true);
++                            scheduleLockoutTimer(timedDuration);
++                            if (!mClosed.load()) mCb->onLockoutTimed(timedDuration);
++                            done = true;
++                            break;
++                        } else {
++                            // Keep authentication lifecycle alive per ISessionCallback.aidl.
++                            opCtrl->setSessionSeq(0);
++                            attemptFinished = true;
++                            break;
++                        }
++                    } else if (state == "verify_retry") {
++                        if (!mClosed.load()) {
++                            mCb->onAcquired(mapRetryMessageToAcquiredInfo(msg), 0);
++                        }
++                    } else if (state == "error") {
++                        Error halErr = (msg.find("disconnected") != std::string::npos)
++                                           ? Error::HW_UNAVAILABLE
++                                           : Error::UNABLE_TO_PROCESS;
++                        opCtrl->finished.store(true);
++                        if (!mClosed.load()) mCb->onError(halErr, 0);
++                        done = true;
++                        break;
++                    }
++                }
++            }
++
++            if (!done && !connBroken && attemptFinished && !opCtrl->cancelled.load()) {
++                int64_t wakeAt = bootTimeMs() + kVerifyRetryDelayMs;
++                while (!opCtrl->cancelled.load()) {
++                    int64_t rem = wakeAt - bootTimeMs();
++                    if (rem <= 0) break;
++                    struct pollfd pfd { .fd = fd, .events = POLLIN, .revents = 0 };
++                    int pr = ::poll(&pfd, 1, static_cast<int>(rem));
++                    if (pr < 0) {
++                        if (errno == EINTR) continue;
++                        connBroken = true;
++                        break;
++                    }
++                    if (pr > 0) {
++                        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
++                            connBroken = true;
++                            break;
++                        }
++                        ::usleep(10000);
++                    }
++                }
+             }
+         }
++
++        opCtrl->clearFd();
+         ::close(fd);
+-        finishedFlag->store(true);
+-        if (!done) {
+-            if (cancelFlag->load()) {
++        opCtrl->finished.store(true);
++        if (!done && !mClosed.load()) {
++            if (opCtrl->cancelled.load()) {
+                 mCb->onError(Error::CANCELED, 0);
+             } else {
+                 mCb->onError(Error::HW_UNAVAILABLE, 0);
+@@ -427,39 +1215,89 @@ class BlancSession : public BnSession {
+         }
+     }
+ 
+-    void runEnroll(std::shared_ptr<std::atomic<bool>> cancelFlag,
+-                   std::shared_ptr<std::atomic<bool>> finishedFlag) {
+-        if (cancelFlag->load()) {
+-            finishedFlag->store(true);
+-            mCb->onError(Error::CANCELED, 0);
++    void runEnroll(const keymaster::HardwareAuthToken& hat, std::shared_ptr<OpControl> opCtrl) {
++        if (opCtrl->cancelled.load()) {
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::CANCELED, 0);
++            return;
++        }
++
++        // Verify challenge was issued by generateChallenge() and has not been revoked.
++        bool challengeActive = false;
++        {
++            std::lock_guard<std::mutex> lock(mStateLock);
++            challengeActive = (hat.challenge != 0 && mActiveChallenges.count(hat.challenge) > 0);
++        }
++        if (!challengeActive) {
++            LOG(WARNING) << "sensor " << mSensorId
++                         << ": enroll rejected due to inactive challenge " << hat.challenge;
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::UNABLE_TO_PROCESS, 0);
+             return;
+         }
+-        if (!queryFpList().available) {
++
++        auto list = queryFpList();
++        if (!list.available) {
+             LOG(WARNING) << "sensor " << mSensorId
+                          << ": fprintd reports available=false; returning ERROR_HW_UNAVAILABLE for enroll";
+-            finishedFlag->store(true);
+-            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::HW_UNAVAILABLE, 0);
++            return;
++        }
++        if (static_cast<int32_t>(list.ids.size()) >= kMaxEnrollments) {
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::NO_SPACE, 0);
++            return;
++        }
++
++        int32_t targetId = 0;
++        const char* targetFinger = nullptr;
++        for (int32_t slot = 1; slot <= kTotalFingerSlots; ++slot) {
++            bool used = std::find(list.ids.begin(), list.ids.end(), slot) != list.ids.end();
++            if (!used) {
++                targetId = slot;
++                targetFinger = kFingerSlots[slot - 1];
++                break;
++            }
++        }
++        if (targetId == 0 || !targetFinger) {
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::NO_SPACE, 0);
+             return;
+         }
++
+         int fd = connectAuthSock(1000, 0);
+         if (fd < 0) {
+-            finishedFlag->store(true);
+-            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::HW_UNAVAILABLE, 0);
+             return;
+         }
+-        const char* req = "{\"id\":21,\"cmd\":\"fp_enroll_start\",\"finger\":\"right-index-finger\"}\n";
+-        if (!sendAll(fd, req, strlen(req))) {
++        if (!opCtrl->setFd(fd)) {
+             ::close(fd);
+-            finishedFlag->store(true);
+-            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::CANCELED, 0);
++            return;
++        }
++
++        constexpr int64_t kEnrollReqId = 21;
++        std::string req = std::string("{\"id\":") + std::to_string(kEnrollReqId) +
++                          ",\"cmd\":\"fp_enroll_start\",\"finger\":\"" + targetFinger + "\"}\n";
++        if (!sendAll(fd, req.data(), req.size())) {
++            opCtrl->clearFd();
++            ::close(fd);
++            opCtrl->finished.store(true);
++            if (!mClosed.load()) mCb->onError(Error::HW_UNAVAILABLE, 0);
+             return;
+         }
+ 
+         std::string buf;
+-        char tmp[512];
++        char tmp[1024];
+         bool done = false;
+-        int remaining = 10;
+-        while (!done && !cancelFlag->load()) {
++        bool sawEnrollStage = false;
++        int32_t remaining = 8;
++        uint64_t activeSeq = 0;
++
++        while (!done && !opCtrl->cancelled.load()) {
+             struct pollfd pfd { .fd = fd, .events = POLLIN, .revents = 0 };
+             int pr = ::poll(&pfd, 1, 200);
+             if (pr < 0) {
+@@ -467,8 +1305,8 @@ class BlancSession : public BnSession {
+                 break;
+             }
+             if (pr == 0) continue;
+-            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+-                if (!(pfd.revents & POLLIN)) break;
++            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
++                break;
+             }
+             ssize_t n = ::read(fd, tmp, sizeof(tmp));
+             if (n < 0) {
+@@ -481,45 +1319,123 @@ class BlancSession : public BnSession {
+             while ((nl = buf.find('\n')) != std::string::npos) {
+                 std::string line = buf.substr(0, nl);
+                 buf.erase(0, nl + 1);
++                if (line.empty()) continue;
++
++                if (line.find("\"ok\":true") != std::string::npos) {
++                    int64_t replyId = 0;
++                    if (!jsonExtractInt64(line, "id", &replyId) || replyId != kEnrollReqId) {
++                        continue;
++                    }
++                    uint64_t seq = 0;
++                    if (jsonExtractUint64(line, "sessionSeq", &seq) && seq > 0) {
++                        activeSeq = seq;
++                        opCtrl->setSessionSeq(seq);
++                    }
++                    int32_t stages = 0;
++                    if (!sawEnrollStage && jsonExtractInt32(line, "totalStages", &stages) &&
++                        stages > 0) {
++                        remaining = stages;
++                    }
++                    continue;
++                }
+                 if (line.find("\"ok\":false") != std::string::npos) {
+-                    finishedFlag->store(true);
+-                    mCb->onError(Error::HW_UNAVAILABLE, 0);
++                    int64_t replyId = 0;
++                    if (!jsonExtractInt64(line, "id", &replyId) || replyId != kEnrollReqId) {
++                        continue;
++                    }
++                    std::string errStr;
++                    jsonExtractString(line, "error", &errStr);
++                    Error halErr = Error::HW_UNAVAILABLE;
++                    if (errStr == "busy" || errStr == "invalid_finger") {
++                        halErr = Error::UNABLE_TO_PROCESS;
++                    }
++                    opCtrl->finished.store(true);
++                    if (!mClosed.load()) mCb->onError(halErr, 0);
+                     done = true;
+                     break;
+                 }
+-                if (line.find("\"state\":\"enroll_completed\"") != std::string::npos) {
+-                    finishedFlag->store(true);
+-                    mCb->onEnrollmentProgress(1, 0);
++
++                uint64_t evSeq = 0;
++                if (activeSeq > 0 && jsonExtractUint64(line, "sessionSeq", &evSeq) &&
++                    evSeq > 0 && evSeq != activeSeq) {
++                    continue;
++                }
++
++                std::string state;
++                if (!jsonExtractString(line, "state", &state)) continue;
++                std::string msg;
++                jsonExtractString(line, "message", &msg);
++
++                if (state == "enroll_completed") {
++                    {
++                        std::lock_guard<std::mutex> lock(mStateLock);
++                        int64_t newAuthId = generateRandomNonZero64();
++                        if (newAuthId == mAuthId) {
++                            newAuthId = (mAuthId == std::numeric_limits<int64_t>::max())
++                                            ? 1
++                                            : (mAuthId + 1);
++                        }
++                        mAuthId = newAuthId;
++                        if (hat.userId != 0) {
++                            mUserSecureId = hat.userId;
++                        }
++                        saveStateLocked();
++                    }
++                    opCtrl->finished.store(true);
++                    if (!mClosed.load()) {
++                        mCb->onAcquired(AcquiredInfo::GOOD, 0);
++                        mCb->onEnrollmentProgress(targetId, 0);
++                    }
+                     done = true;
+                     break;
+-                } else if (line.find("\"state\":\"enroll_stage\"") != std::string::npos) {
+-                    if (line.find("retry") != std::string::npos ||
+-                        line.find("too-short") != std::string::npos ||
+-                        line.find("not-centered") != std::string::npos) {
+-                        mCb->onAcquired(AcquiredInfo::PARTIAL, 0);
+-                        continue;
++                } else if (state == "enroll_stage") {
++                    sawEnrollStage = true;
++                    int32_t evRemaining = 0;
++                    if (jsonExtractInt32(line, "remaining", &evRemaining)) {
++                        remaining = std::max<int32_t>(1, evRemaining);
++                    } else if (remaining > 1) {
++                        remaining--;
+                     }
+-                    if (remaining > 1) remaining--;
+-                    size_t p = line.find("\"percent\":");
+-                    if (p != std::string::npos) {
+-                        int pct = atoi(line.c_str() + p + 10);
+-                        int est = (100 - pct + 9) / 10;
+-                        if (est < 1) est = 1;
+-                        remaining = est;
++                    if (!mClosed.load()) {
++                        mCb->onAcquired(AcquiredInfo::GOOD, 0);
++                        mCb->onEnrollmentProgress(targetId, remaining);
+                     }
+-                    mCb->onEnrollmentProgress(1, remaining);
+-                } else if (line.find("\"state\":\"error\"") != std::string::npos) {
+-                    finishedFlag->store(true);
+-                    mCb->onError(Error::UNABLE_TO_PROCESS, 0);
++                } else if (state == "enroll_retry") {
++                    if (!mClosed.load()) {
++                        mCb->onAcquired(mapRetryMessageToAcquiredInfo(msg), 0);
++                    }
++                } else if (state == "enroll_duplicate") {
++                    opCtrl->finished.store(true);
++                    if (!mClosed.load()) {
++                        mCb->onAcquired(AcquiredInfo::INSUFFICIENT, 0);
++                        mCb->onError(Error::UNABLE_TO_PROCESS, 0);
++                    }
++                    done = true;
++                    break;
++                } else if (state == "enroll_no_space") {
++                    opCtrl->finished.store(true);
++                    if (!mClosed.load()) {
++                        mCb->onError(Error::NO_SPACE, 0);
++                    }
++                    done = true;
++                    break;
++                } else if (state == "error") {
++                    Error halErr = (msg.find("disconnected") != std::string::npos)
++                                       ? Error::HW_UNAVAILABLE
++                                       : Error::UNABLE_TO_PROCESS;
++                    opCtrl->finished.store(true);
++                    if (!mClosed.load()) mCb->onError(halErr, 0);
+                     done = true;
+                     break;
+                 }
+             }
+         }
++
++        opCtrl->clearFd();
+         ::close(fd);
+-        finishedFlag->store(true);
+-        if (!done) {
+-            if (cancelFlag->load()) {
++        opCtrl->finished.store(true);
++        if (!done && !mClosed.load()) {
++            if (opCtrl->cancelled.load()) {
+                 mCb->onError(Error::CANCELED, 0);
+             } else {
+                 mCb->onError(Error::HW_UNAVAILABLE, 0);
+@@ -529,13 +1445,25 @@ class BlancSession : public BnSession {
+ 
+     int32_t mSensorId;
+     int32_t mUserId;
+-    int64_t mAuthId = 1;
+-    int64_t mChallenge = 0;
+     std::shared_ptr<ISessionCallback> mCb;
+     std::atomic<bool> mClosed{false};
++
++    char mCurrentBootId[40]{};
++    std::mutex mStateLock;
++    int64_t mUserSecureId = 0;
++    int64_t mAuthId = 0;
++    int32_t mFailedAttempts = 0;
++    int64_t mTimedLockoutUntilBootMs = 0;
++    std::unordered_set<int64_t> mActiveChallenges;
++
+     std::mutex mOpLock;
+-    std::shared_ptr<std::atomic<bool>> mCancelFlag;
++    std::shared_ptr<OpControl> mActiveOp;
+     std::thread mOpThread;
++
++    std::mutex mLockoutTimerLock;
++    std::condition_variable mLockoutTimerCv;
++    bool mLockoutTimerStop = false;
++    std::thread mLockoutThread;
+ };
+ 
+ class BlancFingerprint : public BnFingerprint {
+@@ -546,11 +1474,25 @@ class BlancFingerprint : public BnFingerprint {
+                 {"matchingAlgorithm", "", "", "", "fprintd"}};
+         common::CommonProps cp = {kSensorId, common::SensorStrength::STRONG, kMaxEnrollments, comp};
+         // Side-mounted power button fingerprint on right edge of Motorola Razr Fold (blanc)
+-        SensorLocation loc {};
+-        loc.sensorLocationX = 1080;
+-        loc.sensorLocationY = 1180;
+-        loc.sensorRadius = 80;
+-        std::vector<SensorLocation> locs = {loc};
++        // Provide locations for both inner unfolded (local:0, 2232x2484) and outer folded (local:1, 1080x2520).
++        SensorLocation innerLoc {};
++        innerLoc.display = "local:0";
++        innerLoc.sensorLocationX = 2232;
++        innerLoc.sensorLocationY = 1160;
++        innerLoc.sensorRadius = 80;
++
++        SensorLocation outerLoc {};
++        outerLoc.display = "local:1";
++        outerLoc.sensorLocationX = 1080;
++        outerLoc.sensorLocationY = 1180;
++        outerLoc.sensorRadius = 80;
++
++        SensorLocation fallbackLoc {};
++        fallbackLoc.sensorLocationX = 1080;
++        fallbackLoc.sensorLocationY = 1180;
++        fallbackLoc.sensorRadius = 80;
++
++        std::vector<SensorLocation> locs = {innerLoc, outerLoc, fallbackLoc};
+         *out = {{cp, FingerprintSensorType::POWER_BUTTON, locs,
+                  false /* supportsNavigationGestures */,
+                  false /* supportsDetectInteraction */,
+@@ -566,6 +1508,19 @@ class BlancFingerprint : public BnFingerprint {
+         if (!cb || !out) {
+             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+         }
++        std::shared_ptr<BlancSession> prevSession;
++        {
++            std::lock_guard<std::mutex> lock(mSessionLock);
++            if (mSession && !mSession->isClosed()) {
++                prevSession = mSession;
++            }
++            mSession.reset();
++        }
++        if (prevSession) {
++            LOG(WARNING) << "createSession: stopping prior non-closed session before replacement";
++            prevSession->stopForReplacement();
++            prevSession.reset();
++        }
+         std::lock_guard<std::mutex> lock(mSessionLock);
+         mSession = ndk::SharedRefBase::make<BlancSession>(sensorId, userId, cb);
+         *out = mSession;
+@@ -586,7 +1541,8 @@ int main() {
+     auto hal = ndk::SharedRefBase::make<
+             aidl::android::hardware::biometrics::fingerprint::BlancFingerprint>();
+     const std::string instance = std::string(
+-            aidl::android::hardware::biometrics::fingerprint::BlancFingerprint::descriptor) + "/default";
++            aidl::android::hardware::biometrics::fingerprint::BlancFingerprint::descriptor) +
++            "/default";
+     binder_status_t status = AServiceManager_addService(hal->asBinder().get(), instance.c_str());
+     CHECK_EQ(status, STATUS_OK);
+     LOG(INFO) << "blanc Goodix fprintd Fingerprint AIDL HAL registered: " << instance;

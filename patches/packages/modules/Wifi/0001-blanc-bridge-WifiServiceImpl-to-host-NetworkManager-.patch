@@ -1,0 +1,1186 @@
+From dbe7f80c3b8564f47bde6d1612f1c1b66756eecc Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 15:18:58 +0800
+Subject: [PATCH 1/6] blanc: bridge WifiServiceImpl to host NetworkManager via
+ hal.sock
+
+Change-Id: I28ab0638c634d4dcc04da1f1edf21923acc8b35c
+---
+ .../android/server/wifi/BlancWifiBridge.java  | 928 ++++++++++++++++++
+ .../android/server/wifi/WifiServiceImpl.java  |  93 +-
+ 2 files changed, 1008 insertions(+), 13 deletions(-)
+ create mode 100644 service/java/com/android/server/wifi/BlancWifiBridge.java
+
+diff --git a/service/java/com/android/server/wifi/BlancWifiBridge.java b/service/java/com/android/server/wifi/BlancWifiBridge.java
+new file mode 100644
+index 0000000..1c7c1f2
+--- /dev/null
++++ b/service/java/com/android/server/wifi/BlancWifiBridge.java
+@@ -0,0 +1,928 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++package com.android.server.wifi;
++
++import android.annotation.NonNull;
++import android.annotation.Nullable;
++import android.content.Context;
++import android.content.Intent;
++import android.net.ConnectivityManager;
++import android.net.InetAddresses;
++import android.net.LocalSocket;
++import android.net.LocalSocketAddress;
++import android.net.Network;
++import android.net.NetworkCapabilities;
++import android.net.NetworkInfo;
++import android.net.wifi.IActionListener;
++import android.net.wifi.IScanResultsCallback;
++import android.net.wifi.IWifiStateChangedListener;
++import android.net.wifi.ScanResult;
++import android.net.wifi.SupplicantState;
++import android.net.wifi.WifiConfiguration;
++import android.net.wifi.WifiInfo;
++import android.net.wifi.WifiManager;
++import android.net.wifi.WifiSsid;
++import android.os.Binder;
++import android.os.RemoteCallbackList;
++import android.os.RemoteException;
++import android.os.SystemClock;
++import android.os.UserHandle;
++import android.text.TextUtils;
++import android.util.Log;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.net.InetAddress;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++/**
++ * Bridges Android WifiServiceImpl directly to the host NetworkManager daemon on
++ * Motorola Razr Fold (blanc) via /run/robot-bridge/hal.sock.
++ */
++final class BlancWifiBridge {
++    private static final String TAG = "BlancWifiBridge";
++    private static final String BRIDGE_DIR = "/run/robot-bridge";
++    private static final String HAL_SOCK = "/run/robot-bridge/hal.sock";
++    private static final int RPC_TIMEOUT_MS = 2500;
++    private static final int CONNECT_TIMEOUT_MS = 15000;
++
++    private final Context mContext;
++    private final boolean mActive;
++    private final ExecutorService mExecutor = Executors.newSingleThreadExecutor(r -> {
++        Thread t = new Thread(r, "BlancWifiBridge-Rpc");
++        t.setDaemon(true);
++        return t;
++    });
++    private final AtomicBoolean mStarted = new AtomicBoolean(false);
++
++    private final RemoteCallbackList<IWifiStateChangedListener> mWifiStateListeners =
++            new RemoteCallbackList<>();
++    private final RemoteCallbackList<IScanResultsCallback> mScanResultsCallbacks =
++            new RemoteCallbackList<>();
++
++    private final Object mLock = new Object();
++    private boolean mHasState = false;
++    private boolean mEnabled = true;
++    private boolean mConnected = false;
++    private String mSsid = "";
++    private String mBssid = "";
++    private int mFrequencyMhz = 5180;
++    private int mSignalPct = 0;
++    private int mRssiDbm = WifiInfo.INVALID_RSSI;
++    private int mLinkSpeedMbps = 0;
++    private String mSecurity = "";
++    private String mIpv4 = "";
++
++    private final Map<String, Integer> mSsidToNetId = new HashMap<>();
++    private final Map<Integer, String> mNetIdToSsid = new HashMap<>();
++    private int mNextNetId = 1;
++
++    private final List<ApEntry> mCachedAps = new ArrayList<>();
++    private long mLastListFetchMs = 0L;
++
++    private static final class ApEntry {
++        final String ssid;
++        final String bssid;
++        final int strength;
++        final int rssiDbm;
++        final int frequencyMhz;
++        final String security;
++        final boolean connected;
++        final boolean saved;
++
++        ApEntry(String ssid, String bssid, int strength, int rssiDbm, int frequencyMhz,
++                String security, boolean connected, boolean saved) {
++            this.ssid = ssid;
++            this.bssid = bssid;
++            this.strength = strength;
++            this.rssiDbm = rssiDbm;
++            this.frequencyMhz = frequencyMhz;
++            this.security = security;
++            this.connected = connected;
++            this.saved = saved;
++        }
++    }
++
++    BlancWifiBridge(@NonNull Context context) {
++        mContext = context;
++        mActive = new File(BRIDGE_DIR).isDirectory();
++        if (mActive) {
++            Log.i(TAG, "Blanc host Wi-Fi bridge enabled (" + HAL_SOCK + ")");
++        }
++    }
++
++    boolean isActive() {
++        return mActive;
++    }
++
++    void start() {
++        if (!mActive || !mStarted.compareAndSet(false, true)) {
++            return;
++        }
++        Thread sub = new Thread(this::subscriberLoop, "BlancWifiBridge-Sub");
++        sub.setDaemon(true);
++        sub.start();
++    }
++
++    int getWifiEnabledState() {
++        ensureInitialState();
++        synchronized (mLock) {
++            return mEnabled ? WifiManager.WIFI_STATE_ENABLED : WifiManager.WIFI_STATE_DISABLED;
++        }
++    }
++
++    void addWifiStateChangedListener(@NonNull IWifiStateChangedListener listener) {
++        mWifiStateListeners.register(listener);
++    }
++
++    void removeWifiStateChangedListener(@NonNull IWifiStateChangedListener listener) {
++        mWifiStateListeners.unregister(listener);
++    }
++
++    void registerScanResultsCallback(@NonNull IScanResultsCallback callback) {
++        mScanResultsCallbacks.register(callback);
++    }
++
++    void unregisterScanResultsCallback(@NonNull IScanResultsCallback callback) {
++        mScanResultsCallbacks.unregister(callback);
++    }
++
++    boolean setWifiEnabled(boolean enable) {
++        final int prevState;
++        final int newState = enable ? WifiManager.WIFI_STATE_ENABLED
++                : WifiManager.WIFI_STATE_DISABLED;
++        synchronized (mLock) {
++            prevState = mEnabled ? WifiManager.WIFI_STATE_ENABLED
++                    : WifiManager.WIFI_STATE_DISABLED;
++            mEnabled = enable;
++            mHasState = true;
++            if (!enable) {
++                mConnected = false;
++                mSsid = "";
++                mBssid = "";
++                mRssiDbm = WifiInfo.INVALID_RSSI;
++                mCachedAps.clear();
++            }
++        }
++        notifyWifiStateChanged(prevState, newState);
++        notifyNetworkStateChanged();
++
++        mExecutor.execute(() -> {
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 1);
++                req.put("cmd", "wifi_set_enabled");
++                req.put("enabled", enable);
++                rpcCall(req, RPC_TIMEOUT_MS);
++                refreshStateFromHost(true);
++                if (enable) {
++                    refreshApListFromHost(false);
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "wifi_set_enabled failed: " + e.getMessage());
++            }
++        });
++        return true;
++    }
++
++    boolean startScan() {
++        if (getWifiEnabledState() != WifiManager.WIFI_STATE_ENABLED) {
++            broadcastScanResults(false);
++            return false;
++        }
++        mExecutor.execute(() -> {
++            boolean ok = refreshApListFromHost(true);
++            broadcastScanResults(ok);
++        });
++        return true;
++    }
++
++    @NonNull
++    List<ScanResult> getScanResults() {
++        ensureInitialState();
++        boolean needFetch;
++        synchronized (mLock) {
++            if (!mEnabled) return Collections.emptyList();
++            needFetch = mCachedAps.isEmpty()
++                    || (SystemClock.elapsedRealtime() - mLastListFetchMs > 30_000L);
++        }
++        if (needFetch) {
++            // Avoid blocking Binder for long: trigger quick fetch if empty, else async refresh.
++            if (isCachedApsEmpty()) {
++                refreshApListFromHost(false);
++            } else {
++                mExecutor.execute(() -> refreshApListFromHost(false));
++            }
++        }
++        return buildScanResultsSnapshot();
++    }
++
++    @NonNull
++    WifiInfo getConnectionInfo() {
++        ensureInitialState();
++        synchronized (mLock) {
++            WifiInfo info = new WifiInfo();
++            if (!mEnabled || !mConnected || TextUtils.isEmpty(mSsid)) {
++                info.setSupplicantState(SupplicantState.DISCONNECTED);
++                info.setNetworkId(WifiConfiguration.INVALID_NETWORK_ID);
++                info.setRssi(WifiInfo.INVALID_RSSI);
++                return info;
++            }
++            int netId = getOrAssignNetIdLocked(mSsid);
++            byte[] ssidBytes = mSsid.getBytes(StandardCharsets.UTF_8);
++            info.setSSID(WifiSsid.fromBytes(ssidBytes));
++            info.setBSSID(validMacOrDefault(mBssid, 0));
++            info.setRssi(computeRssiDbm(mRssiDbm, mSignalPct));
++            int freq = mFrequencyMhz > 0 ? mFrequencyMhz : 5180;
++            info.setFrequency(freq);
++            int speed = mLinkSpeedMbps > 0 ? mLinkSpeedMbps : 866;
++            info.setLinkSpeed(speed);
++            info.setTxLinkSpeedMbps(speed);
++            info.setRxLinkSpeedMbps(speed);
++            info.setWifiStandard(inferWifiStandard(freq, speed));
++            info.setSupplicantState(SupplicantState.COMPLETED);
++            info.setNetworkId(netId);
++            info.setCurrentSecurityType(mapWifiInfoSecurityType(mSecurity));
++            info.setIsPrimary(true);
++            info.setTrusted(true);
++            info.setMacAddress("02:00:00:00:00:00");
++            if (!TextUtils.isEmpty(mIpv4)) {
++                try {
++                    InetAddress addr = InetAddresses.parseNumericAddress(mIpv4);
++                    info.setInetAddress(addr);
++                } catch (IllegalArgumentException ignored) {
++                }
++            }
++            return info;
++        }
++    }
++
++    @NonNull
++    List<WifiConfiguration> getConfiguredNetworks() {
++        ensureInitialState();
++        synchronized (mLock) {
++            Map<String, WifiConfiguration> bySsid = new LinkedHashMap<>();
++            if (mConnected && !TextUtils.isEmpty(mSsid)) {
++                bySsid.put(mSsid, buildConfigLocked(mSsid, mSecurity, true));
++            }
++            for (ApEntry ap : mCachedAps) {
++                if ((ap.saved || ap.connected) && !TextUtils.isEmpty(ap.ssid)
++                        && !bySsid.containsKey(ap.ssid)) {
++                    bySsid.put(ap.ssid, buildConfigLocked(ap.ssid, ap.security, ap.connected));
++                }
++            }
++            return new ArrayList<>(bySsid.values());
++        }
++    }
++
++    @Nullable
++    WifiConfiguration getConnectedConfiguration() {
++        ensureInitialState();
++        synchronized (mLock) {
++            if (!mEnabled || !mConnected || TextUtils.isEmpty(mSsid)) {
++                return null;
++            }
++            return buildConfigLocked(mSsid, mSecurity, true);
++        }
++    }
++
++    @Nullable
++    Network getCurrentNetwork() {
++        ensureInitialState();
++        synchronized (mLock) {
++            if (!mEnabled || !mConnected) return null;
++        }
++        long ident = Binder.clearCallingIdentity();
++        try {
++            ConnectivityManager cm = mContext.getSystemService(ConnectivityManager.class);
++            if (cm == null) return null;
++            for (Network n : cm.getAllNetworks()) {
++                NetworkCapabilities nc = cm.getNetworkCapabilities(n);
++                if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
++                    return n;
++                }
++            }
++            return null;
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
++    void connect(@Nullable WifiConfiguration config, int netId,
++            @Nullable IActionListener callback) {
++        final String ssid;
++        final String password;
++        final String security;
++        if (config != null && !TextUtils.isEmpty(config.SSID)) {
++            ssid = stripQuotes(config.SSID);
++            password = stripQuotes(config.preSharedKey);
++            security = extractSecurityString(config);
++            synchronized (mLock) {
++                getOrAssignNetIdLocked(ssid);
++            }
++        } else {
++            synchronized (mLock) {
++                ssid = mNetIdToSsid.get(netId);
++            }
++            password = "";
++            security = "";
++        }
++
++        if (TextUtils.isEmpty(ssid)) {
++            notifyActionFailure(callback, WifiManager.ActionListener.FAILURE_INTERNAL_ERROR);
++            return;
++        }
++
++        mExecutor.execute(() -> {
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 1);
++                req.put("cmd", "wifi_connect");
++                req.put("ssid", ssid);
++                if (!TextUtils.isEmpty(password)) {
++                    req.put("password", password);
++                }
++                if (!TextUtils.isEmpty(security)) {
++                    req.put("security", security);
++                }
++                JSONObject resp = rpcCall(req, CONNECT_TIMEOUT_MS);
++                boolean ok = resp != null && resp.optBoolean("ok", false);
++                if (ok) {
++                    notifyActionSuccess(callback);
++                    refreshStateFromHost(true);
++                    refreshApListFromHost(false);
++                    broadcastConfiguredNetworksChanged();
++                } else {
++                    Log.w(TAG, "wifi_connect failed for ssid=" + ssid + " resp=" + resp);
++                    notifyActionFailure(callback,
++                            WifiManager.ActionListener.FAILURE_INTERNAL_ERROR);
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "wifi_connect exception: " + e.getMessage());
++                notifyActionFailure(callback, WifiManager.ActionListener.FAILURE_INTERNAL_ERROR);
++            }
++        });
++    }
++
++    void save(@Nullable WifiConfiguration config, @Nullable IActionListener callback) {
++        if (config != null && !TextUtils.isEmpty(config.SSID)) {
++            synchronized (mLock) {
++                getOrAssignNetIdLocked(stripQuotes(config.SSID));
++            }
++            notifyActionSuccess(callback);
++            broadcastConfiguredNetworksChanged();
++        } else {
++            notifyActionFailure(callback, WifiManager.ActionListener.FAILURE_INTERNAL_ERROR);
++        }
++    }
++
++    boolean disconnect() {
++        mExecutor.execute(() -> {
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 1);
++                req.put("cmd", "wifi_disconnect");
++                rpcCall(req, RPC_TIMEOUT_MS);
++                refreshStateFromHost(true);
++            } catch (Exception e) {
++                Log.w(TAG, "wifi_disconnect failed: " + e.getMessage());
++            }
++        });
++        return true;
++    }
++
++    void forget(int netId, @Nullable IActionListener callback) {
++        final String ssid;
++        synchronized (mLock) {
++            ssid = mNetIdToSsid.get(netId);
++        }
++        if (TextUtils.isEmpty(ssid)) {
++            notifyActionFailure(callback, WifiManager.ActionListener.FAILURE_INTERNAL_ERROR);
++            return;
++        }
++        mExecutor.execute(() -> {
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 1);
++                req.put("cmd", "wifi_forget");
++                req.put("ssid", ssid);
++                JSONObject resp = rpcCall(req, RPC_TIMEOUT_MS);
++                boolean ok = resp != null && resp.optBoolean("ok", false);
++                if (ok) {
++                    notifyActionSuccess(callback);
++                    refreshStateFromHost(true);
++                    refreshApListFromHost(false);
++                    broadcastConfiguredNetworksChanged();
++                } else {
++                    notifyActionFailure(callback,
++                            WifiManager.ActionListener.FAILURE_INTERNAL_ERROR);
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "wifi_forget failed: " + e.getMessage());
++                notifyActionFailure(callback, WifiManager.ActionListener.FAILURE_INTERNAL_ERROR);
++            }
++        });
++    }
++
++    private boolean isCachedApsEmpty() {
++        synchronized (mLock) {
++            return mCachedAps.isEmpty();
++        }
++    }
++
++    private void ensureInitialState() {
++        synchronized (mLock) {
++            if (mHasState) return;
++        }
++        refreshStateFromHost(false);
++    }
++
++    private void subscriberLoop() {
++        refreshStateFromHost(true);
++        refreshApListFromHost(false);
++
++        while (true) {
++            LocalSocket sock = null;
++            try {
++                sock = new LocalSocket();
++                sock.connect(new LocalSocketAddress(HAL_SOCK, LocalSocketAddress.Namespace.FILESYSTEM));
++                OutputStream os = sock.getOutputStream();
++                os.write("{\"id\":1,\"cmd\":\"subscribe\",\"topics\":[\"network\"]}\n"
++                        .getBytes(StandardCharsets.UTF_8));
++                os.flush();
++
++                BufferedReader reader = new BufferedReader(
++                        new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
++                String line;
++                while ((line = reader.readLine()) != null) {
++                    if (line.isEmpty()) continue;
++                    try {
++                        JSONObject obj = new JSONObject(line);
++                        if ("wifi_changed".equals(obj.optString("event"))) {
++                            applyWifiJson(obj, true);
++                        }
++                    } catch (JSONException ignored) {
++                    }
++                }
++            } catch (IOException e) {
++                Log.w(TAG, "hal.sock subscriber disconnected: " + e.getMessage());
++            } finally {
++                if (sock != null) {
++                    try {
++                        sock.close();
++                    } catch (IOException ignored) {
++                    }
++                }
++            }
++            SystemClock.sleep(2000);
++        }
++    }
++
++    private boolean refreshStateFromHost(boolean notify) {
++        try {
++            JSONObject req = new JSONObject();
++            req.put("id", 1);
++            req.put("cmd", "wifi_state");
++            JSONObject resp = rpcCall(req, RPC_TIMEOUT_MS);
++            if (resp != null && resp.optBoolean("ok", false)) {
++                applyWifiJson(resp, notify);
++                return true;
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "wifi_state RPC failed: " + e.getMessage());
++        }
++        return false;
++    }
++
++    private void applyWifiJson(@NonNull JSONObject obj, boolean notify) {
++        boolean enabledChanged;
++        boolean connChanged;
++        boolean rssiChanged;
++        int prevState;
++        int newState;
++        int newRssi;
++        boolean nowEnabled;
++
++        synchronized (mLock) {
++            boolean oldEnabled = mEnabled;
++            boolean oldConnected = mConnected;
++            String oldSsid = mSsid;
++            int oldRssi = mRssiDbm;
++
++            mEnabled = obj.optBoolean("enabled", mEnabled);
++            mConnected = mEnabled && obj.optBoolean("connected", false);
++            mSsid = mConnected ? obj.optString("ssid", "") : "";
++            mBssid = mConnected ? obj.optString("bssid", "") : "";
++            mFrequencyMhz = obj.optInt("frequencyMhz", mFrequencyMhz);
++            mSignalPct = obj.optInt("signal", mSignalPct);
++            int rssi = obj.optInt("rssiDbm", 0);
++            mRssiDbm = (rssi < 0) ? rssi : computeRssiDbm(0, mSignalPct);
++            int linkMbps = obj.optInt("linkSpeedMbps", 0);
++            if (linkMbps <= 0) {
++                int kbps = obj.optInt("bitrateKbps", 0);
++                linkMbps = kbps > 0 ? Math.max(1, kbps / 1000) : 0;
++            }
++            mLinkSpeedMbps = linkMbps;
++            mSecurity = obj.optString("security", mSecurity);
++            String ip = obj.optString("ipv4", "");
++            if (TextUtils.isEmpty(ip)) {
++                ip = obj.optString("ip", "");
++            }
++            mIpv4 = ip;
++            if (mConnected && !TextUtils.isEmpty(mSsid)) {
++                getOrAssignNetIdLocked(mSsid);
++            }
++
++            boolean firstInit = !mHasState;
++            mHasState = true;
++            prevState = oldEnabled ? WifiManager.WIFI_STATE_ENABLED
++                    : WifiManager.WIFI_STATE_DISABLED;
++            newState = mEnabled ? WifiManager.WIFI_STATE_ENABLED
++                    : WifiManager.WIFI_STATE_DISABLED;
++            enabledChanged = firstInit || (oldEnabled != mEnabled);
++            connChanged = firstInit || (oldConnected != mConnected) || !oldSsid.equals(mSsid);
++            rssiChanged = Math.abs(oldRssi - mRssiDbm) >= 3;
++            newRssi = mRssiDbm;
++            nowEnabled = mEnabled;
++        }
++
++        if (!notify) return;
++        if (enabledChanged) {
++            notifyWifiStateChanged(prevState, newState);
++            if (nowEnabled) {
++                mExecutor.execute(() -> {
++                    if (refreshApListFromHost(false)) {
++                        broadcastScanResults(true);
++                    }
++                });
++            }
++        }
++        if (connChanged) {
++            broadcastConfiguredNetworksChanged();
++            notifyNetworkStateChanged();
++        } else if (rssiChanged) {
++            broadcastRssiChanged(newRssi);
++        }
++    }
++
++    private boolean refreshApListFromHost(boolean triggerScan) {
++        try {
++            JSONObject req = new JSONObject();
++            req.put("id", 1);
++            req.put("cmd", triggerScan ? "wifi_scan" : "wifi_list");
++            JSONObject resp = rpcCall(req, triggerScan ? 6000 : RPC_TIMEOUT_MS);
++            if (resp == null || !resp.optBoolean("ok", false)) {
++                return false;
++            }
++            JSONArray aps = resp.optJSONArray("aps");
++            List<ApEntry> parsed = new ArrayList<>();
++            if (aps != null) {
++                for (int i = 0; i < aps.length(); i++) {
++                    JSONObject ap = aps.optJSONObject(i);
++                    if (ap == null) continue;
++                    String ssid = ap.optString("ssid", "");
++                    if (TextUtils.isEmpty(ssid)) continue;
++                    String bssid = ap.optString("bssid", "");
++                    int strength = ap.optInt("strength", 0);
++                    int rssi = ap.optInt("rssiDbm", 0);
++                    int freq = ap.optInt("frequencyMhz", 5180);
++                    String sec = ap.optString("security", "");
++                    boolean conn = ap.optBoolean("connected", false);
++                    boolean saved = ap.optBoolean("saved", false);
++                    parsed.add(new ApEntry(ssid, bssid, strength, rssi, freq, sec, conn, saved));
++                }
++            }
++            synchronized (mLock) {
++                mCachedAps.clear();
++                mCachedAps.addAll(parsed);
++                for (ApEntry ap : parsed) {
++                    if (ap.saved || ap.connected) {
++                        getOrAssignNetIdLocked(ap.ssid);
++                    }
++                }
++                mLastListFetchMs = SystemClock.elapsedRealtime();
++            }
++            return true;
++        } catch (Exception e) {
++            Log.w(TAG, "refreshApListFromHost(" + triggerScan + ") failed: " + e.getMessage());
++            return false;
++        }
++    }
++
++    @NonNull
++    private List<ScanResult> buildScanResultsSnapshot() {
++        long nowUs = SystemClock.elapsedRealtime() * 1000L;
++        List<ScanResult> results = new ArrayList<>();
++        boolean sawConnected = false;
++
++        synchronized (mLock) {
++            if (!mEnabled) return results;
++            int idx = 1;
++            for (ApEntry ap : mCachedAps) {
++                if (mConnected && ap.ssid.equals(mSsid)) {
++                    sawConnected = true;
++                }
++                results.add(makeScanResult(ap.ssid, ap.bssid,
++                        computeRssiDbm(ap.rssiDbm, ap.strength),
++                        ap.frequencyMhz, ap.security, nowUs, idx++));
++            }
++            if (mConnected && !sawConnected && !TextUtils.isEmpty(mSsid)) {
++                results.add(makeScanResult(mSsid, mBssid,
++                        computeRssiDbm(mRssiDbm, mSignalPct),
++                        mFrequencyMhz, mSecurity, nowUs, idx));
++            }
++        }
++        return results;
++    }
++
++    private static ScanResult makeScanResult(String ssid, String bssid, int rssiDbm,
++            int freqMhz, String security, long timestampUs, int fallbackIdx) {
++        ScanResult sr = new ScanResult();
++        sr.setWifiSsid(WifiSsid.fromBytes(ssid.getBytes(StandardCharsets.UTF_8)));
++        sr.SSID = ssid;
++        sr.BSSID = validMacOrDefault(bssid, fallbackIdx);
++        sr.level = rssiDbm;
++        sr.frequency = freqMhz > 0 ? freqMhz : 5180;
++        sr.capabilities = mapCapabilities(security);
++        sr.timestamp = timestampUs;
++        sr.channelWidth = ScanResult.CHANNEL_WIDTH_80MHZ;
++        sr.informationElements = new ScanResult.InformationElement[0];
++        return sr;
++    }
++
++    private WifiConfiguration buildConfigLocked(String ssid, String security, boolean connected) {
++        WifiConfiguration cfg = new WifiConfiguration();
++        cfg.networkId = getOrAssignNetIdLocked(ssid);
++        cfg.SSID = "\"" + ssid + "\"";
++        cfg.status = connected ? WifiConfiguration.Status.CURRENT
++                : WifiConfiguration.Status.ENABLED;
++        int secType = mapConfigSecurityType(security);
++        cfg.setSecurityParams(secType);
++        if (secType == WifiConfiguration.SECURITY_TYPE_PSK
++                || secType == WifiConfiguration.SECURITY_TYPE_SAE) {
++            cfg.preSharedKey = "\"********\"";
++        }
++        return cfg;
++    }
++
++    private int getOrAssignNetIdLocked(String ssid) {
++        Integer existing = mSsidToNetId.get(ssid);
++        if (existing != null) return existing;
++        int id = mNextNetId++;
++        mSsidToNetId.put(ssid, id);
++        mNetIdToSsid.put(id, ssid);
++        return id;
++    }
++
++    private void notifyWifiStateChanged(int prevState, int newState) {
++        long ident = Binder.clearCallingIdentity();
++        try {
++            int count = mWifiStateListeners.beginBroadcast();
++            for (int i = 0; i < count; i++) {
++                try {
++                    mWifiStateListeners.getBroadcastItem(i).onWifiStateChanged();
++                } catch (RemoteException ignored) {
++                }
++            }
++            mWifiStateListeners.finishBroadcast();
++
++            Intent intent = new Intent(WifiManager.WIFI_STATE_CHANGED_ACTION);
++            intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT);
++            intent.putExtra(WifiManager.EXTRA_WIFI_STATE, newState);
++            intent.putExtra(WifiManager.EXTRA_PREVIOUS_WIFI_STATE, prevState);
++            mContext.sendStickyBroadcastAsUser(intent, UserHandle.ALL);
++        } catch (Exception e) {
++            Log.w(TAG, "notifyWifiStateChanged failed: " + e.getMessage());
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
++    private void broadcastScanResults(boolean succeeded) {
++        long ident = Binder.clearCallingIdentity();
++        try {
++            int count = mScanResultsCallbacks.beginBroadcast();
++            for (int i = 0; i < count; i++) {
++                try {
++                    mScanResultsCallbacks.getBroadcastItem(i).onScanResultsAvailable();
++                } catch (RemoteException ignored) {
++                }
++            }
++            mScanResultsCallbacks.finishBroadcast();
++
++            Intent intent = new Intent(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION);
++            intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT);
++            intent.putExtra(WifiManager.EXTRA_RESULTS_UPDATED, succeeded);
++            mContext.sendBroadcastAsUser(intent, UserHandle.ALL);
++        } catch (Exception e) {
++            Log.w(TAG, "broadcastScanResults failed: " + e.getMessage());
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
++    private void broadcastConfiguredNetworksChanged() {
++        long ident = Binder.clearCallingIdentity();
++        try {
++            Intent intent = new Intent(WifiManager.CONFIGURED_NETWORKS_CHANGED_ACTION);
++            intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT);
++            mContext.sendBroadcastAsUser(intent, UserHandle.ALL);
++        } catch (Exception e) {
++            Log.w(TAG, "broadcastConfiguredNetworksChanged failed: " + e.getMessage());
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
++    @SuppressWarnings("deprecation")
++    private void notifyNetworkStateChanged() {
++        long ident = Binder.clearCallingIdentity();
++        try {
++            WifiInfo info = getConnectionInfo();
++            boolean conn = info.getSupplicantState() == SupplicantState.COMPLETED;
++            NetworkInfo ni = new NetworkInfo(ConnectivityManager.TYPE_WIFI, 0, "WIFI", "");
++            ni.setDetailedState(
++                    conn ? NetworkInfo.DetailedState.CONNECTED
++                            : NetworkInfo.DetailedState.DISCONNECTED,
++                    null,
++                    conn ? info.getSSID() : null);
++
++            Intent intent = new Intent(WifiManager.NETWORK_STATE_CHANGED_ACTION);
++            intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT);
++            intent.putExtra(WifiManager.EXTRA_NETWORK_INFO, ni);
++            intent.putExtra(WifiManager.EXTRA_WIFI_INFO, info);
++            mContext.sendStickyBroadcastAsUser(intent, UserHandle.ALL);
++        } catch (Exception e) {
++            Log.w(TAG, "notifyNetworkStateChanged failed: " + e.getMessage());
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
++    private void broadcastRssiChanged(int rssi) {
++        long ident = Binder.clearCallingIdentity();
++        try {
++            Intent intent = new Intent(WifiManager.RSSI_CHANGED_ACTION);
++            intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT);
++            intent.putExtra(WifiManager.EXTRA_NEW_RSSI, rssi);
++            mContext.sendStickyBroadcastAsUser(intent, UserHandle.ALL);
++        } catch (Exception e) {
++            Log.w(TAG, "broadcastRssiChanged failed: " + e.getMessage());
++        } finally {
++            Binder.restoreCallingIdentity(ident);
++        }
++    }
++
++    @Nullable
++    private static JSONObject rpcCall(@NonNull JSONObject req, int timeoutMs) {
++        LocalSocket sock = new LocalSocket();
++        try {
++            sock.connect(new LocalSocketAddress(HAL_SOCK, LocalSocketAddress.Namespace.FILESYSTEM));
++            sock.setSoTimeout(timeoutMs);
++            OutputStream os = sock.getOutputStream();
++            os.write((req.toString() + "\n").getBytes(StandardCharsets.UTF_8));
++            os.flush();
++            BufferedReader reader = new BufferedReader(
++                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
++            String line = reader.readLine();
++            if (line == null || line.isEmpty()) return null;
++            return new JSONObject(line);
++        } catch (Exception e) {
++            return null;
++        } finally {
++            try {
++                sock.close();
++            } catch (IOException ignored) {
++            }
++        }
++    }
++
++    private static void notifyActionSuccess(@Nullable IActionListener cb) {
++        if (cb == null) return;
++        try {
++            cb.onSuccess();
++        } catch (RemoteException ignored) {
++        }
++    }
++
++    private static void notifyActionFailure(@Nullable IActionListener cb, int reason) {
++        if (cb == null) return;
++        try {
++            cb.onFailure(reason);
++        } catch (RemoteException ignored) {
++        }
++    }
++
++    private static int computeRssiDbm(int rssiDbm, int signalPct) {
++        if (rssiDbm < -10 && rssiDbm >= -127) {
++            return rssiDbm;
++        }
++        int clamped = Math.max(0, Math.min(100, signalPct));
++        return -100 + (clamped * 50) / 100;  // 0% -> -100 dBm, 100% -> -50 dBm
++    }
++
++    private static int inferWifiStandard(int freqMhz, int linkSpeedMbps) {
++        if (freqMhz >= 5925 || linkSpeedMbps >= 1200) {
++            return ScanResult.WIFI_STANDARD_11AX;
++        }
++        if (freqMhz >= 5000) {
++            return ScanResult.WIFI_STANDARD_11AC;
++        }
++        return ScanResult.WIFI_STANDARD_11N;
++    }
++
++    private static String validMacOrDefault(@Nullable String mac, int fallbackIdx) {
++        if (mac != null && mac.length() == 17 && mac.charAt(2) == ':') {
++            return mac.toLowerCase(Locale.US);
++        }
++        return String.format(Locale.US, "02:00:00:00:00:%02x", fallbackIdx & 0xff);
++    }
++
++    private static String stripQuotes(@Nullable String s) {
++        if (s == null) return "";
++        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
++            return s.substring(1, s.length() - 1);
++        }
++        return s;
++    }
++
++    private static String mapCapabilities(@Nullable String security) {
++        String s = security == null ? "" : security.toUpperCase(Locale.US);
++        if (s.contains("WPA3") || s.contains("SAE")) {
++            return "[RSN-SAE-CCMP][ESS]";
++        }
++        if (s.contains("EAP") || s.contains("802.1X")) {
++            return "[WPA2-EAP-CCMP][RSN-EAP-CCMP][ESS]";
++        }
++        if (s.contains("WPA")) {
++            return "[WPA2-PSK-CCMP][RSN-PSK-CCMP][ESS]";
++        }
++        if (s.contains("WEP")) {
++            return "[WEP][ESS]";
++        }
++        return "[ESS]";
++    }
++
++    private static int mapConfigSecurityType(@Nullable String security) {
++        String s = security == null ? "" : security.toUpperCase(Locale.US);
++        if (s.contains("WPA3") || s.contains("SAE")) {
++            return WifiConfiguration.SECURITY_TYPE_SAE;
++        }
++        if (s.contains("EAP") || s.contains("802.1X")) {
++            return WifiConfiguration.SECURITY_TYPE_EAP;
++        }
++        if (s.contains("WPA")) {
++            return WifiConfiguration.SECURITY_TYPE_PSK;
++        }
++        if (s.contains("WEP")) {
++            return WifiConfiguration.SECURITY_TYPE_WEP;
++        }
++        return WifiConfiguration.SECURITY_TYPE_OPEN;
++    }
++
++    private static int mapWifiInfoSecurityType(@Nullable String security) {
++        return WifiInfo.convertWifiConfigurationSecurityType(mapConfigSecurityType(security));
++    }
++
++    private static String extractSecurityString(@NonNull WifiConfiguration config) {
++        if (config.isSecurityType(WifiConfiguration.SECURITY_TYPE_SAE)) {
++            return "WPA3";
++        }
++        if (config.isSecurityType(WifiConfiguration.SECURITY_TYPE_PSK)) {
++            return "WPA2";
++        }
++        if (config.isSecurityType(WifiConfiguration.SECURITY_TYPE_EAP)) {
++            return "EAP";
++        }
++        if (config.isSecurityType(WifiConfiguration.SECURITY_TYPE_OPEN)
++                || config.isSecurityType(WifiConfiguration.SECURITY_TYPE_OWE)) {
++            return "OPEN";
++        }
++        return !TextUtils.isEmpty(config.preSharedKey) ? "WPA2" : "OPEN";
++    }
++}
+diff --git a/service/java/com/android/server/wifi/WifiServiceImpl.java b/service/java/com/android/server/wifi/WifiServiceImpl.java
+index 8f9765d..a75a5fb 100644
+--- a/service/java/com/android/server/wifi/WifiServiceImpl.java
++++ b/service/java/com/android/server/wifi/WifiServiceImpl.java
+@@ -571,6 +571,7 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+     private final AfcManager mAfcManager;
+     private final TwtManager mTwtManager;
+     private final OpenNetworkNotifier mOpenNetworkNotifier;
++    private final BlancWifiBridge mBlancWifiBridge;
+     private final Nl80211Native mNl80211Native;
+ 
+     /**
+@@ -844,6 +845,7 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+                             "android"));
+         }
+         mOpenNetworkNotifier = mWifiInjector.getOpenNetworkNotifier();
++        mBlancWifiBridge = new BlancWifiBridge(mContext);
+     }
+ 
+     /**
+@@ -988,6 +990,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+             mWifiInjector.getAdaptiveConnectivityEnabledSettingObserver().initialize();
+             mWifiInjector.getNl80211Native().initialize();
+             mIsWifiServiceStarted = true;
++            if (mBlancWifiBridge.isActive()) {
++                mBlancWifiBridge.start();
++            }
+         }, TAG + "#checkAndStartWifi");
+     }
+ 
+@@ -1261,6 +1266,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+                     null);
+             mLastCallerInfoManager.put(WifiManager.API_START_SCAN, Process.myTid(),
+                     callingUid, Binder.getCallingPid(), packageName, true);
++            if (mBlancWifiBridge.isActive()) {
++                return mBlancWifiBridge.startScan();
++            }
+             Boolean scanSuccess = mWifiThreadRunner.call(() ->
+                     mScanRequestProxy.startScan(callingUid, packageName), null,
+                     TAG + "#startScan");
+@@ -1713,6 +1721,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+             }, TAG + "#setWifiEnabled");
+             return true;
+         }
++        if (mBlancWifiBridge.isActive()) {
++            return mBlancWifiBridge.setWifiEnabled(enable);
++        }
+         setWifiEnabledInternal(packageName, enable, callingUid, callingPid, isPrivileged);
+         return true;
+     }
+@@ -1931,6 +1942,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+     @Override
+     public int getWifiEnabledState() {
+         enforceAccessPermission();
++        if (mBlancWifiBridge.isActive()) {
++            return mBlancWifiBridge.getWifiEnabledState();
++        }
+         int state = mActiveModeWarden.getWifiState();
+         // If the wifi is enabling, call it on the wifi handler to get the state after wifi enabled.
+         // This is only needed for pre-T.
+@@ -1956,6 +1970,10 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         if (mVerboseLoggingEnabled) {
+             mLog.info("addWifiStateChangedListener uid=%").c(Binder.getCallingUid()).flush();
+         }
++        if (mBlancWifiBridge.isActive()) {
++            mBlancWifiBridge.addWifiStateChangedListener(listener);
++            return;
++        }
+         mWifiThreadRunner.post(() -> mActiveModeWarden.addWifiStateChangedListener(listener),
+                 TAG + "#addWifiStateChangedListener");
+     }
+@@ -1971,6 +1989,10 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         if (mVerboseLoggingEnabled) {
+             mLog.info("removeWifiStateChangedListener uid=%").c(Binder.getCallingUid()).flush();
+         }
++        if (mBlancWifiBridge.isActive()) {
++            mBlancWifiBridge.removeWifiStateChangedListener(listener);
++            return;
++        }
+         mWifiThreadRunner.post(() -> mActiveModeWarden.removeWifiStateChangedListener(listener),
+                 TAG + "#removeWifiStateChangedListener");
+     }
+@@ -3710,6 +3732,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+             return false;
+         }
+         mLog.info("disconnect uid=%").c(callingUid).flush();
++        if (mBlancWifiBridge.isActive()) {
++            return mBlancWifiBridge.disconnect();
++        }
+         mWifiThreadRunner.post(() -> mActiveModeWarden.getPrimaryClientModeManager().disconnect(),
+                 TAG + "#disconnect");
+         return true;
+@@ -3911,6 +3936,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         } else if (isCarrierApp || isDeviceOrProfileOwner) {
+             targetConfigUid = callingUid; // expose only those configs created by the calling App
+         }
++        if (mBlancWifiBridge.isActive()) {
++            return new ParceledListSlice<>(mBlancWifiBridge.getConfiguredNetworks());
++        }
+         int finalTargetConfigUid = targetConfigUid;
+         List<WifiConfiguration> configs = mWifiThreadRunner.call(
+                 () -> mWifiConfigManager.getSavedNetworks(finalTargetConfigUid),
+@@ -3976,6 +4004,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         if (mVerboseLoggingEnabled) {
+             mLog.info("getPrivilegedConfiguredNetworks uid=%").c(callingUid).flush();
+         }
++        if (mBlancWifiBridge.isActive()) {
++            return new ParceledListSlice<>(mBlancWifiBridge.getConfiguredNetworks());
++        }
+         List<WifiConfiguration> configs = mWifiThreadRunner.call(
+                 () -> mWifiConfigManager.getConfiguredNetworksWithPasswords(),
+                 Collections.emptyList(), TAG + "#getPrivilegedConfiguredNetworks");
+@@ -4005,6 +4036,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+             mLog.info("getPrivilegedConnectedNetwork uid=%").c(callingUid).flush();
+         }
+ 
++        if (mBlancWifiBridge.isActive()) {
++            return mBlancWifiBridge.getConnectedConfiguration();
++        }
+         WifiInfo wifiInfo = mActiveModeWarden.getConnectionInfo();
+         int networkId = wifiInfo.getNetworkId();
+         if (networkId < 0) {
+@@ -5240,21 +5274,28 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+             mLog.info("getConnectionInfo uid=%").c(uid).flush();
+         }
+         mWifiPermissionsUtil.checkPackage(uid, callingPackage);
+-        if (mActiveModeWarden.getWifiState() != WIFI_STATE_ENABLED) {
+-            return new WifiInfo();
+-        }
+         WifiInfo wifiInfo;
+-        if (isCurrentRequestWsContainsCaller(uid, callingPackage)) {
+-            wifiInfo =
+-                    mWifiThreadRunner.call(
+-                            () ->
+-                                    getClientModeManagerIfSecondaryCmmRequestedByCallerPresent(
+-                                                    uid, callingPackage)
+-                                            .getConnectionInfo(),
+-                            new WifiInfo(), TAG + "#getConnectionInfo");
++        if (mBlancWifiBridge.isActive()) {
++            if (mBlancWifiBridge.getWifiEnabledState() != WIFI_STATE_ENABLED) {
++                return new WifiInfo();
++            }
++            wifiInfo = mBlancWifiBridge.getConnectionInfo();
+         } else {
+-            // If no caller
+-            wifiInfo = mActiveModeWarden.getConnectionInfo();
++            if (mActiveModeWarden.getWifiState() != WIFI_STATE_ENABLED) {
++                return new WifiInfo();
++            }
++            if (isCurrentRequestWsContainsCaller(uid, callingPackage)) {
++                wifiInfo =
++                        mWifiThreadRunner.call(
++                                () ->
++                                        getClientModeManagerIfSecondaryCmmRequestedByCallerPresent(
++                                                        uid, callingPackage)
++                                                .getConnectionInfo(),
++                                new WifiInfo(), TAG + "#getConnectionInfo");
++            } else {
++                // If no caller
++                wifiInfo = mActiveModeWarden.getConnectionInfo();
++            }
+         }
+         long ident = Binder.clearCallingIdentity();
+         try {
+@@ -5327,6 +5368,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         try {
+             mWifiPermissionsUtil.enforceCanAccessScanResults(callingPackage, callingFeatureId,
+                     uid, null);
++            if (mBlancWifiBridge.isActive()) {
++                return new ParceledListSlice<>(mBlancWifiBridge.getScanResults());
++            }
+             List<ScanResult> scanResults = mWifiThreadRunner.call(
+                     mScanRequestProxy::getScanResults, Collections.emptyList(),
+                     TAG + "#getScanResults");
+@@ -6675,6 +6719,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         if (mVerboseLoggingEnabled) {
+             mLog.info("getCurrentNetwork uid=%").c(Binder.getCallingUid()).flush();
+         }
++        if (mBlancWifiBridge.isActive()) {
++            return mBlancWifiBridge.getCurrentNetwork();
++        }
+         return mActiveModeWarden.getCurrentNetwork();
+     }
+ 
+@@ -7542,6 +7589,10 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         mLastCallerInfoManager.put(config != null
+                         ? WifiManager.API_CONNECT_CONFIG : WifiManager.API_CONNECT_NETWORK_ID,
+                 Process.myTid(), uid, Binder.getCallingPid(), packageName, true);
++        if (mBlancWifiBridge.isActive()) {
++            mBlancWifiBridge.connect(config, netId, callback);
++            return;
++        }
+         mWifiThreadRunner.post(
+                 () -> {
+                     ActionListenerWrapper wrapper = new ActionListenerWrapper(callback);
+@@ -7686,6 +7737,10 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         mLog.info("save uid=%").c(uid).flush();
+         mLastCallerInfoManager.put(WifiManager.API_SAVE, Process.myTid(),
+                 uid, Binder.getCallingPid(), packageName, true);
++        if (mBlancWifiBridge.isActive()) {
++            mBlancWifiBridge.save(config, callback);
++            return;
++        }
+         mWifiThreadRunner.post(() -> {
+             ActionListenerWrapper wrapper = new ActionListenerWrapper(callback);
+             NetworkUpdateResult result =
+@@ -7722,6 +7777,10 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         }
+         mLastCallerInfoManager.put(WifiManager.API_FORGET, Process.myTid(),
+                 uid, Binder.getCallingPid(), "<unknown>", true);
++        if (mBlancWifiBridge.isActive()) {
++            mBlancWifiBridge.forget(netId, callback);
++            return;
++        }
+         boolean isUserRestrictionConfigWifiShared =
+                 android.multiuser.Flags.userRestrictionConfigWifiSharedPrivate()
+                 && mUserManager.hasUserRestrictionForUser(UserManager.DISALLOW_CONFIG_WIFI_SHARED,
+@@ -7759,6 +7818,10 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         if (mVerboseLoggingEnabled) {
+             mLog.info("registerScanResultsCallback uid=%").c(Binder.getCallingUid()).flush();
+         }
++        if (mBlancWifiBridge.isActive()) {
++            mBlancWifiBridge.registerScanResultsCallback(callback);
++            return;
++        }
+         mWifiThreadRunner.post(() -> {
+             if (!mWifiInjector.getScanRequestProxy().registerScanResultsCallback(callback)) {
+                 Log.e(TAG, "registerScanResultsCallback: Failed to register callback");
+@@ -7778,6 +7841,10 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+         if (mVerboseLoggingEnabled) {
+             mLog.info("unregisterScanResultCallback uid=%").c(Binder.getCallingUid()).flush();
+         }
++        if (mBlancWifiBridge.isActive()) {
++            mBlancWifiBridge.unregisterScanResultsCallback(callback);
++            return;
++        }
+         // post operation to handler thread
+         mWifiThreadRunner.post(() -> mWifiInjector.getScanRequestProxy()
+                         .unregisterScanResultsCallback(callback),

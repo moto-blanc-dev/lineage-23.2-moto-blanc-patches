@@ -1,0 +1,149 @@
+From 7b155c552b2dc5897c3c6049624cb6e200fda21b Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:06:04 +0800
+Subject: [PATCH 2/6] blanc: set WifiInfo networkKey, expose scan results,
+ suppress open-net prompt
+
+Change-Id: I9287e4912c2d881b0f0066b6f857b69c662531de
+---
+ .../server/wifi/AvailableNetworkNotifier.java |  4 +++
+ .../android/server/wifi/BlancWifiBridge.java  | 34 +++++++++++++++++--
+ .../android/server/wifi/ScanRequestProxy.java |  4 +++
+ .../android/server/wifi/WifiServiceImpl.java  |  3 ++
+ 4 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/service/java/com/android/server/wifi/AvailableNetworkNotifier.java b/service/java/com/android/server/wifi/AvailableNetworkNotifier.java
+index 65003f0..da7ea56 100644
+--- a/service/java/com/android/server/wifi/AvailableNetworkNotifier.java
++++ b/service/java/com/android/server/wifi/AvailableNetworkNotifier.java
+@@ -346,6 +346,10 @@ public class AvailableNetworkNotifier {
+      * @param availableNetworks Available networks to choose from and possibly show notification
+      */
+     public void handleScanResults(@NonNull List<ScanDetail> availableNetworks) {
++        if (BlancWifiBridge.isConnectedStatic()) {
++            clearPendingNotification(true /* resetRepeatTime */);
++            return;
++        }
+         if (!isControllerEnabled()) {
+             clearPendingNotification(true /* resetRepeatTime */);
+             return;
+diff --git a/service/java/com/android/server/wifi/BlancWifiBridge.java b/service/java/com/android/server/wifi/BlancWifiBridge.java
+index 1c7c1f2..6493698 100644
+--- a/service/java/com/android/server/wifi/BlancWifiBridge.java
++++ b/service/java/com/android/server/wifi/BlancWifiBridge.java
+@@ -31,6 +31,7 @@ import android.net.wifi.WifiInfo;
+ import android.net.wifi.WifiManager;
+ import android.net.wifi.WifiSsid;
+ import android.os.Binder;
++import android.os.Process;
+ import android.os.RemoteCallbackList;
+ import android.os.RemoteException;
+ import android.os.SystemClock;
+@@ -71,6 +72,8 @@ final class BlancWifiBridge {
+     private static final int RPC_TIMEOUT_MS = 2500;
+     private static final int CONNECT_TIMEOUT_MS = 15000;
+ 
++    private static volatile BlancWifiBridge sActiveInstance;
++
+     private final Context mContext;
+     private final boolean mActive;
+     private final ExecutorService mExecutor = Executors.newSingleThreadExecutor(r -> {
+@@ -132,10 +135,24 @@ final class BlancWifiBridge {
+         mContext = context;
+         mActive = new File(BRIDGE_DIR).isDirectory();
+         if (mActive) {
++            sActiveInstance = this;
+             Log.i(TAG, "Blanc host Wi-Fi bridge enabled (" + HAL_SOCK + ")");
+         }
+     }
+ 
++    @Nullable
++    static BlancWifiBridge getActiveInstance() {
++        return sActiveInstance;
++    }
++
++    static boolean isConnectedStatic() {
++        BlancWifiBridge inst = sActiveInstance;
++        if (inst == null) return false;
++        synchronized (inst.mLock) {
++            return inst.mEnabled && inst.mConnected && !TextUtils.isEmpty(inst.mSsid);
++        }
++    }
++
+     boolean isActive() {
+         return mActive;
+     }
+@@ -254,6 +271,8 @@ final class BlancWifiBridge {
+                 return info;
+             }
+             int netId = getOrAssignNetIdLocked(mSsid);
++            int cfgSecType = mapConfigSecurityType(mSecurity);
++            WifiConfiguration cfg = buildConfigLocked(mSsid, mSecurity, true);
+             byte[] ssidBytes = mSsid.getBytes(StandardCharsets.UTF_8);
+             info.setSSID(WifiSsid.fromBytes(ssidBytes));
+             info.setBSSID(validMacOrDefault(mBssid, 0));
+@@ -267,7 +286,11 @@ final class BlancWifiBridge {
+             info.setWifiStandard(inferWifiStandard(freq, speed));
+             info.setSupplicantState(SupplicantState.COMPLETED);
+             info.setNetworkId(netId);
+-            info.setCurrentSecurityType(mapWifiInfoSecurityType(mSecurity));
++            info.setCurrentSecurityType(WifiInfo.convertWifiConfigurationSecurityType(cfgSecType));
++            String netKey = cfg.getNetworkKeyFromSecurityType(cfgSecType);
++            if (!TextUtils.isEmpty(netKey)) {
++                info.setNetworkKey(netKey);
++            }
+             info.setIsPrimary(true);
+             info.setTrusted(true);
+             info.setMacAddress("02:00:00:00:00:00");
+@@ -464,7 +487,10 @@ final class BlancWifiBridge {
+ 
+     private void subscriberLoop() {
+         refreshStateFromHost(true);
+-        refreshApListFromHost(false);
++        if (refreshApListFromHost(false)) {
++            broadcastConfiguredNetworksChanged();
++            broadcastScanResults(true);
++        }
+ 
+         while (true) {
+             LocalSocket sock = null;
+@@ -681,6 +707,10 @@ final class BlancWifiBridge {
+         cfg.SSID = "\"" + ssid + "\"";
+         cfg.status = connected ? WifiConfiguration.Status.CURRENT
+                 : WifiConfiguration.Status.ENABLED;
++        cfg.creatorUid = Process.SYSTEM_UID;
++        cfg.lastUpdateUid = Process.SYSTEM_UID;
++        cfg.shared = true;
++        cfg.allowAutojoin = true;
+         int secType = mapConfigSecurityType(security);
+         cfg.setSecurityParams(secType);
+         if (secType == WifiConfiguration.SECURITY_TYPE_PSK
+diff --git a/service/java/com/android/server/wifi/ScanRequestProxy.java b/service/java/com/android/server/wifi/ScanRequestProxy.java
+index 72609b0..0dbe48e 100644
+--- a/service/java/com/android/server/wifi/ScanRequestProxy.java
++++ b/service/java/com/android/server/wifi/ScanRequestProxy.java
+@@ -573,6 +573,10 @@ public class ScanRequestProxy {
+      */
+     @Keep
+     public List<ScanResult> getScanResults() {
++        BlancWifiBridge blanc = BlancWifiBridge.getActiveInstance();
++        if (blanc != null) {
++            return blanc.getScanResults();
++        }
+         // return a copy to prevent external modification
+         return new ArrayList<>(combineScanResultsCache().values());
+     }
+diff --git a/service/java/com/android/server/wifi/WifiServiceImpl.java b/service/java/com/android/server/wifi/WifiServiceImpl.java
+index a75a5fb..a6bfbb4 100644
+--- a/service/java/com/android/server/wifi/WifiServiceImpl.java
++++ b/service/java/com/android/server/wifi/WifiServiceImpl.java
+@@ -5315,6 +5315,9 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+                 }
+                 redactions &= ~NetworkCapabilities.REDACT_FOR_NETWORK_SETTINGS;
+             }
++            if (uid == Process.SYSTEM_UID && mBlancWifiBridge.isActive()) {
++                redactions &= ~NetworkCapabilities.REDACT_FOR_ACCESS_FINE_LOCATION;
++            }
+             try {
+                 mWifiPermissionsUtil.enforceCanAccessScanResults(callingPackage, callingFeatureId,
+                         uid, null);

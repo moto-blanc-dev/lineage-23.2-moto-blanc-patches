@@ -1,0 +1,140 @@
+From 3102916adf31b0c2b30b20a77dcb6ff1f9bfe665 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 12:11:45 +0800
+Subject: [PATCH 1/2] blanc: health: bridge real battery status from
+ robot-linux-bridge hal.sock
+
+Change-Id: Ifbc136ad25f4777a6a77ac5adb9d2cb1552ddb84
+---
+ health/aidl/default/Health.cpp | 110 ++++++++++++++++++++++++++++++---
+ 1 file changed, 101 insertions(+), 9 deletions(-)
+
+diff --git a/health/aidl/default/Health.cpp b/health/aidl/default/Health.cpp
+index 90ab21f..43f4a3e 100644
+--- a/health/aidl/default/Health.cpp
++++ b/health/aidl/default/Health.cpp
+@@ -22,6 +22,12 @@
+ #include <android/binder_process.h>
+ #include <android/hardware/health/translate-ndk.h>
+ #include <health/utils.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <cstdlib>
++#include <cstring>
+ 
+ #include "LinkedCallback.h"
+ #include "health-convert.h"
+@@ -259,16 +265,102 @@ std::optional<bool> Health::ShouldKeepScreenOn() {
+ // Subclass helpers / overrides
+ //
+ 
+-void Health::UpdateHealthInfo(HealthInfo* /* health_info */) {
+-    /*
+-        // Sample code for a subclass to implement this:
+-        // If you need to modify values (e.g. batteryChargeTimeToFullNowSeconds), do it here.
+-        health_info->batteryChargeTimeToFullNowSeconds = calculate_charge_time_seconds();
++void Health::UpdateHealthInfo(HealthInfo* health_info) {
++    if (!health_info) return;
+ 
+-        // If you need to call healthd_board_battery_update, modify its signature
+-        // and implementation to operate on HealthInfo directly, then call:
+-        healthd_board_battery_update(health_info);
+-    */
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) return;
++
++    struct timeval tv { .tv_sec = 0, .tv_usec = 500000 };
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    strncpy(addr.sun_path, "/run/robot-bridge/hal.sock", sizeof(addr.sun_path) - 1);
++    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++        close(fd);
++        return;
++    }
++
++    const char* req = "{\"id\":1,\"cmd\":\"health_get\"}\n";
++    if (write(fd, req, strlen(req)) != static_cast<ssize_t>(strlen(req))) {
++        close(fd);
++        return;
++    }
++
++    std::string resp;
++    char buf[1024];
++    ssize_t n;
++    while ((n = read(fd, buf, sizeof(buf))) > 0) {
++        resp.append(buf, static_cast<size_t>(n));
++        if (resp.find('\n') != std::string::npos) break;
++    }
++    close(fd);
++
++    if (resp.find("\"ok\":true") == std::string::npos) return;
++
++    auto getInt = [&](const char* key, int64_t* out) -> bool {
++        std::string pat = std::string("\"") + key + "\":";
++        size_t p = resp.find(pat);
++        if (p == std::string::npos) return false;
++        p += pat.size();
++        char* end = nullptr;
++        long long v = strtoll(resp.c_str() + p, &end, 10);
++        if (end == resp.c_str() + p) return false;
++        *out = v;
++        return true;
++    };
++    auto getBool = [&](const char* key, bool* out) -> bool {
++        std::string pat = std::string("\"") + key + "\":";
++        size_t p = resp.find(pat);
++        if (p == std::string::npos) return false;
++        p += pat.size();
++        if (resp.compare(p, 4, "true") == 0) { *out = true; return true; }
++        if (resp.compare(p, 5, "false") == 0) { *out = false; return true; }
++        return false;
++    };
++
++    int64_t val = 0;
++    bool bval = false;
++    health_info->batteryPresent = true;
++    if (getInt("capacity", &val)) {
++        health_info->batteryLevel = static_cast<int32_t>(val);
++    }
++    if (getBool("usbOnline", &bval)) {
++        health_info->chargerUsbOnline = bval;
++    }
++    if (getBool("wirelessOnline", &bval)) {
++        health_info->chargerWirelessOnline = bval;
++    }
++    if (getInt("voltageUv", &val) && val > 0) {
++        health_info->batteryVoltageMillivolts = static_cast<int32_t>(val / 1000);
++    }
++    if (getInt("currentUa", &val)) {
++        health_info->batteryCurrentMicroamps = static_cast<int32_t>(val);
++    }
++    if (getInt("tempDeciC", &val)) {
++        health_info->batteryTemperatureTenthsCelsius = static_cast<int32_t>(val);
++    }
++    if (getInt("timeToFullSec", &val) && val > 0) {
++        health_info->batteryChargeTimeToFullNowSeconds = val;
++    }
++    if (resp.find("\"status\":\"Charging\"") != std::string::npos) {
++        health_info->batteryStatus = BatteryStatus::CHARGING;
++    } else if (resp.find("\"status\":\"Full\"") != std::string::npos) {
++        health_info->batteryStatus = BatteryStatus::FULL;
++    } else if (resp.find("\"status\":\"Not charging\"") != std::string::npos) {
++        health_info->batteryStatus = BatteryStatus::NOT_CHARGING;
++    } else if (resp.find("\"status\":\"Discharging\"") != std::string::npos) {
++        health_info->batteryStatus = BatteryStatus::DISCHARGING;
++    }
++    if (resp.find("\"health\":\"Good\"") != std::string::npos) {
++        health_info->batteryHealth = BatteryHealth::GOOD;
++    } else if (resp.find("\"health\":\"Overheat\"") != std::string::npos) {
++        health_info->batteryHealth = BatteryHealth::OVERHEAT;
++    } else if (resp.find("\"health\":\"Cold\"") != std::string::npos) {
++        health_info->batteryHealth = BatteryHealth::COLD;
++    }
+ }
+ 
+ //

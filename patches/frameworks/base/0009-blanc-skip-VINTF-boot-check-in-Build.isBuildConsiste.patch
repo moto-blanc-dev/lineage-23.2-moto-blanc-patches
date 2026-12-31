@@ -1,0 +1,36 @@
+From 9cbf6cdf903a83b0df86029850089ac938a2711d Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 13:08:25 +0800
+Subject: [PATCH 09/10] blanc: skip VINTF boot check in Build.isBuildConsistent
+ on user builds
+
+Waydroid runs on mainline Linux 7.4 without selinuxfs, causing VintfObject.verifyBuildAtBoot() to return kernelSepolicyVersion=0 (< 30) on user builds and show a spurious system_error_manufacturer dialog at boot.
+
+Change-Id: I74db7c039931248c0d2f4a383e044bca136dd317
+---
+ core/java/android/os/Build.java | 12 +++---------
+ 1 file changed, 3 insertions(+), 9 deletions(-)
+
+diff --git a/core/java/android/os/Build.java b/core/java/android/os/Build.java
+index e2e5264ea..042164b5a 100644
+--- a/core/java/android/os/Build.java
++++ b/core/java/android/os/Build.java
+@@ -1729,15 +1729,9 @@ public class Build {
+      * @hide
+      */
+     public static boolean isBuildConsistent() {
+-        // Don't care on eng builds.  Incremental build may trigger false negative.
+-        if (!IS_USER) return true;
+-
+-        int result = VintfObject.verifyBuildAtBoot();
+-        if (result != 0) {
+-            Slog.e(TAG, "Vendor interface is incompatible, error=" + result);
+-           return false;
+-        }
+-
++        // Waydroid runs on a mainline Linux host kernel without selinuxfs, so
++        // VintfObject.verifyBuildAtBoot() fails kernelSepolicyVersion >= 30 on
++        // user builds and triggers a spurious system_error_manufacturer dialog.
+         return true;
+     }
+ 

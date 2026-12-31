@@ -1,0 +1,101 @@
+From 4cd6f52a66ff6bde478136bada7b1dd69323ba61 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 00:12:02 +0800
+Subject: [PATCH 07/10] blanc: use BlancLinuxHost TaskDescription label and
+ icon in Desktop Windowing header
+
+Change-Id: I8ef634b51e13cb99b751d97e51a8144a25140b85
+---
+ .../WindowDecorTaskResourceLoaderImpl.kt      | 49 +++++++++++++++++--
+ 1 file changed, 45 insertions(+), 4 deletions(-)
+
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt
+index 74baefde7..e37bbb95c 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt
+@@ -16,12 +16,14 @@
+ package com.android.wm.shell.windowdecor.common
+ 
+ import android.annotation.DimenRes
++import android.app.ActivityManager
+ import android.app.ActivityManager.RunningTaskInfo
+ import android.content.Context
+ import android.content.pm.ActivityInfo
+ import android.content.pm.PackageManager
+ import android.content.pm.PackageManager.NameNotFoundException
+ import android.graphics.Bitmap
++import android.graphics.drawable.BitmapDrawable
+ import android.os.Handler
+ import android.os.LocaleList
+ import android.os.UserHandle
+@@ -140,9 +142,19 @@ class WindowDecorTaskResourceLoaderImpl(
+         checkWindowDecorExists(taskInfo)
+         val cachedResources = taskToResourceCache[taskInfo.taskId]
+         val localeListActiveOnCacheTime = localeListOnCache[taskInfo.taskId]
++        val isCustomLabelHost = LINUX_HOST_PACKAGE == taskInfo.baseIntent.component?.packageName
++        val currentCustomLabel =
++            if (isCustomLabelHost) {
++                taskInfo.taskDescription?.label?.toString()?.trim()?.takeIf { it.isNotEmpty() }
++            } else {
++                null
++            }
++        val customLabelMatches =
++            currentCustomLabel == null || currentCustomLabel == cachedResources?.appName?.toString()
+         if (
+             cachedResources != null &&
+-                taskInfo.getConfiguration().getLocales().equals(localeListActiveOnCacheTime)
++                taskInfo.getConfiguration().getLocales().equals(localeListActiveOnCacheTime) &&
++                customLabelMatches
+         ) {
+             callback(cachedResources.appName, cachedResources.appIcon)
+             return
+@@ -195,10 +207,38 @@ class WindowDecorTaskResourceLoaderImpl(
+         withContext(bgDispatcher) {
+             Trace.beginSection("$TAG#loadAppResources")
+             try {
+-                val pm = userProfilesContexts.getOrCreate(taskInfo.userId).packageManager
++                val userContext = userProfilesContexts.getOrCreate(taskInfo.userId)
++                val pm = userContext.packageManager
+                 val activityInfo = getActivityInfo(taskInfo, pm)
+-                val appName = pm.getApplicationLabel(activityInfo.applicationInfo)
+-                val appIconDrawable = iconProvider.getIcon(activityInfo)
++                val isLinuxHost = LINUX_HOST_PACKAGE == activityInfo.packageName
++                val customLabel =
++                    if (isLinuxHost) {
++                        taskInfo.taskDescription
++                            ?.label
++                            ?.toString()
++                            ?.trim()
++                            ?.takeIf { it.isNotEmpty() }
++                    } else {
++                        null
++                    }
++                val appName = customLabel ?: pm.getApplicationLabel(activityInfo.applicationInfo)
++                val customIcon =
++                    if (isLinuxHost) {
++                        taskInfo.taskDescription?.let { desc ->
++                            desc.inMemoryIcon
++                                ?: desc.iconFilename?.let {
++                                    ActivityManager.TaskDescription.loadTaskDescriptionIcon(
++                                        it,
++                                        taskInfo.userId,
++                                    )
++                                }
++                        }
++                    } else {
++                        null
++                    }
++                val appIconDrawable =
++                    customIcon?.let { BitmapDrawable(userContext.resources, it) }
++                        ?: iconProvider.getIcon(activityInfo)
+                 val badgedAppIconDrawable =
+                     pm.getUserBadgedIcon(appIconDrawable, taskInfo.userHandle())
+                 val appIcon =
+@@ -257,6 +297,7 @@ class WindowDecorTaskResourceLoaderImpl(
+ 
+     companion object {
+         private const val TAG = "AppResourceProvider"
++        private const val LINUX_HOST_PACKAGE = "org.blanc.linuxhost"
+     }
+ }
+ 

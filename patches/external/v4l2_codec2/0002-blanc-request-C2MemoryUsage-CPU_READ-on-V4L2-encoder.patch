@@ -1,0 +1,25 @@
+From 94f67a4814687dc639dc68d7b67ec4e64f8e1f8c Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 21:52:50 +0800
+Subject: [PATCH 2/3] blanc: request C2MemoryUsage::CPU_READ on V4L2 encoder
+ input for minigbm lock()
+
+Change-Id: I78f03c70b69f9f5e0dee0fb5e722dd95a08a041a
+---
+ components/EncodeInterface.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/components/EncodeInterface.cpp b/components/EncodeInterface.cpp
+index 0a5e044..51b29f6 100644
+--- a/components/EncodeInterface.cpp
++++ b/components/EncodeInterface.cpp
+@@ -374,7 +374,8 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
+ 
+     addParameter(DefineParam(mInputMemoryUsage, C2_PARAMKEY_INPUT_STREAM_USAGE)
+                          .withConstValue(new C2StreamUsageTuning::input(
+-                                 0u, static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)))
++                                 0u, static_cast<uint64_t>(C2MemoryUsage::CPU_READ) |
++                                             static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)))
+                          .build());
+ 
+     addParameter(

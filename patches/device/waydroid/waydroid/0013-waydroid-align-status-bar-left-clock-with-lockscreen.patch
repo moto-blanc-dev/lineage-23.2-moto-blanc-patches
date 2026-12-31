@@ -1,0 +1,60 @@
+From a7a14e31f44a0e36a9d26f305a79bc9d3f6bfa81 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 23:51:48 +0800
+Subject: [PATCH 13/17] waydroid: align status bar left clock with lockscreen
+ and clean init.rc prop syntax
+
+- Add SystemUI dimens overlays setting status_bar_padding_start to 16dp (outer) and 24dp (sw600dp unfolded) to match lockscreen keyguard_carrier_text_margin 1:1.
+- Replace $$(...) with backticks in init.waydroid.vendor.rc so Android init logs zero deprecated property-expansion warnings on API >= R.
+- Keep STNFC_CONTROL_CLK=0 in libnfc-hal-st.conf (kernel st21nfc driver gates RPMH_LN_BB_CLK1 on open/release).
+---
+ configs/init.waydroid.vendor.rc                          | 2 +-
+ .../base/packages/SystemUI/res/values-sw600dp/dimens.xml | 9 +++++++++
+ .../base/packages/SystemUI/res/values/dimens.xml         | 9 +++++++++
+ 3 files changed, 19 insertions(+), 1 deletion(-)
+ create mode 100644 overlay/frameworks/base/packages/SystemUI/res/values-sw600dp/dimens.xml
+ create mode 100644 overlay/frameworks/base/packages/SystemUI/res/values/dimens.xml
+
+diff --git a/configs/init.waydroid.vendor.rc b/configs/init.waydroid.vendor.rc
+index d6b0dd8..ad7d2f1 100644
+--- a/configs/init.waydroid.vendor.rc
++++ b/configs/init.waydroid.vendor.rc
+@@ -3,7 +3,7 @@ on early-init
+ 
+ on post-fs-data
+    # Publish mainline UDC name for UsbDeviceManager sysfs gadget state monitor
+-   exec -- /vendor/bin/sh -c "udc=$$(ls /sys/class/udc 2>/dev/null | head -n 1); case $$udc in '') udc=a600000.usb;; esac; setprop sys.usb.controller $$udc"
++   exec -- /vendor/bin/sh -c "setprop sys.usb.controller `ls /sys/class/udc 2>/dev/null | head -n 1 | grep . || echo a600000.usb`"
+ 
+    # Create the directories used by the Wireless subsystem
+    mkdir /data/vendor/wifi 0771 wifi wifi
+diff --git a/overlay/frameworks/base/packages/SystemUI/res/values-sw600dp/dimens.xml b/overlay/frameworks/base/packages/SystemUI/res/values-sw600dp/dimens.xml
+new file mode 100644
+index 0000000..d051b9d
+--- /dev/null
++++ b/overlay/frameworks/base/packages/SystemUI/res/values-sw600dp/dimens.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++     SPDX-License-Identifier: Apache-2.0
++-->
++<resources>
++    <!-- Align unfolded inner-display status bar left clock with sw600dp keyguard_carrier_text_margin (24dp) -->
++    <dimen name="status_bar_padding_start">24dp</dimen>
++</resources>
+diff --git a/overlay/frameworks/base/packages/SystemUI/res/values/dimens.xml b/overlay/frameworks/base/packages/SystemUI/res/values/dimens.xml
+new file mode 100644
+index 0000000..b69a525
+--- /dev/null
++++ b/overlay/frameworks/base/packages/SystemUI/res/values/dimens.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++     SPDX-License-Identifier: Apache-2.0
++-->
++<resources>
++    <!-- Align home/desktop status bar left clock with lockscreen keyguard_carrier_text_margin (16dp) -->
++    <dimen name="status_bar_padding_start">16dp</dimen>
++</resources>

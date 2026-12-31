@@ -1,0 +1,2799 @@
+From 9e447222e0e075915050c61ec1633ff69d064fcf Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 18:17:39 +0800
+Subject: [PATCH 1/2] blanc: integrate Fcitx5/LibIME Chinese Pinyin input with
+ seamless CN/EN switching
+
+Add Simplified Chinese Pinyin (zh_CN) subtype, native Material You Pinyin
+and Chinese symbol keyboard layouts, instant CN/EN toggle key, scrollable
+and expandable candidate bar, hardware keyboard support, and Pinyin
+preferences backed by host robot-fcitx-ime (libime + fcitx5 dictionaries
+over /run/robot-bridge/ime.sock). Also mark en_US as
+EnabledWhenDefaultIsNotAsciiCapable so zh-CN systems enable both
+Chinese (Pinyin) and English (US) out of the box.
+
+Change-Id: I5bc86ef398edc3fa70745d3cf15c0d75afd769e5
+---
+ java/res/layout/main_keyboard_frame.xml       |  28 +-
+ java/res/layout/suggestions_strip.xml         |  37 +
+ java/res/values-zh-rCN/strings.xml            |  21 +
+ java/res/values/donottranslate.xml            |  22 +
+ java/res/values/strings.xml                   |  24 +
+ java/res/xml/kbd_pinyin.xml                   |  12 +
+ java/res/xml/kbd_pinyin_symbols.xml           |  84 ++
+ java/res/xml/kbd_pinyin_symbols_shift.xml     |  82 ++
+ java/res/xml/key_styles_common.xml            |   9 +-
+ java/res/xml/keyboard_layout_set_pinyin.xml   |  29 +
+ java/res/xml/method.xml                       |  13 +-
+ java/res/xml/prefs_screen_preferences.xml     |  34 +
+ java/res/xml/row_pinyin4.xml                  |  71 ++
+ java/res/xml/rows_pinyin.xml                  |  43 +
+ .../android/inputmethod/latin/LatinIME.java   | 172 +++-
+ .../latin/chinese/FcitxBridgeClient.java      | 422 +++++++++
+ .../latin/chinese/FcitxPinyinController.java  | 835 ++++++++++++++++++
+ .../settings/PreferencesSettingsFragment.java |  17 +
+ .../inputmethod/latin/settings/Settings.java  |   7 +
+ .../suggestions/SuggestionStripView.java      | 276 +++++-
+ 20 files changed, 2225 insertions(+), 13 deletions(-)
+ create mode 100644 java/res/xml/kbd_pinyin.xml
+ create mode 100644 java/res/xml/kbd_pinyin_symbols.xml
+ create mode 100644 java/res/xml/kbd_pinyin_symbols_shift.xml
+ create mode 100644 java/res/xml/keyboard_layout_set_pinyin.xml
+ create mode 100644 java/res/xml/row_pinyin4.xml
+ create mode 100644 java/res/xml/rows_pinyin.xml
+ create mode 100644 java/src/com/android/inputmethod/latin/chinese/FcitxBridgeClient.java
+ create mode 100644 java/src/com/android/inputmethod/latin/chinese/FcitxPinyinController.java
+
+diff --git a/java/res/layout/main_keyboard_frame.xml b/java/res/layout/main_keyboard_frame.xml
+index ebf7466..6ad2369 100644
+--- a/java/res/layout/main_keyboard_frame.xml
++++ b/java/res/layout/main_keyboard_frame.xml
+@@ -37,9 +37,31 @@
+ 
+     <!-- To ensure that key preview popup is correctly placed when the current system locale is
+          one of RTL locales, layoutDirection="ltr" is needed in the SDK version 17+. -->
+-    <com.android.inputmethod.keyboard.MainKeyboardView
+-        android:id="@+id/keyboard_view"
++    <FrameLayout
++        android:id="@+id/keyboard_body_container"
+         android:layoutDirection="ltr"
+         android:layout_width="match_parent"
+-        android:layout_height="wrap_content" />
++        android:layout_height="wrap_content" >
++        <com.android.inputmethod.keyboard.MainKeyboardView
++            android:id="@+id/keyboard_view"
++            android:layoutDirection="ltr"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content" />
++        <ScrollView
++            android:id="@+id/chinese_candidates_grid_scroll"
++            android:layoutDirection="ltr"
++            android:layout_width="match_parent"
++            android:layout_height="match_parent"
++            android:visibility="gone"
++            android:clickable="true"
++            android:focusable="true"
++            android:overScrollMode="never" >
++            <LinearLayout
++                android:id="@+id/chinese_candidates_grid"
++                android:orientation="vertical"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:padding="4dp" />
++        </ScrollView>
++    </FrameLayout>
+ </LinearLayout>
+diff --git a/java/res/layout/suggestions_strip.xml b/java/res/layout/suggestions_strip.xml
+index 47e9a91..af9b26a 100644
+--- a/java/res/layout/suggestions_strip.xml
++++ b/java/res/layout/suggestions_strip.xml
+@@ -61,4 +61,41 @@
+         android:layout_centerVertical="true"
+         android:contentDescription="@string/spoken_description_mic"
+         style="?attr/suggestionWordStyle" />
++    <LinearLayout
++        android:id="@+id/chinese_candidates_bar"
++        android:orientation="horizontal"
++        android:layout_width="match_parent"
++        android:layout_height="match_parent"
++        android:gravity="center_vertical"
++        android:visibility="gone"
++        android:hapticFeedbackEnabled="false"
++        android:soundEffectsEnabled="false" >
++        <HorizontalScrollView
++            android:id="@+id/chinese_candidates_scroll"
++            android:layout_width="0dp"
++            android:layout_height="match_parent"
++            android:layout_weight="1"
++            android:scrollbars="none"
++            android:overScrollMode="never"
++            android:fillViewport="false" >
++            <LinearLayout
++                android:id="@+id/chinese_candidates_container"
++                android:orientation="horizontal"
++                android:layout_width="wrap_content"
++                android:layout_height="match_parent"
++                android:gravity="center_vertical"
++                android:hapticFeedbackEnabled="false"
++                android:soundEffectsEnabled="false" />
++        </HorizontalScrollView>
++        <TextView
++            android:id="@+id/chinese_candidates_expand_btn"
++            android:layout_width="44dp"
++            android:layout_height="match_parent"
++            android:gravity="center"
++            android:text="&#x25BE;"
++            android:textSize="18dp"
++            android:visibility="gone"
++            android:contentDescription="@string/spoken_description_expand_candidates"
++            style="?attr/suggestionWordStyle" />
++    </LinearLayout>
+ </merge>
+diff --git a/java/res/values-zh-rCN/strings.xml b/java/res/values-zh-rCN/strings.xml
+index 0467134..97a4894 100644
+--- a/java/res/values-zh-rCN/strings.xml
++++ b/java/res/values-zh-rCN/strings.xml
+@@ -107,11 +107,13 @@
+     <string name="subtype_es_US" msgid="3224986579031001684">"西班牙语（美国）"</string>
+     <string name="subtype_hi_ZZ" msgid="5025145456877877595">"印地英语"</string>
+     <string name="subtype_sr_ZZ" msgid="440245129648071485">"塞尔维亚语（拉丁语布局）"</string>
++    <string name="subtype_zh_CN">"中文（拼音）"</string>
+     <string name="subtype_with_layout_en_GB" msgid="4220344684463778660">"英式英语（<xliff:g id="KEYBOARD_LAYOUT">%s</xliff:g>）"</string>
+     <string name="subtype_with_layout_en_US" msgid="4599421650961912769">"美式英语（<xliff:g id="KEYBOARD_LAYOUT">%s</xliff:g>）"</string>
+     <string name="subtype_with_layout_es_US" msgid="6866331205974243592">"美式西班牙语（<xliff:g id="KEYBOARD_LAYOUT">%s</xliff:g>）"</string>
+     <string name="subtype_with_layout_hi_ZZ" msgid="5439623653083985558">"印地英语（<xliff:g id="KEYBOARD_LAYOUT">%s</xliff:g>）"</string>
+     <string name="subtype_with_layout_sr_ZZ" msgid="546465971819327060">"塞尔维亚语（<xliff:g id="KEYBOARD_LAYOUT">%s</xliff:g>布局）"</string>
++    <string name="subtype_with_layout_zh_CN">"中文（<xliff:g id="KEYBOARD_LAYOUT">%s</xliff:g>）"</string>
+     <string name="subtype_generic_traditional" msgid="5321023815277210849">"<xliff:g id="LANGUAGE_NAME">%s</xliff:g>（传统）"</string>
+     <string name="subtype_generic_compact" msgid="2858514299576793292">"<xliff:g id="LANGUAGE_NAME">%s</xliff:g>（紧凑型）"</string>
+     <string name="subtype_no_language" msgid="3126489367892967889">"无语言（字母）"</string>
+@@ -209,4 +211,23 @@
+     <string name="user_dict_settings_more_languages" msgid="4436784162689712198">"更多语言…"</string>
+     <string name="user_dict_settings_delete" msgid="7688033506773806537">"删除"</string>
+     <string name="user_dict_fast_scroll_alphabet" msgid="6814045626833403178">" ABCDEFGHIJKLMNOPQRSTUVWXYZ"</string>
++    <string name="prefs_category_chinese_pinyin">"中文拼音"</string>
++    <string name="prefs_pinyin_fuzzy_title">"模糊音"</string>
++    <string name="prefs_pinyin_fuzzy_summary">"自动兼容常见声母与韵母混淆（如 z/zh、c/ch、s/sh、an/ang）"</string>
++    <string name="prefs_pinyin_correction_title">"键盘容错纠错"</string>
++    <string name="prefs_pinyin_correction_summary">"拼音输入时自动纠正相邻按键误触"</string>
++    <string name="prefs_pinyin_chinese_punct_title">"中文标点"</string>
++    <string name="prefs_pinyin_chinese_punct_summary">"中文模式下使用全角中文标点符号"</string>
++    <string name="prefs_pinyin_prediction_title">"联想词预测"</string>
++    <string name="prefs_pinyin_prediction_summary">"上屏后提供后续常用中文词组建议"</string>
++    <string name="prefs_pinyin_shuangpin_title">"拼音方案"</string>
++    <string name="prefs_pinyin_shuangpin_none">"全拼"</string>
++    <string name="prefs_pinyin_shuangpin_xiaohe">"小鹤双拼"</string>
++    <string name="prefs_pinyin_shuangpin_ziranma">"自然码双拼"</string>
++    <string name="prefs_pinyin_shuangpin_ms">"微软双拼"</string>
++    <string name="prefs_pinyin_shuangpin_ziguang">"紫光双拼"</string>
++    <string name="prefs_pinyin_shuangpin_abc">"智能 ABC 双拼"</string>
++    <string name="prefs_pinyin_shuangpin_pinyin_jiajia">"拼音加加双拼"</string>
++    <string name="spoken_description_expand_candidates">"展开候选词"</string>
++    <string name="spoken_description_collapse_candidates">"收起候选词"</string>
+ </resources>
+diff --git a/java/res/values/donottranslate.xml b/java/res/values/donottranslate.xml
+index e1708da..9077e8e 100644
+--- a/java/res/values/donottranslate.xml
++++ b/java/res/values/donottranslate.xml
+@@ -33,6 +33,7 @@
+         <item>hi_ZZ</item>
+         <item>hu_ZZ</item>
+         <item>sr_ZZ</item>
++        <item>zh_CN</item>
+     </string-array>
+ 
+     <!-- Subtype locale whose name should be displayed in Locale.ROOT. -->
+@@ -89,6 +90,8 @@
+ 
+     <!-- Compatibility map from subtypeLocale:subtypeExtraValue to keyboardLayoutSet -->
+     <string-array name="locale_and_extra_value_to_keyboard_layout_set_map">
++        <item>en_US:TrySuppressingImeSwitcher,AsciiCapable,EnabledWhenDefaultIsNotAsciiCapable,SupportTouchPositionCorrection,EmojiCapable</item>
++        <item>qwerty</item>
+         <item>en_US:TrySuppressingImeSwitcher,AsciiCapable,SupportTouchPositionCorrection,EmojiCapable</item>
+         <item>qwerty</item>
+         <item>en_GB:TrySuppressingImeSwitcher,AsciiCapable,SupportTouchPositionCorrection,EmojiCapable</item>
+@@ -130,4 +133,23 @@
+         <item>sv:AsciiCapable,SupportTouchPositionCorrection,EmojiCapable</item>
+         <item>nordic</item>
+     </string-array>
++    <!-- Chinese Pinyin Shuangpin scheme entry values (matches robot-fcitx-ime config) -->
++    <string-array name="prefs_pinyin_shuangpin_values" translatable="false">
++        <item>none</item>
++        <item>xiaohe</item>
++        <item>ziranma</item>
++        <item>ms</item>
++        <item>ziguang</item>
++        <item>abc</item>
++        <item>pinyin_jiajia</item>
++    </string-array>
++    <string-array name="prefs_pinyin_shuangpin_entries">
++        <item>@string/prefs_pinyin_shuangpin_none</item>
++        <item>@string/prefs_pinyin_shuangpin_xiaohe</item>
++        <item>@string/prefs_pinyin_shuangpin_ziranma</item>
++        <item>@string/prefs_pinyin_shuangpin_ms</item>
++        <item>@string/prefs_pinyin_shuangpin_ziguang</item>
++        <item>@string/prefs_pinyin_shuangpin_abc</item>
++        <item>@string/prefs_pinyin_shuangpin_pinyin_jiajia</item>
++    </string-array>
+ </resources>
+diff --git a/java/res/values/strings.xml b/java/res/values/strings.xml
+index ba3bedf..79346ab 100644
+--- a/java/res/values/strings.xml
++++ b/java/res/values/strings.xml
+@@ -241,6 +241,8 @@
+     <!-- Description for Serbian (Latin) keyboard subtype [CHAR LIMIT=25]
+          (Latin) can be an abbreviation to fit in the CHAR LIMIT. -->
+     <string name="subtype_sr_ZZ">Serbian (Latin)</string>
++    <!-- Description for Simplified Chinese (Pinyin) keyboard subtype [CHAR LIMIT=25] -->
++    <string name="subtype_zh_CN">Chinese (Pinyin)</string>
+     <!-- Description for English (UK) keyboard subtype with explicit keyboard layout [CHAR LIMIT=25]
+          (UK) should be an abbreviation of United Kingdom to fit in the CHAR LIMIT.
+          This should be identical to subtype_en_GB aside from the trailing (%s). -->
+@@ -259,6 +261,8 @@
+     <!-- Description for Serbian (Latin) keyboard subtype with explicit keyboard layout [CHAR LIMIT=25]
+          This should be identical to subtype_sr_ZZ aside from the trailing (%s). -->
+     <string name="subtype_with_layout_sr_ZZ">Serbian (<xliff:g id="KEYBOARD_LAYOUT" example="QWERTY">%s</xliff:g>)</string>
++    <!-- Description for Simplified Chinese keyboard subtype with explicit keyboard layout [CHAR LIMIT=25] -->
++    <string name="subtype_with_layout_zh_CN">Chinese (<xliff:g id="KEYBOARD_LAYOUT" example="QWERTY">%s</xliff:g>)</string>
+     <!-- Description for "LANGUAGE_NAME" (Traditional) keyboard subtype [CHAR LIMIT=25]
+          (Traditional) can be an abbreviation to fit in the CHAR LIMIT. -->
+     <string name="subtype_generic_traditional"><xliff:g id="LANGUAGE_NAME" example="Nepali">%s</xliff:g> (Traditional)</string>
+@@ -580,4 +584,24 @@ Tip: You can download and remove dictionaries by going to &lt;b>Languages&#160;&
+          This resource is copied from packages/apps/Settings/res/values/strings.xml -->
+     <!-- This resource is corresponding to msgid="5433275485499039199" -->
+     <string name="user_dict_fast_scroll_alphabet">\u0020ABCDEFGHIJKLMNOPQRSTUVWXYZ</string>
++    <!-- Chinese Pinyin settings -->
++    <string name="prefs_category_chinese_pinyin">Chinese Pinyin</string>
++    <string name="prefs_pinyin_fuzzy_title">Fuzzy Pinyin</string>
++    <string name="prefs_pinyin_fuzzy_summary">Match similar initials and finals such as z/zh, c/ch, s/sh, an/ang</string>
++    <string name="prefs_pinyin_correction_title">Typo correction</string>
++    <string name="prefs_pinyin_correction_summary">Correct adjacent key typos during Pinyin input</string>
++    <string name="prefs_pinyin_chinese_punct_title">Chinese punctuation</string>
++    <string name="prefs_pinyin_chinese_punct_summary">Use full-width Chinese punctuation in Chinese mode</string>
++    <string name="prefs_pinyin_prediction_title">Next-word prediction</string>
++    <string name="prefs_pinyin_prediction_summary">Suggest follow-up Chinese words after committing</string>
++    <string name="prefs_pinyin_shuangpin_title">Pinyin scheme</string>
++    <string name="prefs_pinyin_shuangpin_none">Full Pinyin</string>
++    <string name="prefs_pinyin_shuangpin_xiaohe">Xiaohe Shuangpin</string>
++    <string name="prefs_pinyin_shuangpin_ziranma">Ziranma Shuangpin</string>
++    <string name="prefs_pinyin_shuangpin_ms">Microsoft Shuangpin</string>
++    <string name="prefs_pinyin_shuangpin_ziguang">Ziguang Shuangpin</string>
++    <string name="prefs_pinyin_shuangpin_abc">Intelligent ABC Shuangpin</string>
++    <string name="prefs_pinyin_shuangpin_pinyin_jiajia">Pinyin Jiajia Shuangpin</string>
++    <string name="spoken_description_expand_candidates">Expand candidates</string>
++    <string name="spoken_description_collapse_candidates">Collapse candidates</string>
+ </resources>
+diff --git a/java/res/xml/kbd_pinyin.xml b/java/res/xml/kbd_pinyin.xml
+new file mode 100644
+index 0000000..eb31319
+--- /dev/null
++++ b/java/res/xml/kbd_pinyin.xml
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: 2026 Robot Shell / LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++-->
++
++<Keyboard
++    xmlns:latin="http://schemas.android.com/apk/res/com.android.inputmethod.latin"
++>
++    <include
++        latin:keyboardLayout="@xml/rows_pinyin" />
++</Keyboard>
+diff --git a/java/res/xml/kbd_pinyin_symbols.xml b/java/res/xml/kbd_pinyin_symbols.xml
+new file mode 100644
+index 0000000..5474a0b
+--- /dev/null
++++ b/java/res/xml/kbd_pinyin_symbols.xml
+@@ -0,0 +1,84 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: 2026 Robot Shell / LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++-->
++
++<Keyboard
++    xmlns:latin="http://schemas.android.com/apk/res/com.android.inputmethod.latin"
++    latin:touchPositionCorrectionData="@array/touch_position_correction_data_default"
++>
++    <include
++        latin:keyboardLayout="@xml/key_styles_common" />
++    <include
++        latin:keyboardLayout="@xml/key_styles_currency" />
++    <Row
++        latin:keyWidth="10%p"
++    >
++        <include
++            latin:keyboardLayout="@xml/rowkeys_symbols1" />
++    </Row>
++    <Row
++        latin:keyWidth="10%p"
++    >
++        <Key latin:keySpec="\@" />
++        <Key latin:keySpec="\#" />
++        <!-- U+FFE5: "￥" FULLWIDTH YEN SIGN -->
++        <Key latin:keySpec="&#xFFE5;" latin:moreKeys="$,&#x20AC;,&#x00A3;" />
++        <!-- U+FF05: "%" / "％" -->
++        <Key latin:keySpec="%" latin:moreKeys="&#xFF05;,&#x2030;" />
++        <!-- U+2026: "……" -->
++        <Key latin:keySpec="&#x2026;&#x2026;" latin:moreKeys="&#x2026;,^" />
++        <!-- U+2014: "——" -->
++        <Key latin:keySpec="&#x2014;&#x2014;" latin:moreKeys="-,_,&#x2013;,&#x00B7;" />
++        <Key latin:keySpec="+" latin:moreKeys="=,&#x00B1;" />
++        <!-- U+FF08/FF09: "（" "）" -->
++        <Key latin:keySpec="&#xFF08;" latin:moreKeys="(,&#x3010;,&#x300A;,{,[" />
++        <Key latin:keySpec="&#xFF09;" latin:moreKeys="),&#x3011;,&#x300B;,},]" />
++        <!-- U+3001: "、" IDEOGRAPHIC COMMA -->
++        <Key latin:keySpec="&#x3001;" latin:moreKeys="/" />
++    </Row>
++    <Row
++        latin:keyWidth="10%p"
++    >
++        <Key
++            latin:keyStyle="toMoreSymbolKeyStyle"
++            latin:keyWidth="15%p"
++            latin:visualInsetsRight="1%p" />
++        <Key latin:keySpec="*" latin:moreKeys="&#x00D7;,&#x00F7;" />
++        <!-- U+201C/201D: “ ” -->
++        <Key latin:keySpec="&#x201C;" latin:moreKeys="&quot;,&#x2018;,&#x300C;" />
++        <Key latin:keySpec="&#x201D;" latin:moreKeys="\',&#x2019;,&#x300D;" />
++        <!-- U+FF1A/FF1B/FF01/FF1F: ： ； ！ ？ -->
++        <Key latin:keySpec="&#xFF1A;" latin:moreKeys=":" />
++        <Key latin:keySpec="&#xFF1B;" latin:moreKeys=";" />
++        <Key latin:keySpec="&#xFF01;" latin:moreKeys="!" />
++        <Key latin:keySpec="&#xFF1F;" latin:moreKeys="\?" />
++        <Key
++            latin:keyStyle="deleteKeyStyle"
++            latin:keyWidth="fillRight"
++            latin:visualInsetsLeft="1%p" />
++    </Row>
++    <Row
++        latin:keyWidth="10%p"
++        latin:backgroundType="functional"
++    >
++        <Key
++            latin:keyStyle="toAlphaKeyStyle"
++            latin:keyWidth="15%p" />
++        <Key
++            latin:keySpec="&#xFF0C;"
++            latin:moreKeys="\\," />
++        <Key
++            latin:keyStyle="pinyinSwitchKeyStyle" />
++        <Key
++            latin:keyStyle="spaceKeyStyle"
++            latin:keyWidth="40%p" />
++        <Key
++            latin:keySpec="&#x3002;"
++            latin:moreKeys=".,&#x2026;&#x2026;" />
++        <Key
++            latin:keyStyle="enterKeyStyle"
++            latin:keyWidth="fillRight" />
++    </Row>
++</Keyboard>
+diff --git a/java/res/xml/kbd_pinyin_symbols_shift.xml b/java/res/xml/kbd_pinyin_symbols_shift.xml
+new file mode 100644
+index 0000000..bee662e
+--- /dev/null
++++ b/java/res/xml/kbd_pinyin_symbols_shift.xml
+@@ -0,0 +1,82 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: 2026 Robot Shell / LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++-->
++
++<Keyboard
++    xmlns:latin="http://schemas.android.com/apk/res/com.android.inputmethod.latin"
++    latin:touchPositionCorrectionData="@array/touch_position_correction_data_default"
++>
++    <include
++        latin:keyboardLayout="@xml/key_styles_common" />
++    <include
++        latin:keyboardLayout="@xml/key_styles_currency" />
++    <Row
++        latin:keyWidth="10%p"
++    >
++        <!-- U+FF5E: "～", U+00B7: "·" -->
++        <Key latin:keySpec="&#xFF5E;" latin:moreKeys="~" />
++        <Key latin:keySpec="&#x00B7;" latin:moreKeys="`" />
++        <Key latin:keySpec="|" />
++        <Key latin:keySpec="&amp;" />
++        <Key latin:keySpec="&#x221A;" />
++        <Key latin:keySpec="&#x03C0;" />
++        <Key latin:keySpec="&#x00F7;" />
++        <Key latin:keySpec="&#x00D7;" />
++        <!-- U+3010/3011: "【" "】" -->
++        <Key latin:keySpec="&#x3010;" latin:moreKeys="[" />
++        <Key latin:keySpec="&#x3011;" latin:moreKeys="]" />
++    </Row>
++    <Row
++        latin:keyWidth="10%p"
++    >
++        <Key latin:keySpec="$" />
++        <Key latin:keySpec="&#x20AC;" />
++        <Key latin:keySpec="&#x00A3;" />
++        <Key latin:keySpec="_" />
++        <Key latin:keySpec="-" />
++        <Key latin:keySpec="=" latin:moreKeys="&#x2260;,&#x2248;,&#x221E;" />
++        <Key latin:keySpec="{" />
++        <Key latin:keySpec="}" />
++        <!-- U+300A/300B: "《" "》" -->
++        <Key latin:keySpec="&#x300A;" latin:moreKeys="&lt;,&#x3008;" />
++        <Key latin:keySpec="&#x300B;" latin:moreKeys="&gt;,&#x3009;" />
++    </Row>
++    <Row
++        latin:keyWidth="10%p"
++    >
++        <Key
++            latin:keyStyle="backFromMoreSymbolKeyStyle"
++            latin:keyWidth="15%p"
++            latin:visualInsetsRight="1%p" />
++        <Key latin:keySpec="/" />
++        <Key latin:keySpec="\\" />
++        <Key latin:keySpec="&#x00B0;" />
++        <Key latin:keySpec="&#x00A9;" />
++        <Key latin:keySpec="&#x00AE;" />
++        <Key latin:keySpec="[" />
++        <Key latin:keySpec="]" />
++        <Key
++            latin:keyStyle="deleteKeyStyle"
++            latin:keyWidth="fillRight"
++            latin:visualInsetsLeft="1%p" />
++    </Row>
++    <Row
++        latin:keyWidth="10%p"
++        latin:backgroundType="functional"
++    >
++        <Key
++            latin:keyStyle="toAlphaKeyStyle"
++            latin:keyWidth="15%p" />
++        <Key latin:keySpec="&lt;" />
++        <Key latin:keyStyle="pinyinSwitchKeyStyle" />
++        <Key
++            latin:keyStyle="spaceKeyStyle"
++            latin:keyWidth="40%p" />
++        <Key latin:keySpec="&gt;" />
++        <Key
++            latin:keyStyle="enterKeyStyle"
++            latin:keyWidth="fillRight" />
++    </Row>
++</Keyboard>
+diff --git a/java/res/xml/key_styles_common.xml b/java/res/xml/key_styles_common.xml
+index a1ce2ea..9cc3bf4 100644
+--- a/java/res/xml/key_styles_common.xml
++++ b/java/res/xml/key_styles_common.xml
+@@ -119,8 +119,13 @@
+     <key-style
+         latin:styleName="languageSwitchKeyStyle"
+         latin:keySpec="!icon/language_switch_key|!code/key_language_switch"
+-        latin:keyActionFlags="noKeyPreview|altCodeWhileTyping|enableLongPress"
+-        latin:altCode="!code/key_space" />
++        latin:keyActionFlags="noKeyPreview|enableLongPress" />
++    <key-style
++        latin:styleName="pinyinSwitchKeyStyle"
++        latin:keySpec="&#x4E2D;/&#x82F1;|!code/key_language_switch"
++        latin:keyLabelFlags="autoXScale|preserveCase|followFunctionalTextColor"
++        latin:keyActionFlags="noKeyPreview|enableLongPress"
++        latin:backgroundType="functional" />
+     <key-style
+         latin:styleName="tabKeyStyle"
+         latin:keySpec="!icon/tab_key|!code/key_tab"
+diff --git a/java/res/xml/keyboard_layout_set_pinyin.xml b/java/res/xml/keyboard_layout_set_pinyin.xml
+new file mode 100644
+index 0000000..5f0cb99
+--- /dev/null
++++ b/java/res/xml/keyboard_layout_set_pinyin.xml
+@@ -0,0 +1,29 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: 2026 Robot Shell / LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++-->
++
++<KeyboardLayoutSet
++    xmlns:latin="http://schemas.android.com/apk/res/com.android.inputmethod.latin">
++    <Element
++        latin:elementName="alphabet"
++        latin:elementKeyboard="@xml/kbd_pinyin"
++        latin:enableProximityCharsCorrection="false"
++        latin:supportsSplitLayout="true" />
++    <Element
++        latin:elementName="symbols"
++        latin:elementKeyboard="@xml/kbd_pinyin_symbols" />
++    <Element
++        latin:elementName="symbolsShifted"
++        latin:elementKeyboard="@xml/kbd_pinyin_symbols_shift" />
++    <Element
++        latin:elementName="phone"
++        latin:elementKeyboard="@xml/kbd_phone" />
++    <Element
++        latin:elementName="phoneSymbols"
++        latin:elementKeyboard="@xml/kbd_phone_symbols" />
++    <Element
++        latin:elementName="number"
++        latin:elementKeyboard="@xml/kbd_number" />
++</KeyboardLayoutSet>
+diff --git a/java/res/xml/method.xml b/java/res/xml/method.xml
+index cc5d9d9..447f7fe 100644
+--- a/java/res/xml/method.xml
++++ b/java/res/xml/method.xml
+@@ -134,7 +134,7 @@
+             android:imeSubtypeLocale="en_US"
+             android:languageTag="en-US"
+             android:imeSubtypeMode="keyboard"
+-            android:imeSubtypeExtraValue="TrySuppressingImeSwitcher,AsciiCapable,SupportTouchPositionCorrection,EmojiCapable"
++            android:imeSubtypeExtraValue="TrySuppressingImeSwitcher,AsciiCapable,EnabledWhenDefaultIsNotAsciiCapable,SupportTouchPositionCorrection,EmojiCapable"
+             android:isAsciiCapable="true"
+     />
+     <subtype android:icon="@drawable/ic_ime_switcher_dark"
+@@ -822,6 +822,15 @@
+             android:imeSubtypeExtraValue="KeyboardLayoutSet=qwerty,AsciiCapable,EmojiCapable"
+             android:isAsciiCapable="true"
+     />
++    <subtype android:icon="@drawable/ic_ime_switcher_dark"
++            android:label="@string/subtype_zh_CN"
++            android:subtypeId="0x7a68434e"
++            android:imeSubtypeLocale="zh_CN"
++            android:languageTag="zh-CN"
++            android:imeSubtypeMode="keyboard"
++            android:imeSubtypeExtraValue="KeyboardLayoutSet=pinyin,EmojiCapable"
++            android:isAsciiCapable="false"
++    />
+     <subtype android:icon="@drawable/ic_ime_switcher_dark"
+             android:label="@string/subtype_generic"
+             android:subtypeId="0x9b13ab76"
+@@ -835,7 +844,7 @@
+             android:subtypeId="0xa239ebad"
+             android:imeSubtypeLocale="zz"
+             android:imeSubtypeMode="keyboard"
+-            android:imeSubtypeExtraValue="KeyboardLayoutSet=qwerty,AsciiCapable,EnabledWhenDefaultIsNotAsciiCapable,EmojiCapable"
++            android:imeSubtypeExtraValue="KeyboardLayoutSet=qwerty,AsciiCapable,EmojiCapable"
+             android:isAsciiCapable="true"
+     />
+     <!-- Emoji subtype has to be an addtional subtype added at boot time because ICS doesn't
+diff --git a/java/res/xml/prefs_screen_preferences.xml b/java/res/xml/prefs_screen_preferences.xml
+index 37a96e2..9ed9999 100644
+--- a/java/res/xml/prefs_screen_preferences.xml
++++ b/java/res/xml/prefs_screen_preferences.xml
+@@ -74,4 +74,38 @@
+         android:title="@string/voice_input"
+         android:defaultValue="true"
+         android:persistent="true" />
++    <PreferenceCategory
++        android:title="@string/prefs_category_chinese_pinyin">
++        <ListPreference
++            android:key="pref_pinyin_shuangpin"
++            android:title="@string/prefs_pinyin_shuangpin_title"
++            android:entries="@array/prefs_pinyin_shuangpin_entries"
++            android:entryValues="@array/prefs_pinyin_shuangpin_values"
++            android:defaultValue="none"
++            android:persistent="true" />
++        <CheckBoxPreference
++            android:key="pref_pinyin_fuzzy"
++            android:title="@string/prefs_pinyin_fuzzy_title"
++            android:summary="@string/prefs_pinyin_fuzzy_summary"
++            android:defaultValue="false"
++            android:persistent="true" />
++        <CheckBoxPreference
++            android:key="pref_pinyin_correction"
++            android:title="@string/prefs_pinyin_correction_title"
++            android:summary="@string/prefs_pinyin_correction_summary"
++            android:defaultValue="true"
++            android:persistent="true" />
++        <CheckBoxPreference
++            android:key="pref_pinyin_chinese_punct"
++            android:title="@string/prefs_pinyin_chinese_punct_title"
++            android:summary="@string/prefs_pinyin_chinese_punct_summary"
++            android:defaultValue="true"
++            android:persistent="true" />
++        <CheckBoxPreference
++            android:key="pref_pinyin_prediction"
++            android:title="@string/prefs_pinyin_prediction_title"
++            android:summary="@string/prefs_pinyin_prediction_summary"
++            android:defaultValue="true"
++            android:persistent="true" />
++    </PreferenceCategory>
+ </PreferenceScreen>
+diff --git a/java/res/xml/row_pinyin4.xml b/java/res/xml/row_pinyin4.xml
+new file mode 100644
+index 0000000..f54b76a
+--- /dev/null
++++ b/java/res/xml/row_pinyin4.xml
+@@ -0,0 +1,71 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: 2026 Robot Shell / LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++-->
++
++<merge
++    xmlns:latin="http://schemas.android.com/apk/res/com.android.inputmethod.latin"
++>
++    <Row
++        latin:keyWidth="10%p"
++    >
++        <Key
++            latin:keyStyle="toSymbolKeyStyle"
++            latin:keyWidth="15%p" />
++        <switch>
++            <case
++                latin:mode="url"
++            >
++                <Key
++                    latin:keySpec="/"
++                    latin:keyStyle="settingsMoreKeysStyle" />
++            </case>
++            <case
++                latin:mode="email"
++            >
++                <Key
++                    latin:keySpec="\@"
++                    latin:keyStyle="settingsMoreKeysStyle" />
++            </case>
++            <default>
++                <!-- U+FF0C: "，" FULLWIDTH COMMA -->
++                <Key
++                    latin:keySpec="&#xFF0C;"
++                    latin:keyLabelFlags="hasPopupHint"
++                    latin:moreKeys="&#x3001;,&#xFF1B;,&#xFF1A;,&#x201C;,&#x201D;,\\,"
++                    latin:keyStyle="settingsMoreKeysStyle" />
++            </default>
++        </switch>
++        <switch>
++            <case
++                latin:emojiKeyEnabled="true"
++            >
++                <Key
++                    latin:keyStyle="emojiKeyStyle" />
++                <Key
++                    latin:keyStyle="pinyinSwitchKeyStyle" />
++                <Key
++                    latin:keyStyle="spaceKeyStyle"
++                    latin:keyWidth="30%p" />
++            </case>
++            <default>
++                <Key
++                    latin:keyStyle="pinyinSwitchKeyStyle" />
++                <Key
++                    latin:keyStyle="spaceKeyStyle"
++                    latin:keyWidth="40%p" />
++            </default>
++        </switch>
++        <!-- U+3002: "。" IDEOGRAPHIC FULL STOP -->
++        <Key
++            latin:keySpec="&#x3002;"
++            latin:keyHintLabel="&#xFF1F;"
++            latin:keyLabelFlags="hasPopupHint"
++            latin:moreKeys="!autoColumnOrder!7,&#xFF1F;,&#xFF01;,&#x3001;,&#xFF1A;,&#xFF1B;,&#x2026;&#x2026;,&#x2014;&#x2014;,&#x201C;,&#x201D;,&#xFF08;,&#xFF09;,&#x300A;,&#x300B;,."
++            latin:backgroundType="functional" />
++        <Key
++            latin:keyStyle="enterKeyStyle"
++            latin:keyWidth="fillRight" />
++    </Row>
++</merge>
+diff --git a/java/res/xml/rows_pinyin.xml b/java/res/xml/rows_pinyin.xml
+new file mode 100644
+index 0000000..c0d1644
+--- /dev/null
++++ b/java/res/xml/rows_pinyin.xml
+@@ -0,0 +1,43 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: 2026 Robot Shell / LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++-->
++
++<merge
++    xmlns:latin="http://schemas.android.com/apk/res/com.android.inputmethod.latin"
++>
++    <include
++        latin:keyboardLayout="@xml/key_styles_common" />
++    <include
++        latin:keyboardLayout="@xml/row_number_keys" />
++    <Row
++        latin:keyWidth="10%p"
++    >
++        <include
++            latin:keyboardLayout="@xml/rowkeys_qwerty1" />
++    </Row>
++    <Row
++        latin:keyWidth="10%p"
++    >
++        <include
++            latin:keyboardLayout="@xml/rowkeys_qwerty2"
++            latin:keyXPos="5%p" />
++    </Row>
++    <Row
++        latin:keyWidth="10%p"
++    >
++        <Key
++            latin:keyStyle="shiftKeyStyle"
++            latin:keyWidth="15%p"
++            latin:visualInsetsRight="1%p" />
++        <include
++            latin:keyboardLayout="@xml/rowkeys_qwerty3" />
++        <Key
++            latin:keyStyle="deleteKeyStyle"
++            latin:keyWidth="fillRight"
++            latin:visualInsetsLeft="1%p" />
++    </Row>
++    <include
++        latin:keyboardLayout="@xml/row_pinyin4" />
++</merge>
+diff --git a/java/src/com/android/inputmethod/latin/LatinIME.java b/java/src/com/android/inputmethod/latin/LatinIME.java
+index b60d1f4..280f9d9 100644
+--- a/java/src/com/android/inputmethod/latin/LatinIME.java
++++ b/java/src/com/android/inputmethod/latin/LatinIME.java
+@@ -79,6 +79,7 @@ import com.android.inputmethod.keyboard.KeyboardSwitcher;
+ import com.android.inputmethod.keyboard.MainKeyboardView;
+ import com.android.inputmethod.latin.Suggest.OnGetSuggestedWordsCallback;
+ import com.android.inputmethod.latin.SuggestedWords.SuggestedWordInfo;
++import com.android.inputmethod.latin.chinese.FcitxPinyinController;
+ import com.android.inputmethod.latin.common.Constants;
+ import com.android.inputmethod.latin.common.CoordinateUtils;
+ import com.android.inputmethod.latin.common.InputPointers;
+@@ -170,6 +171,7 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     private RichInputMethodManager mRichImm;
+     @UsedForTesting final KeyboardSwitcher mKeyboardSwitcher;
+     private final SubtypeState mSubtypeState = new SubtypeState();
++    private FcitxPinyinController mFcitxPinyinController;
+     private EmojiAltPhysicalKeyDetector mEmojiAltPhysicalKeyDetector;
+     private StatsUtilsManager mStatsUtilsManager;
+     // Working variable for {@link #startShowingInputView()} and
+@@ -604,12 +606,72 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         Log.i(TAG, "Hardware accelerated drawing: " + mIsHardwareAcceleratedDrawingEnabled);
+     }
+ 
++    private final FcitxPinyinController.Host mFcitxPinyinHost = new FcitxPinyinController.Host() {
++        @Override
++        @Nullable
++        public RichInputConnection getRichInputConnection() {
++            return mInputLogic.mConnection;
++        }
++
++        @Override
++        @Nullable
++        public EditorInfo getEditorInfo() {
++            return getCurrentInputEditorInfo();
++        }
++
++        @Override
++        @Nonnull
++        public RichInputMethodSubtype getCurrentSubtype() {
++            return mRichImm.getCurrentSubtype();
++        }
++
++        @Override
++        public boolean hasMultipleEnabledSubtypes() {
++            return mRichImm.hasMultipleEnabledIMEsOrSubtypes(true /* shouldIncludeAuxiliarySubtypes */);
++        }
++
++        @Override
++        public void switchToNextLanguageSubtype() {
++            switchToNextSubtype();
++        }
++
++        @Override
++        public void onChineseCandidatesUpdated(@Nonnull final List<String> candidates,
++                final boolean isPrediction, @Nullable final String rawFallback) {
++            if (hasSuggestionStripView()) {
++                mSuggestionStripView.setChineseCandidates(candidates, isPrediction, rawFallback);
++            }
++        }
++
++        @Override
++        public void onChineseCandidatesCleared() {
++            if (hasSuggestionStripView()) {
++                mSuggestionStripView.clearChineseCandidates();
++                setNeutralSuggestionStrip();
++            }
++        }
++
++        @Override
++        public void onChineseSingleSubtypeModeChanged(final boolean englishMode) {
++            mKeyboardSwitcher.requestUpdatingShiftState(getCurrentAutoCapsState(),
++                    getCurrentRecapitalizeState());
++        }
++
++        @Override
++        public void collapseChineseCandidatesGrid() {
++            if (hasSuggestionStripView()) {
++                mSuggestionStripView.collapseChineseGrid();
++            }
++        }
++    };
++
+     @Override
+     public void onCreate() {
+         Settings.init(this);
+         DebugFlags.init(PreferenceManager.getDefaultSharedPreferences(this));
+         RichInputMethodManager.init(this);
+         mRichImm = RichInputMethodManager.getInstance();
++        mFcitxPinyinController = new FcitxPinyinController(this, mFcitxPinyinHost);
+         AudioAndHapticFeedbackManager.init(this);
+         AccessibilityUtils.init(this);
+         mStatsUtilsManager.onCreate(this /* context */, mDictionaryFacilitator);
+@@ -676,6 +738,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         final InputAttributes inputAttributes = new InputAttributes(
+                 editorInfo, isFullscreenMode(), getPackageName());
+         mSettings.loadSettings(this, locale, inputAttributes);
++        if (mFcitxPinyinController != null) {
++            mFcitxPinyinController.reloadPreferences();
++        }
+         final SettingsValues currentSettingsValues = mSettings.getCurrent();
+         AudioAndHapticFeedbackManager.getInstance().onSettingsChanged(currentSettingsValues);
+         // This method is called on startup and language switch, before the new layout has
+@@ -780,6 +845,10 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+ 
+     @Override
+     public void onDestroy() {
++        if (mFcitxPinyinController != null) {
++            mFcitxPinyinController.destroy();
++            mFcitxPinyinController = null;
++        }
+         mDictionaryFacilitator.closeDictionaries();
+         mSettings.onDestroy();
+         unregisterReceiver(mHideSoftInputReceiver);
+@@ -884,6 +953,11 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         mSuggestionStripView = (SuggestionStripView)view.findViewById(R.id.suggestion_strip_view);
+         if (hasSuggestionStripView()) {
+             mSuggestionStripView.setListener(this, view);
++            mSuggestionStripView.setChineseCandidateListener((index, text, isRawFallback) -> {
++                if (mFcitxPinyinController != null) {
++                    mFcitxPinyinController.onCandidateSelected(index, text, isRawFallback);
++                }
++            });
+         }
+     }
+ 
+@@ -923,6 +997,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         InputMethodSubtype oldSubtype = mRichImm.getCurrentSubtype().getRawSubtype();
+         StatsUtils.onSubtypeChanged(oldSubtype, subtype);
+         mRichImm.onSubtypeChanged(subtype);
++        if (mFcitxPinyinController != null) {
++            mFcitxPinyinController.onSubtypeChanged();
++        }
+         mInputLogic.onSubtypeChanged(SubtypeLocaleUtils.getCombiningRulesExtraValue(subtype),
+                 mSettings.getCurrent());
+         loadKeyboard();
+@@ -1035,6 +1112,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+             // it can adjust its combiners if needed.
+             mInputLogic.startInput(mRichImm.getCombiningRulesExtraValueOfCurrentSubtype(),
+                     currentSettingsValues);
++            if (mFcitxPinyinController != null) {
++                mFcitxPinyinController.onStartInput();
++            }
+ 
+             resetDictionaryFacilitatorIfNecessary();
+ 
+@@ -1108,8 +1188,10 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+                 currentSettingsValues.mKeyPreviewPopupDismissDelay);
+         mainKeyboardView.setSlidingKeyInputPreviewEnabled(
+                 currentSettingsValues.mSlidingKeyInputPreviewEnabled);
++        final boolean allowGesture = currentSettingsValues.mGestureInputEnabled
++                && !(mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive());
+         mainKeyboardView.setGestureHandlingEnabledByUser(
+-                currentSettingsValues.mGestureInputEnabled,
++                allowGesture,
+                 currentSettingsValues.mGestureTrailEnabled,
+                 currentSettingsValues.mGestureFloatingPreviewTextEnabled);
+ 
+@@ -1149,6 +1231,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     private void cleanupInternalStateForFinishInput() {
+         // Remove pending messages related to update suggestions
+         mHandler.cancelUpdateSuggestionStrip();
++        if (mFcitxPinyinController != null) {
++            mFcitxPinyinController.onFinishInput();
++        }
+         // Should do the following in onFinishInputInternal but until JB MR2 it's not called :(
+         mInputLogic.finishInput();
+     }
+@@ -1173,6 +1258,16 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         // not attempt recorrection. This is true even with a hardware keyboard connected: if the
+         // view is not displayed we have no means of showing suggestions anyway, and if it is then
+         // we want to show suggestions anyway.
++        if (mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive()) {
++            if (!mInputLogic.mConnection.isBelatedExpectedUpdate(
++                    oldSelStart, newSelStart, oldSelEnd, newSelEnd)) {
++                mFcitxPinyinController.onCursorMovedAway();
++                mInputLogic.mConnection.resetCachesUponCursorMoveAndReturnSuccess(
++                        newSelStart, newSelEnd, false /* shouldFinishComposition */);
++            }
++            return;
++        }
++
+         final SettingsValues settingsValues = mSettings.getCurrent();
+         if (isInputViewShown()
+                 && mInputLogic.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd,
+@@ -1219,6 +1314,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+ 
+     @Override
+     public void hideWindow() {
++        if (hasSuggestionStripView()) {
++            mSuggestionStripView.collapseChineseGrid();
++        }
+         mKeyboardSwitcher.onHideWindow();
+ 
+         if (TRACE) Debug.stopMethodTracing();
+@@ -1386,6 +1484,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     }
+ 
+     int getCurrentAutoCapsState() {
++        if (mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive()) {
++            return Constants.TextUtils.CAP_MODE_OFF;
++        }
+         return mInputLogic.getCurrentAutoCapsState(mSettings.getCurrent());
+     }
+ 
+@@ -1444,6 +1545,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+ 
+     @Override
+     public void onMovePointer(int steps) {
++        if (mFcitxPinyinController != null && mFcitxPinyinController.isComposing()) {
++            return;
++        }
+         if (steps < 0) {
+             int availableCharacters =
+                 getCurrentInputConnection().getTextBeforeCursor(MAX_SPACESLIDE_CHARS, 0).length();
+@@ -1462,6 +1566,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+ 
+     @Override
+     public void onBackspaceSlide(int steps) {
++        if (mFcitxPinyinController != null && mFcitxPinyinController.isComposing()) {
++            return;
++        }
+         int delta = 0;
+         if (steps < 0) {
+             CharSequence text =
+@@ -1511,6 +1618,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+ 
+     @Override
+     public void onBackspaceSlideFinished() {
++        if (mFcitxPinyinController != null && mFcitxPinyinController.isComposing()) {
++            return;
++        }
+         final int start = mInputLogic.mConnection.getExpectedSelectionStart();
+         final int end = mInputLogic.mConnection.getExpectedSelectionEnd();
+         if (start != end) {
+@@ -1574,6 +1684,16 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         if (Constants.CODE_SHORTCUT == event.mKeyCode) {
+             mRichImm.switchToShortcutIme(this);
+         }
++        if (mFcitxPinyinController != null && mFcitxPinyinController.handleEvent(event)) {
++            mSubtypeState.setCurrentSubtypeHasBeenUsed();
++            if (event.mKeyCode != Constants.CODE_LANGUAGE_SWITCH
++                    && !(event.mKeyCode == Constants.CODE_SHIFT
++                            && mFcitxPinyinController.isComposing())) {
++                mKeyboardSwitcher.onEvent(event, getCurrentAutoCapsState(),
++                        getCurrentRecapitalizeState());
++            }
++            return;
++        }
+         final InputTransaction completeInputTransaction =
+                 mInputLogic.onCodeInput(mSettings.getCurrent(), event,
+                         mKeyboardSwitcher.getKeyboardShiftMode(),
+@@ -1603,6 +1723,10 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     // Called from PointerTracker through the KeyboardActionListener interface
+     @Override
+     public void onTextInput(final String rawText) {
++        if (mFcitxPinyinController != null && mFcitxPinyinController.handleTextInput(rawText)) {
++            mSubtypeState.setCurrentSubtypeHasBeenUsed();
++            return;
++        }
+         // TODO: have the keyboard pass the correct key code when we need it.
+         final Event event = Event.createSoftwareTextEvent(rawText, Constants.CODE_OUTPUT_TEXT);
+         final InputTransaction completeInputTransaction =
+@@ -1614,6 +1738,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+ 
+     @Override
+     public void onStartBatchInput() {
++        if (mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive()) {
++            return;
++        }
+         mInputLogic.onStartBatchInput(mSettings.getCurrent(), mKeyboardSwitcher, mHandler);
+         mGestureConsumer.onGestureStarted(
+                 mRichImm.getCurrentSubtypeLocale(),
+@@ -1622,17 +1749,26 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+ 
+     @Override
+     public void onUpdateBatchInput(final InputPointers batchPointers) {
++        if (mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive()) {
++            return;
++        }
+         mInputLogic.onUpdateBatchInput(batchPointers);
+     }
+ 
+     @Override
+     public void onEndBatchInput(final InputPointers batchPointers) {
++        if (mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive()) {
++            return;
++        }
+         mInputLogic.onEndBatchInput(batchPointers);
+         mGestureConsumer.onGestureCompleted(batchPointers);
+     }
+ 
+     @Override
+     public void onCancelBatchInput() {
++        if (mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive()) {
++            return;
++        }
+         mInputLogic.onCancelBatchInput(mHandler);
+         mGestureConsumer.onGestureCanceled();
+     }
+@@ -1770,6 +1906,13 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     // punctuation suggestions (if it's disabled).
+     @Override
+     public void setNeutralSuggestionStrip() {
++        if (mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive()) {
++            if (mFcitxPinyinController.isShowingCandidatesOrPredictions()) {
++                return;
++            }
++            setSuggestedWords(SuggestedWords.getEmptyInstance());
++            return;
++        }
+         final SettingsValues currentSettings = mSettings.getCurrent();
+         final SuggestedWords neutralSuggestions = currentSettings.mBigramPredictionEnabled
+                 ? SuggestedWords.getEmptyInstance()
+@@ -1791,6 +1934,13 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+             // Reload keyboard because the current language has been changed.
+             mKeyboardSwitcher.loadKeyboard(getCurrentInputEditorInfo(), mSettings.getCurrent(),
+                     getCurrentAutoCapsState(), getCurrentRecapitalizeState());
++            final SettingsValues sv = mSettings.getCurrent();
++            final boolean allowGesture = sv.mGestureInputEnabled
++                    && !(mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive());
++            mKeyboardSwitcher.getMainKeyboardView().setGestureHandlingEnabledByUser(
++                    allowGesture,
++                    sv.mGestureTrailEnabled,
++                    sv.mGestureFloatingPreviewTextEnabled);
+         }
+     }
+ 
+@@ -1859,8 +2009,12 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     @Override
+     public void onPressKey(final int primaryCode, final int repeatCount,
+             final boolean isSinglePointer) {
+-        mKeyboardSwitcher.onPressKey(primaryCode, isSinglePointer, getCurrentAutoCapsState(),
+-                getCurrentRecapitalizeState());
++        final boolean suppressShiftForPinyin = primaryCode == Constants.CODE_SHIFT
++                && mFcitxPinyinController != null && mFcitxPinyinController.isComposing();
++        if (!suppressShiftForPinyin) {
++            mKeyboardSwitcher.onPressKey(primaryCode, isSinglePointer, getCurrentAutoCapsState(),
++                    getCurrentRecapitalizeState());
++        }
+         hapticAndAudioFeedback(primaryCode, repeatCount);
+     }
+ 
+@@ -1868,8 +2022,12 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     // press matching call is {@link #onPressKey(int,int,boolean)} above.
+     @Override
+     public void onReleaseKey(final int primaryCode, final boolean withSliding) {
+-        mKeyboardSwitcher.onReleaseKey(primaryCode, withSliding, getCurrentAutoCapsState(),
+-                getCurrentRecapitalizeState());
++        final boolean suppressShiftForPinyin = primaryCode == Constants.CODE_SHIFT
++                && mFcitxPinyinController != null && mFcitxPinyinController.isComposing();
++        if (!suppressShiftForPinyin) {
++            mKeyboardSwitcher.onReleaseKey(primaryCode, withSliding, getCurrentAutoCapsState(),
++                    getCurrentRecapitalizeState());
++        }
+     }
+ 
+     private HardwareEventDecoder getHardwareKeyEventDecoder(final int deviceId) {
+@@ -1889,6 +2047,10 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+                     getApplicationContext().getResources());
+         }
+         mEmojiAltPhysicalKeyDetector.onKeyDown(keyEvent);
++        if (mFcitxPinyinController != null
++                && mFcitxPinyinController.handleHardwareKeyDown(keyCode, keyEvent)) {
++            return true;
++        }
+         if (!ProductionFlags.IS_HARDWARE_KEYBOARD_SUPPORTED) {
+             return super.onKeyDown(keyCode, keyEvent);
+         }
+diff --git a/java/src/com/android/inputmethod/latin/chinese/FcitxBridgeClient.java b/java/src/com/android/inputmethod/latin/chinese/FcitxBridgeClient.java
+new file mode 100644
+index 0000000..d4f4d7f
+--- /dev/null
++++ b/java/src/com/android/inputmethod/latin/chinese/FcitxBridgeClient.java
+@@ -0,0 +1,422 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Robot Shell Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package com.android.inputmethod.latin.chinese;
++
++import android.net.LocalSocket;
++import android.net.LocalSocketAddress;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.Looper;
++import android.util.Log;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++
++import java.io.BufferedReader;
++import java.io.BufferedWriter;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.io.OutputStreamWriter;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicLong;
++
++import javax.annotation.Nonnull;
++import javax.annotation.Nullable;
++
++/**
++ * Asynchronous FIFO client for host robot-fcitx-ime (/run/robot-bridge/ime.sock),
++ * backed by upstream fcitx5 / libime and system/user Pinyin dictionaries.
++ *
++ * All socket I/O runs strictly in order on a dedicated HandlerThread so the IME
++ * UI thread is never blocked and rapid keystrokes + space/punctuation commits stay
++ * strictly ordered.
++ */
++public final class FcitxBridgeClient {
++    private static final String TAG = "FcitxBridgeClient";
++    private static final String SOCKET_PATH = "/run/robot-bridge/ime.sock";
++    private static final int SOCKET_TIMEOUT_MS = 1500;
++    private static final long RECONNECT_BACKOFF_MS = 400;
++
++    public static final class DecodeResult {
++        public final boolean ok;
++        public final boolean done;
++        @Nonnull public final String raw;
++        @Nonnull public final String preedit;
++        @Nonnull public final String selected;
++        @Nonnull public final String sentence;
++        @Nonnull public final String committed;
++        @Nonnull public final List<String> candidates;
++        @Nonnull public final List<String> predictions;
++        public final int total;
++
++        public DecodeResult(final boolean ok, final boolean done,
++                @Nonnull final String raw, @Nonnull final String preedit,
++                @Nonnull final String selected, @Nonnull final String sentence,
++                @Nonnull final String committed,
++                @Nonnull final List<String> candidates,
++                @Nonnull final List<String> predictions,
++                final int total) {
++            this.ok = ok;
++            this.done = done;
++            this.raw = raw;
++            this.preedit = preedit;
++            this.selected = selected;
++            this.sentence = sentence;
++            this.committed = committed;
++            this.candidates = candidates;
++            this.predictions = predictions;
++            this.total = total;
++        }
++
++        public static DecodeResult failed() {
++            return new DecodeResult(false, false, "", "", "", "", "",
++                    Collections.emptyList(), Collections.emptyList(), 0);
++        }
++    }
++
++    public interface Callback<T> {
++        void onResult(@Nonnull T result);
++    }
++
++    private final HandlerThread mWorkerThread;
++    private final Handler mWorkerHandler;
++    private final Handler mMainHandler;
++    private final AtomicInteger mReqId = new AtomicInteger(1);
++    private final AtomicLong mLastConnectFailMs = new AtomicLong(0);
++
++    @Nullable private LocalSocket mSocket;
++    @Nullable private BufferedReader mReader;
++    @Nullable private BufferedWriter mWriter;
++
++    // Cached config to re-apply automatically upon reconnect
++    private volatile boolean mCfgFuzzy = false;
++    private volatile boolean mCfgCorrection = true;
++    @Nonnull private volatile String mCfgShuangpin = "none";
++    private volatile boolean mDestroyed = false;
++
++    public FcitxBridgeClient() {
++        mWorkerThread = new HandlerThread("FcitxBridgeClient");
++        mWorkerThread.start();
++        mWorkerHandler = new Handler(mWorkerThread.getLooper());
++        mMainHandler = new Handler(Looper.getMainLooper());
++    }
++
++    public void destroy() {
++        mDestroyed = true;
++        mWorkerHandler.post(() -> {
++            closeSocketLocked();
++            mWorkerThread.quitSafely();
++        });
++    }
++
++    public void warmup() {
++        if (mDestroyed) return;
++        mWorkerHandler.post(() -> {
++            if (ensureConnectedLocked(true)) {
++                sendConfigLocked();
++            }
++        });
++    }
++
++    public void configure(final boolean fuzzy, final boolean correction,
++            @Nonnull final String shuangpin) {
++        mCfgFuzzy = fuzzy;
++        mCfgCorrection = correction;
++        mCfgShuangpin = shuangpin;
++        if (mDestroyed) return;
++        mWorkerHandler.post(() -> {
++            if (ensureConnectedLocked(false)) {
++                sendConfigLocked();
++            }
++        });
++    }
++
++    public void reset(final boolean clearContext) {
++        if (mDestroyed) return;
++        mWorkerHandler.post(() -> {
++            if (!isConnectedLocked()) return;
++            try {
++                final JSONObject req = new JSONObject();
++                req.put("id", mReqId.getAndIncrement());
++                req.put("cmd", "reset");
++                if (clearContext) {
++                    req.put("clearContext", true);
++                }
++                rpcLocked(req);
++            } catch (Exception e) {
++                closeSocketLocked();
++            }
++        });
++    }
++
++    public void type(@Nonnull final String text, final int limit,
++            @Nonnull final Callback<DecodeResult> callback) {
++        if (mDestroyed) return;
++        mWorkerHandler.post(() -> {
++            DecodeResult res = DecodeResult.failed();
++            try {
++                if (ensureConnectedLocked(false)) {
++                    final JSONObject req = new JSONObject();
++                    req.put("id", mReqId.getAndIncrement());
++                    req.put("cmd", "type");
++                    req.put("text", text);
++                    req.put("limit", limit);
++                    res = parseDecodeResult(rpcLocked(req));
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "type failed: " + e.getMessage());
++                closeSocketLocked();
++            }
++            postResult(callback, res);
++        });
++    }
++
++    public void setInput(@Nonnull final String text, final int limit,
++            @Nonnull final Callback<DecodeResult> callback) {
++        if (mDestroyed) return;
++        mWorkerHandler.post(() -> {
++            DecodeResult res = DecodeResult.failed();
++            try {
++                if (ensureConnectedLocked(false)) {
++                    final JSONObject req = new JSONObject();
++                    req.put("id", mReqId.getAndIncrement());
++                    req.put("cmd", "set");
++                    req.put("text", text);
++                    req.put("limit", limit);
++                    res = parseDecodeResult(rpcLocked(req));
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "set failed: " + e.getMessage());
++                closeSocketLocked();
++            }
++            postResult(callback, res);
++        });
++    }
++
++    public void backspace(final int limit, @Nonnull final Callback<DecodeResult> callback) {
++        if (mDestroyed) return;
++        mWorkerHandler.post(() -> {
++            DecodeResult res = DecodeResult.failed();
++            try {
++                if (ensureConnectedLocked(false)) {
++                    final JSONObject req = new JSONObject();
++                    req.put("id", mReqId.getAndIncrement());
++                    req.put("cmd", "backspace");
++                    req.put("limit", limit);
++                    res = parseDecodeResult(rpcLocked(req));
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "backspace failed: " + e.getMessage());
++                closeSocketLocked();
++            }
++            postResult(callback, res);
++        });
++    }
++
++    public void select(final int index, final int limit, final int predictLimit,
++            @Nonnull final Callback<DecodeResult> callback) {
++        if (mDestroyed) return;
++        mWorkerHandler.post(() -> {
++            DecodeResult res = DecodeResult.failed();
++            try {
++                if (ensureConnectedLocked(false)) {
++                    final JSONObject req = new JSONObject();
++                    req.put("id", mReqId.getAndIncrement());
++                    req.put("cmd", "select");
++                    req.put("index", index);
++                    req.put("limit", limit);
++                    req.put("predictLimit", predictLimit);
++                    res = parseDecodeResult(rpcLocked(req));
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "select failed: " + e.getMessage());
++                closeSocketLocked();
++            }
++            postResult(callback, res);
++        });
++    }
++
++    public void predict(@Nonnull final List<String> contextWords, final int limit,
++            @Nonnull final Callback<List<String>> callback) {
++        if (mDestroyed) return;
++        mWorkerHandler.post(() -> {
++            List<String> preds = Collections.emptyList();
++            try {
++                if (ensureConnectedLocked(false)) {
++                    final JSONObject req = new JSONObject();
++                    req.put("id", mReqId.getAndIncrement());
++                    req.put("cmd", "predict");
++                    final JSONArray arr = new JSONArray();
++                    for (String w : contextWords) {
++                        arr.put(w);
++                    }
++                    req.put("context", arr);
++                    req.put("limit", limit);
++                    final JSONObject resp = rpcLocked(req);
++                    if (resp != null && resp.optBoolean("ok", false)) {
++                        preds = readStringArray(resp.optJSONArray("predictions"));
++                    }
++                }
++            } catch (Exception e) {
++                Log.w(TAG, "predict failed: " + e.getMessage());
++                closeSocketLocked();
++            }
++            postResult(callback, preds);
++        });
++    }
++
++    public void mapPunctuation(@Nonnull final String key, final boolean afterDigit,
++            @Nonnull final Callback<String> callback) {
++        if (mDestroyed) return;
++        mWorkerHandler.post(() -> {
++            String mapped = key;
++            try {
++                if (ensureConnectedLocked(false)) {
++                    final JSONObject req = new JSONObject();
++                    req.put("id", mReqId.getAndIncrement());
++                    req.put("cmd", "punct");
++                    req.put("key", key);
++                    req.put("afterDigit", afterDigit);
++                    final JSONObject resp = rpcLocked(req);
++                    if (resp != null && resp.optBoolean("ok", false)) {
++                        mapped = resp.optString("text", key);
++                    }
++                }
++            } catch (Exception e) {
++                closeSocketLocked();
++            }
++            postResult(callback, mapped);
++        });
++    }
++
++    private <T> void postResult(@Nonnull final Callback<T> cb, @Nonnull final T value) {
++        if (mDestroyed) return;
++        mMainHandler.post(() -> {
++            if (!mDestroyed) {
++                cb.onResult(value);
++            }
++        });
++    }
++
++    private boolean isConnectedLocked() {
++        return mSocket != null && mReader != null && mWriter != null;
++    }
++
++    private boolean ensureConnectedLocked(final boolean forceRetry) {
++        if (isConnectedLocked()) return true;
++        final long now = android.os.SystemClock.uptimeMillis();
++        if (!forceRetry && now - mLastConnectFailMs.get() < RECONNECT_BACKOFF_MS) {
++            return false;
++        }
++        LocalSocket sock = null;
++        try {
++            sock = new LocalSocket();
++            sock.connect(new LocalSocketAddress(SOCKET_PATH,
++                    LocalSocketAddress.Namespace.FILESYSTEM));
++            sock.setSoTimeout(SOCKET_TIMEOUT_MS);
++            mSocket = sock;
++            mReader = new BufferedReader(
++                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
++            mWriter = new BufferedWriter(
++                    new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8));
++            sendConfigLocked();
++            return true;
++        } catch (IOException e) {
++            mLastConnectFailMs.set(now);
++            if (sock != null) {
++                try {
++                    sock.close();
++                } catch (IOException ignored) {
++                }
++            }
++            closeSocketLocked();
++            return false;
++        }
++    }
++
++    private void sendConfigLocked() {
++        if (!isConnectedLocked()) return;
++        try {
++            final JSONObject req = new JSONObject();
++            req.put("id", mReqId.getAndIncrement());
++            req.put("cmd", "config");
++            req.put("fuzzy", mCfgFuzzy);
++            req.put("correction", mCfgCorrection);
++            req.put("shuangpin", mCfgShuangpin);
++            rpcLocked(req);
++        } catch (Exception e) {
++            closeSocketLocked();
++        }
++    }
++
++    @Nullable
++    private JSONObject rpcLocked(@Nonnull final JSONObject req) throws Exception {
++        if (mWriter == null || mReader == null) return null;
++        mWriter.write(req.toString());
++        mWriter.write('\n');
++        mWriter.flush();
++        final String line = mReader.readLine();
++        if (line == null) {
++            throw new IOException("EOF from robot-fcitx-ime");
++        }
++        return new JSONObject(line);
++    }
++
++    private void closeSocketLocked() {
++        try {
++            if (mWriter != null) mWriter.close();
++        } catch (IOException ignored) {
++        }
++        try {
++            if (mReader != null) mReader.close();
++        } catch (IOException ignored) {
++        }
++        try {
++            if (mSocket != null) mSocket.close();
++        } catch (IOException ignored) {
++        }
++        mWriter = null;
++        mReader = null;
++        mSocket = null;
++    }
++
++    @Nonnull
++    private static DecodeResult parseDecodeResult(@Nullable final JSONObject resp) {
++        if (resp == null || !resp.optBoolean("ok", false)) {
++            return DecodeResult.failed();
++        }
++        return new DecodeResult(
++                true,
++                resp.optBoolean("done", false),
++                resp.optString("raw", ""),
++                resp.optString("preedit", ""),
++                resp.optString("selected", ""),
++                resp.optString("sentence", ""),
++                resp.optString("committed", ""),
++                readStringArray(resp.optJSONArray("candidates")),
++                readStringArray(resp.optJSONArray("predictions")),
++                resp.optInt("total", 0));
++    }
++
++    @Nonnull
++    private static List<String> readStringArray(@Nullable final JSONArray arr) {
++        if (arr == null || arr.length() == 0) {
++            return Collections.emptyList();
++        }
++        final List<String> out = new ArrayList<>(arr.length());
++        for (int i = 0; i < arr.length(); i++) {
++            final String s = arr.optString(i, null);
++            if (s != null && !s.isEmpty()) {
++                out.add(s);
++            }
++        }
++        return out;
++    }
++}
+diff --git a/java/src/com/android/inputmethod/latin/chinese/FcitxPinyinController.java b/java/src/com/android/inputmethod/latin/chinese/FcitxPinyinController.java
+new file mode 100644
+index 0000000..e460ffc
+--- /dev/null
++++ b/java/src/com/android/inputmethod/latin/chinese/FcitxPinyinController.java
+@@ -0,0 +1,835 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Robot Shell Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package com.android.inputmethod.latin.chinese;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.preference.PreferenceManager;
++import android.text.InputType;
++import android.text.SpannableString;
++import android.text.Spanned;
++import android.text.TextUtils;
++import android.text.style.UnderlineSpan;
++import android.view.KeyEvent;
++import android.view.inputmethod.EditorInfo;
++
++import com.android.inputmethod.compat.EditorInfoCompatUtils;
++import com.android.inputmethod.event.Event;
++import com.android.inputmethod.latin.InputAttributes;
++import com.android.inputmethod.latin.RichInputConnection;
++import com.android.inputmethod.latin.RichInputMethodSubtype;
++import com.android.inputmethod.latin.common.Constants;
++import com.android.inputmethod.latin.settings.Settings;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++
++import javax.annotation.Nonnull;
++import javax.annotation.Nullable;
++
++/**
++ * Coordinates Simplified Chinese Pinyin input inside LineageOS LatinIME using
++ * the host fcitx5 / libime engine over /run/robot-bridge/ime.sock, while preserving
++ * instant Chinese/English switching and native LatinIME English input.
++ */
++public final class FcitxPinyinController {
++    private static final int CANDIDATE_LIMIT = 60;
++    private static final int PREDICTION_LIMIT = 18;
++    private static final int MAX_RAW_PINYIN_LEN = 64;
++
++    public interface Host {
++        @Nullable RichInputConnection getRichInputConnection();
++        @Nullable EditorInfo getEditorInfo();
++        @Nonnull RichInputMethodSubtype getCurrentSubtype();
++        boolean hasMultipleEnabledSubtypes();
++        void switchToNextLanguageSubtype();
++        void onChineseCandidatesUpdated(@Nonnull List<String> candidates, boolean isPrediction,
++                @Nullable String rawFallback);
++        void onChineseCandidatesCleared();
++        void onChineseSingleSubtypeModeChanged(boolean englishMode);
++        void collapseChineseCandidatesGrid();
++    }
++
++    private static final Map<Integer, String> FULLWIDTH_TO_ASCII_PUNCT = new HashMap<>();
++    static {
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\uFF0C', ",");  // ，
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\u3002', ".");  // 。
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\uFF1F', "?");  // ？
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\uFF01', "!");  // ！
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\uFF1A', ":");  // ：
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\uFF1B', ";");  // ；
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\u3001', "/");  // 、
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\uFF08', "(");  // （
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\uFF09', ")");  // ）
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\u3010', "[");  // 【
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\u3011', "]");  // 】
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\u300A', "<");  // 《
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\u300B', ">");  // 》
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\u201C', "\""); // “
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\u201D', "\""); // ”
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\u2018', "'");  // ‘
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\u2019', "'");  // ’
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\uFF5E', "~");  // ～
++        FULLWIDTH_TO_ASCII_PUNCT.put((int) '\uFFE5', "$");  // ￥
++    }
++
++    private final Context mContext;
++    private final Host mHost;
++    private final FcitxBridgeClient mBridge;
++
++    private final StringBuilder mLocalRaw = new StringBuilder();
++    private boolean mComposing = false;
++    private boolean mShowingPredictions = false;
++    private boolean mSingleSubtypeEnglishMode = false;
++
++    private String mLastPreedit = "";
++    private List<String> mCurrentCandidates = Collections.emptyList();
++    private List<String> mCurrentPredictions = Collections.emptyList();
++
++    // Incremented on reset/session change to discard stale async replies
++    private long mSessionGen = 1;
++    // Incremented on each keystroke mutation within a session
++    private long mMutationSeq = 0;
++    // Latest mutationSeq whose decode reply has arrived on UI thread
++    private long mLastDecodedSeq = 0;
++    // While awaiting an in-flight select(0) commit (when Space/Punct beat the last keystroke reply)
++    private boolean mAwaitingAsyncCommit = false;
++    private final StringBuilder mDeferredPinyinChars = new StringBuilder();
++
++    // Preferences
++    private boolean mFuzzyEnabled = false;
++    private boolean mCorrectionEnabled = true;
++    private boolean mChinesePunctEnabled = true;
++    private boolean mPredictionEnabled = true;
++    @Nonnull private String mShuangpinScheme = "none";
++
++    public FcitxPinyinController(@Nonnull final Context context, @Nonnull final Host host) {
++        mContext = context.getApplicationContext();
++        mHost = host;
++        mBridge = new FcitxBridgeClient();
++        reloadPreferences();
++        mBridge.warmup();
++    }
++
++    public void destroy() {
++        mBridge.destroy();
++    }
++
++    public void reloadPreferences() {
++        final SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(mContext);
++        mFuzzyEnabled = prefs.getBoolean(Settings.PREF_PINYIN_FUZZY, false);
++        mCorrectionEnabled = prefs.getBoolean(Settings.PREF_PINYIN_CORRECTION, true);
++        mChinesePunctEnabled = prefs.getBoolean(Settings.PREF_PINYIN_CHINESE_PUNCT, true);
++        mPredictionEnabled = prefs.getBoolean(Settings.PREF_PINYIN_PREDICTION, true);
++        final String sp = prefs.getString(Settings.PREF_PINYIN_SHUANGPIN, "none");
++        mShuangpinScheme = TextUtils.isEmpty(sp) ? "none" : sp;
++        mBridge.configure(mFuzzyEnabled, mCorrectionEnabled, mShuangpinScheme);
++    }
++
++    public boolean isChineseSubtype() {
++        final RichInputMethodSubtype subtype = mHost.getCurrentSubtype();
++        final Locale locale = subtype.getLocale();
++        return locale != null && "zh".equalsIgnoreCase(locale.getLanguage());
++    }
++
++    public boolean isSingleSubtypeEnglishMode() {
++        return mSingleSubtypeEnglishMode;
++    }
++
++    public boolean isChineseActive() {
++        if (!isChineseSubtype() || mSingleSubtypeEnglishMode) {
++            return false;
++        }
++        return !isNonPinyinEditor(mHost.getEditorInfo());
++    }
++
++    public boolean isComposing() {
++        return mComposing;
++    }
++
++    public boolean isShowingCandidatesOrPredictions() {
++        return (mComposing && (!mCurrentCandidates.isEmpty() || mLocalRaw.length() > 0))
++                || (mShowingPredictions && !mCurrentPredictions.isEmpty());
++    }
++
++    public static boolean isNonPinyinEditor(@Nullable final EditorInfo ei) {
++        if (ei == null) {
++            return false;
++        }
++        if (EditorInfoCompatUtils.hasFlagForceAscii(ei.imeOptions)
++                || InputAttributes.inPrivateImeOptions(
++                        "com.android.inputmethod.latin",
++                        Constants.ImeOption.FORCE_ASCII, ei)) {
++            return true;
++        }
++        final int inputType = ei.inputType;
++        final int klass = inputType & InputType.TYPE_MASK_CLASS;
++        if (klass == InputType.TYPE_CLASS_NUMBER
++                || klass == InputType.TYPE_CLASS_PHONE
++                || klass == InputType.TYPE_CLASS_DATETIME) {
++            return true;
++        }
++        if (klass == InputType.TYPE_CLASS_TEXT) {
++            final int variation = inputType & InputType.TYPE_MASK_VARIATION;
++            switch (variation) {
++                case InputType.TYPE_TEXT_VARIATION_PASSWORD:
++                case InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD:
++                case InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD:
++                case InputType.TYPE_TEXT_VARIATION_URI:
++                case InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS:
++                case InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS:
++                    return true;
++                default:
++                    break;
++            }
++        }
++        return false;
++    }
++
++    public void onStartInput() {
++        resetInternal(true /* clearContext */, false /* finishComposingInEditor */);
++        reloadPreferences();
++    }
++
++    public void onFinishInput() {
++        resetInternal(true /* clearContext */, true /* finishComposingInEditor */);
++    }
++
++    public void onSubtypeChanged() {
++        if (mComposing) {
++            commitRawAndReset();
++        } else {
++            resetInternal(true /* clearContext */, false /* finishComposingInEditor */);
++        }
++        if (!isChineseSubtype()) {
++            mSingleSubtypeEnglishMode = false;
++        }
++    }
++
++    public void onCursorMovedAway() {
++        if (mComposing) {
++            resetInternal(true /* clearContext */, true /* finishComposingInEditor */);
++        } else if (mShowingPredictions) {
++            clearPredictions();
++        }
++    }
++
++    /**
++     * Handle a software/decoded Event when the current subtype is Chinese.
++     *
++     * @return true if this controller consumed the event, false to fall through to LatinIME.
++     */
++    public boolean handleEvent(@Nonnull final Event event) {
++        if (!isChineseSubtype()) {
++            return false;
++        }
++
++        // Always handle the 中/英 language switch key cleanly
++        if (event.mKeyCode == Constants.CODE_LANGUAGE_SWITCH) {
++            handleChineseEnglishToggle();
++            return true;
++        }
++
++        // In single-subtype English mode or non-Pinyin fields (password/URL/email),
++        // convert full-width Chinese comma/period to ASCII and delegate to LatinIME.
++        if (!isChineseActive()) {
++            if (event.mKeyCode == Event.NOT_A_KEY_CODE) {
++                final String ascii = FULLWIDTH_TO_ASCII_PUNCT.get(event.mCodePoint);
++                if (ascii != null) {
++                    commitTextDirect(ascii);
++                    return true;
++                }
++            }
++            return false;
++        }
++
++        // Functional keys
++        if (event.isFunctionalKeyEvent()) {
++            switch (event.mKeyCode) {
++                case Constants.CODE_DELETE:
++                    if (mComposing) {
++                        handleBackspace();
++                        return true;
++                    }
++                    if (mShowingPredictions) {
++                        clearPredictions();
++                    }
++                    return false;
++
++                case Constants.CODE_SHIFT:
++                    if (mComposing) {
++                        // While composing Pinyin, tapping Shift inserts syllable separator '\''
++                        if (mLocalRaw.length() > 0
++                                && mLocalRaw.charAt(mLocalRaw.length() - 1) != '\'') {
++                            appendPinyinChar('\'');
++                        }
++                        return true;
++                    }
++                    return false;
++
++                case Constants.CODE_SWITCH_ALPHA_SYMBOL:
++                case Constants.CODE_EMOJI:
++                case Constants.CODE_SETTINGS:
++                    if (mComposing) {
++                        commitTopCandidateAndAppend(null);
++                    } else if (mShowingPredictions) {
++                        clearPredictions();
++                    }
++                    return false;
++
++                default:
++                    return false;
++            }
++        }
++
++        final int cp = event.mCodePoint;
++
++        // Space commits best candidate when composing, or inserts a clean space (no double-space period)
++        if (cp == Constants.CODE_SPACE) {
++            if (mComposing) {
++                commitTopCandidateAndAppend(null);
++                return true;
++            }
++            if (mShowingPredictions) {
++                clearPredictions();
++            }
++            commitTextDirect(" ");
++            return true;
++        }
++
++        // Enter commits raw ASCII Pinyin letters when composing (standard fcitx5 behavior)
++        if (cp == Constants.CODE_ENTER) {
++            if (mComposing) {
++                commitRawAndReset();
++                return true;
++            }
++            if (mShowingPredictions) {
++                clearPredictions();
++            }
++            return false;
++        }
++
++        // Lowercase Pinyin letters a..z (and '\'' while composing)
++        if ((cp >= 'a' && cp <= 'z') || (cp == '\'' && mComposing)) {
++            appendPinyinChar((char) cp);
++            return true;
++        }
++
++        // Uppercase English letters A..Z
++        if (cp >= 'A' && cp <= 'Z') {
++            if (mComposing) {
++                commitTopCandidateAndAppend(String.valueOf((char) cp));
++                return true;
++            }
++            if (mShowingPredictions) {
++                clearPredictions();
++            }
++            return false;
++        }
++
++        // Digits, Chinese/English punctuation, symbols
++        String outStr = new String(Character.toChars(cp));
++        if (!mChinesePunctEnabled) {
++            final String ascii = FULLWIDTH_TO_ASCII_PUNCT.get(cp);
++            if (ascii != null) {
++                outStr = ascii;
++            }
++        }
++
++        if (mComposing) {
++            commitTopCandidateAndAppend(outStr);
++            return true;
++        }
++
++        if (mShowingPredictions) {
++            clearPredictions();
++        }
++
++        // If user disabled Chinese punctuation and tapped fullwidth key on kbd_pinyin,
++        // emit the mapped ASCII punctuation cleanly.
++        if (!mChinesePunctEnabled && FULLWIDTH_TO_ASCII_PUNCT.containsKey(cp)) {
++            commitTextDirect(outStr);
++            return true;
++        }
++
++        return false;
++    }
++
++    /**
++     * Handle multi-character key output (such as "……" or "——").
++     */
++    public boolean handleTextInput(@Nonnull final String rawText) {
++        if (!isChineseActive()) {
++            return false;
++        }
++        if (mComposing) {
++            commitTopCandidateAndAppend(rawText);
++            return true;
++        }
++        if (mShowingPredictions) {
++            clearPredictions();
++        }
++        return false;
++    }
++
++    /**
++     * Handle hardware keyboard shortcuts & Pinyin input.
++     */
++    public boolean handleHardwareKeyDown(final int keyCode, @Nonnull final KeyEvent keyEvent) {
++        // Ctrl+Space toggles Chinese / English regardless of subtype
++        if (keyCode == KeyEvent.KEYCODE_SPACE && keyEvent.isCtrlPressed()) {
++            if (isChineseSubtype()) {
++                handleChineseEnglishToggle();
++            } else {
++                mHost.switchToNextLanguageSubtype();
++            }
++            return true;
++        }
++
++        if (!isChineseActive()) {
++            return false;
++        }
++
++        if (keyEvent.isCtrlPressed() || keyEvent.isAltPressed() || keyEvent.isMetaPressed()) {
++            return false;
++        }
++
++        if (mComposing) {
++            if (keyCode == KeyEvent.KEYCODE_SPACE) {
++                commitTopCandidateAndAppend(null);
++                return true;
++            }
++            if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
++                commitRawAndReset();
++                return true;
++            }
++            if (keyCode == KeyEvent.KEYCODE_DEL) {
++                handleBackspace();
++                return true;
++            }
++            if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
++                cancelComposition();
++                return true;
++            }
++            if (keyCode >= KeyEvent.KEYCODE_1 && keyCode <= KeyEvent.KEYCODE_9) {
++                final int idx = keyCode - KeyEvent.KEYCODE_1;
++                if (idx < mCurrentCandidates.size()) {
++                    onCandidateSelected(idx, mCurrentCandidates.get(idx), false);
++                    return true;
++                }
++            }
++            if (keyCode == KeyEvent.KEYCODE_APOSTROPHE && !keyEvent.isShiftPressed()) {
++                if (mLocalRaw.length() > 0 && mLocalRaw.charAt(mLocalRaw.length() - 1) != '\'') {
++                    appendPinyinChar('\'');
++                }
++                return true;
++            }
++        }
++
++        final int unicode = keyEvent.getUnicodeChar();
++        if (unicode >= 'a' && unicode <= 'z') {
++            appendPinyinChar((char) unicode);
++            return true;
++        }
++
++        // Hardware ASCII punctuation mapping via fcitx5 punc.mb.zh_CN when Chinese punctuation is ON
++        if (mChinesePunctEnabled && unicode >= 0x21 && unicode <= 0x7E
++                && !Character.isLetterOrDigit(unicode)) {
++            final String keyStr = String.valueOf((char) unicode);
++            final boolean afterDigit = isCharBeforeCursorAsciiDigit();
++            final long gen = mSessionGen;
++            if (mComposing) {
++                // First select candidate 0, then append mapped punctuation
++                final boolean wasComposing = true;
++                mBridge.mapPunctuation(keyStr, afterDigit, mapped -> {
++                    if (gen != mSessionGen) return;
++                    if (wasComposing && mComposing) {
++                        commitTopCandidateAndAppend(mapped);
++                    } else {
++                        commitTextDirect(mapped);
++                    }
++                });
++                return true;
++            } else {
++                mBridge.mapPunctuation(keyStr, afterDigit, mapped -> {
++                    if (gen != mSessionGen) return;
++                    commitTextDirect(mapped);
++                });
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    /**
++     * Called when the user taps a candidate in the horizontal strip or expanded grid.
++     */
++    public void onCandidateSelected(final int index, @Nonnull final String text,
++            final boolean isRawFallback) {
++        if (mShowingPredictions && !mComposing) {
++            commitTextDirect(text);
++            if (mPredictionEnabled) {
++                requestPredictionsForWord(text);
++            } else {
++                clearPredictions();
++            }
++            return;
++        }
++
++        if (!mComposing) {
++            return;
++        }
++
++        if (isRawFallback) {
++            commitRawAndReset();
++            return;
++        }
++
++        final long gen = mSessionGen;
++        final String fallbackWord = text;
++        mBridge.select(index, CANDIDATE_LIMIT, mPredictionEnabled ? PREDICTION_LIMIT : 0,
++                result -> {
++                    if (gen != mSessionGen) return;
++                    if (!result.ok) {
++                        commitTextDirect(fallbackWord);
++                        resetLocalStateOnly(false);
++                        return;
++                    }
++                    if (result.done) {
++                        final String toCommit = !result.committed.isEmpty()
++                                ? result.committed : fallbackWord;
++                        commitTextDirect(toCommit);
++                        resetLocalStateOnly(false);
++                        if (mPredictionEnabled && !result.predictions.isEmpty()) {
++                            showPredictions(result.predictions);
++                        }
++                    } else {
++                        // Partial selection (e.g. picked "我想" from "woxiangqubeijing")
++                        mComposing = true;
++                        mLocalRaw.setLength(0);
++                        mLocalRaw.append(result.raw);
++                        mLastPreedit = !result.preedit.isEmpty() ? result.preedit : result.raw;
++                        mCurrentCandidates = result.candidates;
++                        setComposingInEditor(mLastPreedit);
++                        mHost.collapseChineseCandidatesGrid();
++                        mHost.onChineseCandidatesUpdated(
++                                mCurrentCandidates, false, getRawFallbackIfUseful());
++                    }
++                });
++    }
++
++    private void handleChineseEnglishToggle() {
++        if (mComposing) {
++            commitRawAndReset();
++        } else if (mShowingPredictions) {
++            clearPredictions();
++        }
++
++        if (mHost.hasMultipleEnabledSubtypes()) {
++            mSingleSubtypeEnglishMode = false;
++            mHost.switchToNextLanguageSubtype();
++        } else {
++            mSingleSubtypeEnglishMode = !mSingleSubtypeEnglishMode;
++            mHost.onChineseSingleSubtypeModeChanged(mSingleSubtypeEnglishMode);
++        }
++    }
++
++    private void appendPinyinChar(final char ch) {
++        if (mAwaitingAsyncCommit) {
++            if (mDeferredPinyinChars.length() < MAX_RAW_PINYIN_LEN) {
++                mDeferredPinyinChars.append(ch);
++            }
++            return;
++        }
++        if (mLocalRaw.length() >= MAX_RAW_PINYIN_LEN) {
++            return;
++        }
++        if (mShowingPredictions) {
++            mShowingPredictions = false;
++            mCurrentPredictions = Collections.emptyList();
++        }
++        mLocalRaw.append(ch);
++        mComposing = true;
++        final String optimistic = mLastPreedit.isEmpty() ? mLocalRaw.toString() : (mLastPreedit + ch);
++        setComposingInEditor(optimistic);
++
++        final long gen = mSessionGen;
++        final long seq = ++mMutationSeq;
++        final String rawSnapshot = mLocalRaw.toString();
++
++        mBridge.type(String.valueOf(ch), CANDIDATE_LIMIT, result -> {
++            if (gen != mSessionGen || seq != mMutationSeq) {
++                return;
++            }
++            mLastDecodedSeq = seq;
++            if (!result.ok) {
++                // Engine temporarily unavailable: show raw ASCII so typing is never blocked
++                mCurrentCandidates = Collections.emptyList();
++                mLastPreedit = rawSnapshot;
++                setComposingInEditor(rawSnapshot);
++                mHost.onChineseCandidatesUpdated(Collections.emptyList(), false, rawSnapshot);
++                return;
++            }
++            mLastPreedit = !result.preedit.isEmpty() ? result.preedit : rawSnapshot;
++            mCurrentCandidates = result.candidates;
++            setComposingInEditor(mLastPreedit);
++            mHost.onChineseCandidatesUpdated(
++                    mCurrentCandidates, false, getRawFallbackIfUseful());
++        });
++    }
++
++    private void handleBackspace() {
++        if (!mComposing) return;
++
++        final long gen = mSessionGen;
++        final long seq = ++mMutationSeq;
++        final boolean hadSingleChar = mLocalRaw.length() <= 1 && mLastPreedit.equals(mLocalRaw.toString());
++
++        if (hadSingleChar) {
++            mLocalRaw.setLength(0);
++            mComposing = false;
++            mLastPreedit = "";
++            mCurrentCandidates = Collections.emptyList();
++            commitTextDirect("");
++            mHost.onChineseCandidatesCleared();
++            mBridge.reset(false);
++            return;
++        }
++
++        mBridge.backspace(CANDIDATE_LIMIT, result -> {
++            if (gen != mSessionGen || seq != mMutationSeq) {
++                return;
++            }
++            mLastDecodedSeq = seq;
++            if (!result.ok) {
++                if (mLocalRaw.length() > 0) {
++                    mLocalRaw.setLength(mLocalRaw.length() - 1);
++                }
++                if (mLocalRaw.length() == 0) {
++                    commitTextDirect("");
++                    resetLocalStateOnly(false);
++                } else {
++                    mLastPreedit = mLocalRaw.toString();
++                    setComposingInEditor(mLastPreedit);
++                    mHost.onChineseCandidatesUpdated(
++                            Collections.emptyList(), false, mLastPreedit);
++                }
++                return;
++            }
++            mLocalRaw.setLength(0);
++            mLocalRaw.append(result.raw);
++            if (result.raw.isEmpty() && result.preedit.isEmpty()) {
++                commitTextDirect("");
++                resetLocalStateOnly(false);
++                return;
++            }
++            mLastPreedit = !result.preedit.isEmpty() ? result.preedit : result.raw;
++            mCurrentCandidates = result.candidates;
++            setComposingInEditor(mLastPreedit);
++            mHost.onChineseCandidatesUpdated(
++                    mCurrentCandidates, false, getRawFallbackIfUseful());
++        });
++    }
++
++    private void commitTopCandidateAndAppend(@Nullable final String trailingText) {
++        if (!mComposing) {
++            if (!TextUtils.isEmpty(trailingText)) {
++                commitTextDirect(trailingText);
++            }
++            return;
++        }
++
++        final String rawSnapshot = mLocalRaw.toString();
++        final boolean candidatesUpToDate = (mLastDecodedSeq == mMutationSeq)
++                && !mCurrentCandidates.isEmpty();
++        final String localBest = !mCurrentCandidates.isEmpty()
++                ? mCurrentCandidates.get(0) : rawSnapshot;
++        final long gen = mSessionGen;
++        ++mMutationSeq;
++        mComposing = false;
++        mLocalRaw.setLength(0);
++        mLastPreedit = "";
++        mCurrentCandidates = Collections.emptyList();
++        mHost.collapseChineseCandidatesGrid();
++
++        final int predLimit = (trailingText == null && mPredictionEnabled) ? PREDICTION_LIMIT : 0;
++
++        if (candidatesUpToDate) {
++            // Fast zero-latency path: candidates already match the latest keystroke!
++            final String finalText = (trailingText != null) ? (localBest + trailingText) : localBest;
++            commitTextDirect(finalText);
++            if (trailingText != null || !mPredictionEnabled) {
++                mHost.onChineseCandidatesCleared();
++            }
++            // Still commit in libime asynchronously for learning & next-word predictions
++            mBridge.select(0, CANDIDATE_LIMIT, predLimit, result -> {
++                if (gen != mSessionGen || mComposing) return;
++                if (trailingText == null && mPredictionEnabled && result.ok
++                        && !result.predictions.isEmpty()) {
++                    showPredictions(result.predictions);
++                } else if (!mShowingPredictions) {
++                    mHost.onChineseCandidatesCleared();
++                }
++            });
++            return;
++        }
++
++        // In-flight keystroke path: wait for FIFO select(0) so the very last letter is decoded
++        mAwaitingAsyncCommit = true;
++        mBridge.select(0, CANDIDATE_LIMIT, predLimit, result -> {
++            if (gen != mSessionGen) return;
++            mAwaitingAsyncCommit = false;
++            final String hanzi;
++            if (result.ok && !result.committed.isEmpty()) {
++                hanzi = result.committed;
++            } else if (result.ok && !result.sentence.isEmpty()) {
++                hanzi = result.sentence;
++            } else {
++                hanzi = localBest;
++            }
++            final String finalText = (trailingText != null) ? (hanzi + trailingText) : hanzi;
++            commitTextDirect(finalText);
++            if (mDeferredPinyinChars.length() > 0) {
++                final String replay = mDeferredPinyinChars.toString();
++                mDeferredPinyinChars.setLength(0);
++                for (int i = 0; i < replay.length(); i++) {
++                    appendPinyinChar(replay.charAt(i));
++                }
++            } else if (trailingText == null && mPredictionEnabled && result.ok
++                    && !result.predictions.isEmpty()) {
++                showPredictions(result.predictions);
++            } else {
++                mHost.onChineseCandidatesCleared();
++            }
++        });
++    }
++
++    private void commitRawAndReset() {
++        final String raw = mLocalRaw.toString();
++        resetInternal(false /* clearContext */, false /* finishComposingInEditor */);
++        if (!raw.isEmpty()) {
++            commitTextDirect(raw);
++        } else {
++            commitTextDirect("");
++        }
++    }
++
++    private void cancelComposition() {
++        resetInternal(false /* clearContext */, false /* finishComposingInEditor */);
++        commitTextDirect("");
++    }
++
++    private void requestPredictionsForWord(@Nonnull final String word) {
++        final long gen = mSessionGen;
++        final List<String> ctx = Collections.singletonList(word);
++        mBridge.predict(ctx, PREDICTION_LIMIT, preds -> {
++            if (gen != mSessionGen || mComposing) return;
++            if (!preds.isEmpty()) {
++                showPredictions(preds);
++            } else {
++                clearPredictions();
++            }
++        });
++    }
++
++    private void showPredictions(@Nonnull final List<String> preds) {
++        mShowingPredictions = true;
++        mCurrentPredictions = new ArrayList<>(preds);
++        mHost.onChineseCandidatesUpdated(mCurrentPredictions, true, null);
++    }
++
++    private void clearPredictions() {
++        mShowingPredictions = false;
++        mCurrentPredictions = Collections.emptyList();
++        mHost.onChineseCandidatesCleared();
++    }
++
++    private void resetLocalStateOnly(final boolean clearPredictionsToo) {
++        mComposing = false;
++        mLocalRaw.setLength(0);
++        mLastPreedit = "";
++        mCurrentCandidates = Collections.emptyList();
++        if (clearPredictionsToo) {
++            mShowingPredictions = false;
++            mCurrentPredictions = Collections.emptyList();
++        }
++        mHost.collapseChineseCandidatesGrid();
++        if (!mShowingPredictions) {
++            mHost.onChineseCandidatesCleared();
++        }
++    }
++
++    private void resetInternal(final boolean clearContext, final boolean finishComposingInEditor) {
++        mSessionGen++;
++        mMutationSeq++;
++        mLastDecodedSeq = mMutationSeq;
++        mAwaitingAsyncCommit = false;
++        mDeferredPinyinChars.setLength(0);
++        final boolean wasComposing = mComposing;
++        mComposing = false;
++        mShowingPredictions = false;
++        mLocalRaw.setLength(0);
++        mLastPreedit = "";
++        mCurrentCandidates = Collections.emptyList();
++        mCurrentPredictions = Collections.emptyList();
++        if (wasComposing && finishComposingInEditor) {
++            final RichInputConnection ic = mHost.getRichInputConnection();
++            if (ic != null) {
++                ic.beginBatchEdit();
++                ic.finishComposingText();
++                ic.endBatchEdit();
++            }
++        }
++        mBridge.reset(clearContext);
++        mHost.collapseChineseCandidatesGrid();
++        mHost.onChineseCandidatesCleared();
++    }
++
++    @Nullable
++    private String getRawFallbackIfUseful() {
++        final String raw = mLocalRaw.toString();
++        if (raw.isEmpty()) return null;
++        for (String c : mCurrentCandidates) {
++            if (raw.equals(c)) {
++                return null;
++            }
++        }
++        return raw;
++    }
++
++    private void setComposingInEditor(@Nonnull final String text) {
++        final RichInputConnection ic = mHost.getRichInputConnection();
++        if (ic == null) return;
++        final SpannableString span = new SpannableString(text);
++        span.setSpan(new UnderlineSpan(), 0, text.length(),
++                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE | Spanned.SPAN_COMPOSING);
++        ic.beginBatchEdit();
++        ic.setComposingText(span, 1);
++        ic.endBatchEdit();
++    }
++
++    private void commitTextDirect(@Nonnull final String text) {
++        final RichInputConnection ic = mHost.getRichInputConnection();
++        if (ic == null) return;
++        ic.beginBatchEdit();
++        ic.commitText(text, 1);
++        ic.endBatchEdit();
++    }
++
++    private boolean isCharBeforeCursorAsciiDigit() {
++        final RichInputConnection ic = mHost.getRichInputConnection();
++        if (ic == null) return false;
++        final CharSequence before = ic.getTextBeforeCursor(1, 0);
++        if (before == null || before.length() == 0) return false;
++        final char c = before.charAt(before.length() - 1);
++        return c >= '0' && c <= '9';
++    }
++}
+diff --git a/java/src/com/android/inputmethod/latin/settings/PreferencesSettingsFragment.java b/java/src/com/android/inputmethod/latin/settings/PreferencesSettingsFragment.java
+index 1859bea..2f62689 100644
+--- a/java/src/com/android/inputmethod/latin/settings/PreferencesSettingsFragment.java
++++ b/java/src/com/android/inputmethod/latin/settings/PreferencesSettingsFragment.java
+@@ -21,6 +21,7 @@ import android.content.SharedPreferences;
+ import android.content.res.Resources;
+ import android.os.Build;
+ import android.os.Bundle;
++import android.preference.ListPreference;
+ import android.preference.Preference;
+ 
+ import com.android.inputmethod.latin.AudioAndHapticFeedbackManager;
+@@ -74,11 +75,13 @@ public final class PreferencesSettingsFragment extends SubScreenFragment {
+         }
+ 
+         refreshEnablingsOfKeypressSoundAndVibrationSettings();
++        refreshPinyinShuangpinSummary();
+     }
+ 
+     @Override
+     public void onResume() {
+         super.onResume();
++        refreshPinyinShuangpinSummary();
+         final Preference voiceInputKeyOption = findPreference(Settings.PREF_VOICE_INPUT_KEY);
+         if (voiceInputKeyOption != null) {
+             RichInputMethodManager.getInstance().refreshSubtypeCaches();
+@@ -99,9 +102,23 @@ public final class PreferencesSettingsFragment extends SubScreenFragment {
+             setPreferenceEnabled(Settings.PREF_SHOW_NUMBER_ROW_PASSWORD,
+                     !Settings.readShowNumberRow(prefs));
+         }
++        if (key.equals(Settings.PREF_PINYIN_SHUANGPIN)) {
++            refreshPinyinShuangpinSummary();
++        }
+         refreshEnablingsOfKeypressSoundAndVibrationSettings();
+     }
+ 
++    private void refreshPinyinShuangpinSummary() {
++        final Preference pref = findPreference(Settings.PREF_PINYIN_SHUANGPIN);
++        if (pref instanceof ListPreference) {
++            final ListPreference listPref = (ListPreference) pref;
++            final CharSequence entry = listPref.getEntry();
++            if (entry != null) {
++                listPref.setSummary(entry);
++            }
++        }
++    }
++
+     private void refreshEnablingsOfKeypressSoundAndVibrationSettings() {
+         final SharedPreferences prefs = getSharedPreferences();
+         final Resources res = getResources();
+diff --git a/java/src/com/android/inputmethod/latin/settings/Settings.java b/java/src/com/android/inputmethod/latin/settings/Settings.java
+index 2f7a3ab..1a50096 100644
+--- a/java/src/com/android/inputmethod/latin/settings/Settings.java
++++ b/java/src/com/android/inputmethod/latin/settings/Settings.java
+@@ -133,6 +133,13 @@ public final class Settings implements SharedPreferences.OnSharedPreferenceChang
+     public static final String PREF_EMOJI_CATEGORY_LAST_TYPED_ID = "emoji_category_last_typed_id";
+     public static final String PREF_LAST_SHOWN_EMOJI_CATEGORY_ID = "last_shown_emoji_category_id";
+ 
++    // Chinese Pinyin (fcitx5 / libime)
++    public static final String PREF_PINYIN_FUZZY = "pref_pinyin_fuzzy";
++    public static final String PREF_PINYIN_CORRECTION = "pref_pinyin_correction";
++    public static final String PREF_PINYIN_CHINESE_PUNCT = "pref_pinyin_chinese_punct";
++    public static final String PREF_PINYIN_PREDICTION = "pref_pinyin_prediction";
++    public static final String PREF_PINYIN_SHUANGPIN = "pref_pinyin_shuangpin";
++
+     private static final float UNDEFINED_PREFERENCE_VALUE_FLOAT = -1.0f;
+     private static final int UNDEFINED_PREFERENCE_VALUE_INT = -1;
+ 
+diff --git a/java/src/com/android/inputmethod/latin/suggestions/SuggestionStripView.java b/java/src/com/android/inputmethod/latin/suggestions/SuggestionStripView.java
+index 5dba492..fc4ccac 100644
+--- a/java/src/com/android/inputmethod/latin/suggestions/SuggestionStripView.java
++++ b/java/src/com/android/inputmethod/latin/suggestions/SuggestionStripView.java
+@@ -20,12 +20,14 @@ import android.content.Context;
+ import android.content.res.Resources;
+ import android.content.res.TypedArray;
+ import android.graphics.Color;
++import android.graphics.Typeface;
+ import android.graphics.drawable.Drawable;
+ import androidx.core.view.ViewCompat;
+ import android.text.TextUtils;
+ import android.util.AttributeSet;
+ import android.util.TypedValue;
+ import android.view.GestureDetector;
++import android.view.Gravity;
+ import android.view.LayoutInflater;
+ import android.view.MotionEvent;
+ import android.view.View;
+@@ -34,8 +36,11 @@ import android.view.View.OnLongClickListener;
+ import android.view.ViewGroup;
+ import android.view.ViewParent;
+ import android.view.accessibility.AccessibilityEvent;
++import android.widget.HorizontalScrollView;
+ import android.widget.ImageButton;
++import android.widget.LinearLayout;
+ import android.widget.RelativeLayout;
++import android.widget.ScrollView;
+ import android.widget.TextView;
+ 
+ import com.android.inputmethod.accessibility.AccessibilityUtils;
+@@ -54,6 +59,11 @@ import com.android.inputmethod.latin.suggestions.MoreSuggestionsView.MoreSuggest
+ import com.android.inputmethod.latin.utils.ImportantNoticeUtils;
+ 
+ import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++
++import javax.annotation.Nonnull;
++import javax.annotation.Nullable;
+ 
+ public final class SuggestionStripView extends RelativeLayout implements OnClickListener,
+         OnLongClickListener {
+@@ -63,12 +73,31 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+         public void onCodeInput(int primaryCode, int x, int y, boolean isKeyRepeat);
+     }
+ 
++    public interface ChineseCandidateListener {
++        void onChineseCandidatePicked(int index, @Nonnull String text, boolean isRawFallback);
++    }
++
+     static final boolean DBG = DebugFlags.DEBUG_ENABLED;
+     private static final float DEBUG_INFO_TEXT_SIZE_IN_DIP = 6.0f;
+ 
+     private final ViewGroup mSuggestionsStrip;
+     private final ImageButton mVoiceKey;
+     private final View mImportantNoticeStrip;
++    private final View mChineseCandidatesBar;
++    private final HorizontalScrollView mChineseCandidatesScroll;
++    private final LinearLayout mChineseCandidatesContainer;
++    private final TextView mChineseExpandButton;
++    @Nullable private ScrollView mChineseGridScroll;
++    @Nullable private LinearLayout mChineseGridContainer;
++    @Nullable private ChineseCandidateListener mChineseListener;
++    private List<String> mChineseCandidates = Collections.emptyList();
++    private boolean mChineseIsPrediction = false;
++    @Nullable private String mChineseRawFallback = null;
++    private final int mChinesePrimaryColor;
++    private final int mChineseSecondaryColor;
++    private final float mChineseTextSizePx;
++    private final int mChineseMinWidthPx;
++    private final int mChineseHorizPaddingPx;
+     MainKeyboardView mMainKeyboardView;
+ 
+     private final View mMoreSuggestionsContainer;
+@@ -141,9 +170,31 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+         mSuggestionsStrip = (ViewGroup)findViewById(R.id.suggestions_strip);
+         mVoiceKey = (ImageButton)findViewById(R.id.suggestions_strip_voice_key);
+         mImportantNoticeStrip = findViewById(R.id.important_notice_strip);
++        mChineseCandidatesBar = findViewById(R.id.chinese_candidates_bar);
++        mChineseCandidatesScroll =
++                (HorizontalScrollView)findViewById(R.id.chinese_candidates_scroll);
++        mChineseCandidatesContainer =
++                (LinearLayout)findViewById(R.id.chinese_candidates_container);
++        mChineseExpandButton = (TextView)findViewById(R.id.chinese_candidates_expand_btn);
+         mStripVisibilityGroup = new StripVisibilityGroup(this, mSuggestionsStrip,
+                 mImportantNoticeStrip);
+ 
++        final TypedArray stripAttr = context.obtainStyledAttributes(attrs,
++                R.styleable.SuggestionStripView, defStyle, R.style.SuggestionStripView);
++        mChinesePrimaryColor = stripAttr.getColor(
++                R.styleable.SuggestionStripView_colorAutoCorrect, Color.WHITE);
++        mChineseSecondaryColor = stripAttr.getColor(
++                R.styleable.SuggestionStripView_colorSuggested, mChinesePrimaryColor);
++        stripAttr.recycle();
++
++        final Resources resMetrics = context.getResources();
++        mChineseTextSizePx = resMetrics.getDimension(R.dimen.config_suggestion_text_size);
++        mChineseMinWidthPx = resMetrics.getDimensionPixelSize(R.dimen.config_suggestion_min_width);
++        mChineseHorizPaddingPx = (int)TypedValue.applyDimension(
++                TypedValue.COMPLEX_UNIT_DIP, 12f, resMetrics.getDisplayMetrics());
++        mChineseExpandButton.setTextColor(mChineseSecondaryColor);
++        mChineseExpandButton.setOnClickListener(this);
++
+         for (int pos = 0; pos < SuggestedWords.MAX_SUGGESTIONS; pos++) {
+             final TextView word = new TextView(context, null, R.attr.suggestionWordStyle);
+             word.setContentDescription(getResources().getString(R.string.spoken_empty_suggestion));
+@@ -187,9 +238,224 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+     public void setListener(final Listener listener, final View inputView) {
+         mListener = listener;
+         mMainKeyboardView = (MainKeyboardView)inputView.findViewById(R.id.keyboard_view);
++        mChineseGridScroll = (ScrollView)inputView.findViewById(R.id.chinese_candidates_grid_scroll);
++        mChineseGridContainer = (LinearLayout)inputView.findViewById(R.id.chinese_candidates_grid);
++    }
++
++    public void setChineseCandidateListener(@Nullable final ChineseCandidateListener listener) {
++        mChineseListener = listener;
++    }
++
++    public void setChineseCandidates(@Nonnull final List<String> candidates,
++            final boolean isPrediction, @Nullable final String rawFallback) {
++        dismissMoreSuggestionsPanel();
++        mSuggestionsStrip.setVisibility(INVISIBLE);
++        mImportantNoticeStrip.setVisibility(INVISIBLE);
++        mVoiceKey.setVisibility(INVISIBLE);
++        mChineseCandidatesBar.setVisibility(VISIBLE);
++        setVisibility(VISIBLE);
++
++        mChineseCandidates = new ArrayList<>(candidates);
++        mChineseIsPrediction = isPrediction;
++        mChineseRawFallback = rawFallback;
++
++        mChineseCandidatesContainer.removeAllViews();
++        final LayoutInflater inflater = LayoutInflater.from(getContext());
++        final int count = mChineseCandidates.size();
++        final boolean hasRaw = !TextUtils.isEmpty(rawFallback);
++        final int totalItems = count + (hasRaw ? 1 : 0);
++
++        for (int i = 0; i < count; i++) {
++            if (i > 0) {
++                mChineseCandidatesContainer.addView(
++                        inflater.inflate(R.layout.suggestion_divider, mChineseCandidatesContainer, false));
++            }
++            mChineseCandidatesContainer.addView(
++                    createChineseCandidateView(mChineseCandidates.get(i), i, false,
++                            !isPrediction && i == 0));
++        }
++        if (hasRaw) {
++            if (count > 0) {
++                mChineseCandidatesContainer.addView(
++                        inflater.inflate(R.layout.suggestion_divider, mChineseCandidatesContainer, false));
++            }
++            mChineseCandidatesContainer.addView(
++                    createChineseCandidateView(rawFallback, count, true, count == 0));
++        }
++
++        mChineseCandidatesScroll.scrollTo(0, 0);
++
++        final boolean canExpand = totalItems > 4;
++        mChineseExpandButton.setVisibility(canExpand ? VISIBLE : GONE);
++        if (isChineseGridExpanded()) {
++            if (canExpand) {
++                populateChineseGrid();
++            } else {
++                collapseChineseGrid();
++            }
++        } else {
++            updateExpandButtonGlyph(false);
++        }
++    }
++
++    public void clearChineseCandidates() {
++        mChineseCandidates = Collections.emptyList();
++        mChineseRawFallback = null;
++        mChineseIsPrediction = false;
++        mChineseCandidatesContainer.removeAllViews();
++        mChineseCandidatesBar.setVisibility(GONE);
++        mChineseExpandButton.setVisibility(GONE);
++        collapseChineseGrid();
++        mStripVisibilityGroup.showSuggestionsStrip();
++    }
++
++    public boolean isShowingChineseCandidates() {
++        return mChineseCandidatesBar.getVisibility() == VISIBLE;
++    }
++
++    public boolean isChineseGridExpanded() {
++        return mChineseGridScroll != null && mChineseGridScroll.getVisibility() == VISIBLE;
++    }
++
++    public void collapseChineseGrid() {
++        if (mChineseGridScroll != null && mChineseGridScroll.getVisibility() != GONE) {
++            mChineseGridScroll.setVisibility(GONE);
++        }
++        updateExpandButtonGlyph(false);
++    }
++
++    private void toggleChineseGrid() {
++        if (mChineseGridScroll == null || mChineseGridContainer == null) {
++            return;
++        }
++        if (isChineseGridExpanded()) {
++            collapseChineseGrid();
++        } else {
++            syncGridBackground();
++            populateChineseGrid();
++            mChineseGridScroll.scrollTo(0, 0);
++            mChineseGridScroll.setVisibility(VISIBLE);
++            updateExpandButtonGlyph(true);
++        }
++    }
++
++    private void syncGridBackground() {
++        if (mChineseGridScroll == null) return;
++        final Drawable bg = (mMainKeyboardView != null && mMainKeyboardView.getBackground() != null)
++                ? mMainKeyboardView.getBackground() : getBackground();
++        if (bg != null && bg.getConstantState() != null) {
++            mChineseGridScroll.setBackground(bg.getConstantState().newDrawable(getResources()));
++        }
++    }
++
++    private void updateExpandButtonGlyph(final boolean expanded) {
++        mChineseExpandButton.setText(expanded ? "\u25B4" : "\u25BE");
++        mChineseExpandButton.setContentDescription(getResources().getString(
++                expanded ? R.string.spoken_description_collapse_candidates
++                        : R.string.spoken_description_expand_candidates));
++    }
++
++    private TextView createChineseCandidateView(@Nonnull final String text, final int index,
++            final boolean isRawFallback, final boolean isPrimary) {
++        final TextView tv = new TextView(getContext(), null, R.attr.suggestionWordStyle);
++        tv.setText(text);
++        tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, mChineseTextSizePx);
++        tv.setTextColor(isPrimary ? mChinesePrimaryColor : mChineseSecondaryColor);
++        tv.setTypeface(isPrimary ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
++        tv.setGravity(Gravity.CENTER);
++        tv.setSingleLine(true);
++        tv.setMinWidth(mChineseMinWidthPx);
++        tv.setPadding(mChineseHorizPaddingPx, 0, mChineseHorizPaddingPx, 0);
++        tv.setLayoutParams(new LinearLayout.LayoutParams(
++                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
++        tv.setOnClickListener(v -> {
++            AudioAndHapticFeedbackManager.getInstance().performHapticAndAudioFeedback(
++                    Constants.CODE_UNSPECIFIED, this);
++            if (mChineseListener != null) {
++                mChineseListener.onChineseCandidatePicked(index, text, isRawFallback);
++            }
++        });
++        return tv;
++    }
++
++    private void populateChineseGrid() {
++        if (mChineseGridContainer == null) return;
++        mChineseGridContainer.removeAllViews();
++
++        final float density = getResources().getDisplayMetrics().density;
++        final int rowHeightPx = (int)(48f * density);
++        final int cellPadPx = (int)(8f * density);
++        final int cols = (getWidth() >= (int)(540f * density)) ? 6 : 5;
++
++        final List<String> allTexts = new ArrayList<>(mChineseCandidates);
++        final boolean hasRaw = !TextUtils.isEmpty(mChineseRawFallback);
++        if (hasRaw) {
++            allTexts.add(mChineseRawFallback);
++        }
++
++        LinearLayout currentRow = null;
++        int usedCols = 0;
++        for (int i = 0; i < allTexts.size(); i++) {
++            final String word = allTexts.get(i);
++            final boolean isRaw = hasRaw && (i == allTexts.size() - 1);
++            final int span;
++            if (word.length() <= 2) {
++                span = 1;
++            } else if (word.length() <= 5) {
++                span = 2;
++            } else {
++                span = Math.min(cols, 3);
++            }
++
++            if (currentRow == null || usedCols + span > cols) {
++                currentRow = new LinearLayout(getContext());
++                currentRow.setOrientation(LinearLayout.HORIZONTAL);
++                currentRow.setLayoutParams(new LinearLayout.LayoutParams(
++                        ViewGroup.LayoutParams.MATCH_PARENT, rowHeightPx));
++                mChineseGridContainer.addView(currentRow);
++                usedCols = 0;
++            }
++
++            final int candIdx = i;
++            final boolean isPrimary = !mChineseIsPrediction && i == 0 && !isRaw;
++            final TextView cell = new TextView(getContext(), null, R.attr.suggestionWordStyle);
++            cell.setText(word);
++            cell.setTextSize(TypedValue.COMPLEX_UNIT_PX, mChineseTextSizePx);
++            cell.setTextColor(isPrimary ? mChinesePrimaryColor : mChineseSecondaryColor);
++            cell.setTypeface(isPrimary ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
++            cell.setGravity(Gravity.CENTER);
++            cell.setSingleLine(true);
++            cell.setEllipsize(TextUtils.TruncateAt.END);
++            cell.setPadding(cellPadPx, 0, cellPadPx, 0);
++            final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
++                    0, ViewGroup.LayoutParams.MATCH_PARENT, span);
++            cell.setLayoutParams(lp);
++            cell.setOnClickListener(v -> {
++                AudioAndHapticFeedbackManager.getInstance().performHapticAndAudioFeedback(
++                        Constants.CODE_UNSPECIFIED, this);
++                collapseChineseGrid();
++                if (mChineseListener != null) {
++                    mChineseListener.onChineseCandidatePicked(candIdx, word, isRaw);
++                }
++            });
++            currentRow.addView(cell);
++            usedCols += span;
++        }
++        // Pad last row with empty weight so cells keep uniform column widths
++        if (currentRow != null && usedCols < cols) {
++            final View spacer = new View(getContext());
++            spacer.setLayoutParams(new LinearLayout.LayoutParams(
++                    0, ViewGroup.LayoutParams.MATCH_PARENT, cols - usedCols));
++            currentRow.addView(spacer);
++        }
+     }
+ 
+     public void updateVisibility(final boolean shouldBeVisible, final boolean isFullscreenMode) {
++        if (isShowingChineseCandidates()) {
++            setVisibility(VISIBLE);
++            mVoiceKey.setVisibility(INVISIBLE);
++            return;
++        }
+         final int visibility = shouldBeVisible ? VISIBLE : (isFullscreenMode ? GONE : INVISIBLE);
+         setVisibility(visibility);
+         final SettingsValues currentSettingsValues = Settings.getInstance().getCurrent();
+@@ -197,6 +463,9 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+     }
+ 
+     public void setSuggestions(final SuggestedWords suggestedWords, final boolean isRtlLanguage) {
++        if (isShowingChineseCandidates()) {
++            return;
++        }
+         clear();
+         mStripVisibilityGroup.setLayoutDirection(isRtlLanguage);
+         mSuggestedWords = suggestedWords;
+@@ -356,7 +625,7 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+ 
+     @Override
+     public boolean onInterceptTouchEvent(final MotionEvent me) {
+-        if (mStripVisibilityGroup.isShowingImportantNoticeStrip()) {
++        if (isShowingChineseCandidates() || mStripVisibilityGroup.isShowingImportantNoticeStrip()) {
+             return false;
+         }
+         // Detecting sliding up finger to show {@link MoreSuggestionsView}.
+@@ -449,6 +718,10 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+     public void onClick(final View view) {
+         AudioAndHapticFeedbackManager.getInstance().performHapticAndAudioFeedback(
+                 Constants.CODE_UNSPECIFIED, this);
++        if (view == mChineseExpandButton) {
++            toggleChineseGrid();
++            return;
++        }
+         if (view == mImportantNoticeStrip) {
+             mListener.showImportantNoticeContents();
+             return;
+@@ -478,6 +751,7 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+     protected void onDetachedFromWindow() {
+         super.onDetachedFromWindow();
+         dismissMoreSuggestionsPanel();
++        collapseChineseGrid();
+     }
+ 
+     @Override

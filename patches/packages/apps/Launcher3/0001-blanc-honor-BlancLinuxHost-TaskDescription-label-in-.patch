@@ -1,0 +1,200 @@
+From 4461ebd83801893d21faeba95080e9ce111dfd15 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 00:12:02 +0800
+Subject: [PATCH 1/3] blanc: honor BlancLinuxHost TaskDescription label in
+ Recents and Taskbar
+
+Change-Id: I4e7908a89d9790ffcc5e1b9d032f864065668ae7
+---
+ .../com/android/quickstep/TaskIconCache.kt    | 76 ++++++++++++++-----
+ .../src/com/android/quickstep/TaskUtils.java  |  8 ++
+ .../android/quickstep/util/IconLabelUtil.kt   |  9 +++
+ 3 files changed, 75 insertions(+), 18 deletions(-)
+
+diff --git a/quickstep/src/com/android/quickstep/TaskIconCache.kt b/quickstep/src/com/android/quickstep/TaskIconCache.kt
+index 10346ef..ad7429b 100644
+--- a/quickstep/src/com/android/quickstep/TaskIconCache.kt
++++ b/quickstep/src/com/android/quickstep/TaskIconCache.kt
+@@ -17,6 +17,7 @@ package com.android.quickstep
+ 
+ import android.app.ActivityManager
+ import android.content.Context
++import android.content.pm.ActivityInfo
+ import android.graphics.Bitmap
+ import android.graphics.drawable.Drawable
+ import android.os.UserHandle
+@@ -97,16 +98,24 @@ class TaskIconCache(
+     // TODO(b/387496731): Add ensureActive() calls if they show performance benefit
+     override suspend fun getIcon(task: Task): TaskCacheEntry {
+         task.icon?.let { icon ->
+-            // Nothing to load, the icon is already loaded
+-            return TaskCacheEntry(icon, task.titleDescription ?: "", task.title ?: "")
++            if (isCachedTitleStillValid(task, task.title)) {
++                // Nothing to load, the icon is already loaded
++                return TaskCacheEntry(icon, task.titleDescription ?: "", task.title ?: "")
++            }
+         }
+ 
+         // Return from cache if present
+         bitmapInfoCache?.getAndInvalidateIfModified(task.key)?.let {
+-            return it.toTaskCacheEntry(context)
++            if (isCachedTitleStillValid(task, it.title)) {
++                return it.toTaskCacheEntry(context)
++            }
++            bitmapInfoCache?.remove(task.key)
+         }
+         iconCache?.getAndInvalidateIfModified(task.key)?.let {
+-            return it
++            if (isCachedTitleStillValid(task, it.title)) {
++                return it
++            }
++            iconCache?.remove(task.key)
+         }
+ 
+         return withContext(dispatcherProvider.ioBackground) {
+@@ -139,9 +148,11 @@ class TaskIconCache(
+     fun getIconInBackground(task: Task, callback: GetTaskIconCallback): CancellableTask<*>? {
+         Preconditions.assertUIThread()
+         task.icon?.let {
+-            // Nothing to load, the icon is already loaded
+-            callback.onTaskIconReceived(it, task.titleDescription ?: "", task.title ?: "")
+-            return null
++            if (isCachedTitleStillValid(task, task.title)) {
++                // Nothing to load, the icon is already loaded
++                callback.onTaskIconReceived(it, task.titleDescription ?: "", task.title ?: "")
++                return null
++            }
+         }
+ 
+         if (enableTaskbarRecentsThemedIcons()) {
+@@ -153,12 +164,15 @@ class TaskIconCache(
+         }
+ 
+         iconCache?.getAndInvalidateIfModified(task.key)?.let {
+-            task.icon = it.icon
+-            task.titleDescription = it.contentDescription
+-            task.title = it.title
++            if (isCachedTitleStillValid(task, it.title)) {
++                task.icon = it.icon
++                task.titleDescription = it.contentDescription
++                task.title = it.title
+ 
+-            callback.onTaskIconReceived(it.icon, it.contentDescription, it.title)
+-            return null
++                callback.onTaskIconReceived(it.icon, it.contentDescription, it.title)
++                return null
++            }
++            iconCache?.remove(task.key)
+         }
+         val request =
+             CancellableTask(
+@@ -194,10 +208,13 @@ class TaskIconCache(
+         Preconditions.assertUIThread()
+ 
+         bitmapInfoCache?.getAndInvalidateIfModified(task.key)?.let {
+-            task.titleDescription = it.contentDescription
+-            task.title = it.title
+-            callback.onBitmapInfoReceived(it.bitmapInfo, it.contentDescription, it.title)
+-            return null
++            if (isCachedTitleStillValid(task, it.title)) {
++                task.titleDescription = it.contentDescription
++                task.title = it.title
++                callback.onBitmapInfoReceived(it.bitmapInfo, it.contentDescription, it.title)
++                return null
++            }
++            bitmapInfoCache?.remove(task.key)
+         }
+ 
+         val request =
+@@ -268,7 +285,7 @@ class TaskIconCache(
+                         task.key.userId,
+                         task.taskDescription,
+                     ),
+-                    Utilities.trim(activityInfo.loadLabel(context.packageManager)),
++                    resolveTaskTitle(task, activityInfo),
+                 )
+             else ->
+                 TaskCacheEntry(
+@@ -302,7 +319,7 @@ class TaskIconCache(
+                         task.key.userId,
+                         task.taskDescription,
+                     ),
+-                    Utilities.trim(activityInfo.loadLabel(context.packageManager)),
++                    resolveTaskTitle(task, activityInfo),
+                 )
+             else ->
+                 TaskBitmapInfoCacheEntry(
+@@ -317,6 +334,25 @@ class TaskIconCache(
+         }.also { bitmapInfoCache?.put(task.key, it) }
+     }
+ 
++    private fun isCustomTaskLabelHost(task: Task): Boolean =
++        LINUX_HOST_PACKAGE == task.key.packageName
++
++    private fun isCachedTitleStillValid(task: Task, cachedTitle: String?): Boolean {
++        if (!isCustomTaskLabelHost(task)) return true
++        val descLabel = task.taskDescription?.label?.let { Utilities.trim(it) }
++        return descLabel.isNullOrEmpty() || descLabel == cachedTitle
++    }
++
++    private fun resolveTaskTitle(task: Task, activityInfo: ActivityInfo): String {
++        if (isCustomTaskLabelHost(task)) {
++            val descLabel = task.taskDescription?.label?.let { Utilities.trim(it) }
++            if (!descLabel.isNullOrEmpty()) {
++                return descLabel
++            }
++        }
++        return Utilities.trim(activityInfo.loadLabel(context.packageManager))
++    }
++
+     private fun getIcon(desc: ActivityManager.TaskDescription, userId: Int): Bitmap? =
+         desc.inMemoryIcon
+             ?: ActivityManager.TaskDescription.loadTaskDescriptionIcon(desc.iconFilename, userId)
+@@ -438,4 +474,8 @@ class TaskIconCache(
+     private fun dispatchIconUpdate(taskId: Int) {
+         taskVisualsChangeListener?.onTaskIconChanged(taskId)
+     }
++
++    companion object {
++        private const val LINUX_HOST_PACKAGE = "org.blanc.linuxhost"
++    }
+ }
+diff --git a/quickstep/src/com/android/quickstep/TaskUtils.java b/quickstep/src/com/android/quickstep/TaskUtils.java
+index 49f7daf..960fc78 100644
+--- a/quickstep/src/com/android/quickstep/TaskUtils.java
++++ b/quickstep/src/com/android/quickstep/TaskUtils.java
+@@ -52,6 +52,14 @@ public final class TaskUtils {
+      * TODO: remove this once we switch to getting the icon and label from IconCache.
+      */
+     public static CharSequence getTitle(Context context, Task task) {
++        if (task != null && task.taskDescription != null
++                && "org.blanc.linuxhost".equals(task.key.getPackageName())) {
++            CharSequence customLabel = task.taskDescription.getLabel();
++            if (customLabel != null && customLabel.length() > 0) {
++                UserHandle user = UserHandle.of(task.key.userId);
++                return context.getPackageManager().getUserBadgedLabel(customLabel, user);
++            }
++        }
+         return TraceHelper.allowIpcs("TaskUtils.getTitle", () ->
+                 getTitle(context, task.key.userId, task.getTopComponent().getPackageName()));
+     }
+diff --git a/quickstep/src/com/android/quickstep/util/IconLabelUtil.kt b/quickstep/src/com/android/quickstep/util/IconLabelUtil.kt
+index a876bca..829baa7 100644
+--- a/quickstep/src/com/android/quickstep/util/IconLabelUtil.kt
++++ b/quickstep/src/com/android/quickstep/util/IconLabelUtil.kt
+@@ -33,6 +33,15 @@ object IconLabelUtil {
+     ): String {
+         val packageManager = context.packageManager
+         var taskLabel = taskDescription?.let { Utilities.trim(it.label) }
++        if ("org.blanc.linuxhost" == info.packageName && !taskLabel.isNullOrEmpty()) {
++            return if (userId != UserHandle.myUserId()) {
++                packageManager
++                    .getUserBadgedLabel(taskLabel, UserHandle.of(userId))
++                    .toString()
++            } else {
++                taskLabel
++            }
++        }
+         if (taskLabel.isNullOrEmpty()) {
+             taskLabel = Utilities.trim(info.loadLabel(packageManager))
+         }

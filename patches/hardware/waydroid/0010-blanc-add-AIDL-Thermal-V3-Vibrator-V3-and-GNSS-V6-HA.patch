@@ -1,0 +1,3369 @@
+From c25a6db0e6bdeb8a03e963d8c5cb81edbac72011 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 20:21:28 +0800
+Subject: [PATCH 10/20] blanc: add AIDL Thermal V3, Vibrator V3, and GNSS V6
+ HALs
+
+---
+ gnss/Android.bp             |   23 +
+ gnss/BlancGnss.cpp          | 1123 +++++++++++++++++++++++++++++++++++
+ gnss/BlancGnss.h            |  175 ++++++
+ gnss/gnss-blanc.rc          |    5 +
+ gnss/gnss-blanc.xml         |    7 +
+ gnss/service.cpp            |   32 +
+ thermal/Android.bp          |   22 +
+ thermal/BlancThermal.cpp    |  980 ++++++++++++++++++++++++++++++
+ thermal/BlancThermal.h      |  130 ++++
+ thermal/service.cpp         |   35 ++
+ thermal/thermal-blanc.rc    |    5 +
+ thermal/thermal-blanc.xml   |    7 +
+ vibrator/Android.bp         |   23 +
+ vibrator/BlancVibrator.cpp  |  489 +++++++++++++++
+ vibrator/BlancVibrator.h    |  114 ++++
+ vibrator/service.cpp        |   34 ++
+ vibrator/vibrator-blanc.rc  |    5 +
+ vibrator/vibrator-blanc.xml |    7 +
+ 18 files changed, 3216 insertions(+)
+ create mode 100644 gnss/Android.bp
+ create mode 100644 gnss/BlancGnss.cpp
+ create mode 100644 gnss/BlancGnss.h
+ create mode 100644 gnss/gnss-blanc.rc
+ create mode 100644 gnss/gnss-blanc.xml
+ create mode 100644 gnss/service.cpp
+ create mode 100644 thermal/Android.bp
+ create mode 100644 thermal/BlancThermal.cpp
+ create mode 100644 thermal/BlancThermal.h
+ create mode 100644 thermal/service.cpp
+ create mode 100644 thermal/thermal-blanc.rc
+ create mode 100644 thermal/thermal-blanc.xml
+ create mode 100644 vibrator/Android.bp
+ create mode 100644 vibrator/BlancVibrator.cpp
+ create mode 100644 vibrator/BlancVibrator.h
+ create mode 100644 vibrator/service.cpp
+ create mode 100644 vibrator/vibrator-blanc.rc
+ create mode 100644 vibrator/vibrator-blanc.xml
+
+diff --git a/gnss/Android.bp b/gnss/Android.bp
+new file mode 100644
+index 0000000..c0a6bad
+--- /dev/null
++++ b/gnss/Android.bp
+@@ -0,0 +1,23 @@
++cc_binary {
++    name: "android.hardware.gnss-service.blanc",
++    relative_install_path: "hw",
++    init_rc: ["gnss-blanc.rc"],
++    vintf_fragments: ["gnss-blanc.xml"],
++    vendor: true,
++    cflags: [
++        "-Wall",
++        "-Wextra",
++        "-Werror",
++    ],
++    srcs: [
++        "BlancGnss.cpp",
++        "service.cpp",
++    ],
++    shared_libs: [
++        "android.hardware.gnss-V6-ndk",
++        "libbase",
++        "libbinder_ndk",
++        "liblog",
++        "libutils",
++    ],
++}
+diff --git a/gnss/BlancGnss.cpp b/gnss/BlancGnss.cpp
+new file mode 100644
+index 0000000..ae4b0ed
+--- /dev/null
++++ b/gnss/BlancGnss.cpp
+@@ -0,0 +1,1123 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "android.hardware.gnss-service.blanc"
++
++#include "BlancGnss.h"
++
++#include <android-base/logging.h>
++#include <android-base/stringprintf.h>
++#include <utils/SystemClock.h>
++
++#include <algorithm>
++#include <cctype>
++#include <cerrno>
++#include <chrono>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <poll.h>
++#include <set>
++#include <sstream>
++#include <sys/eventfd.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++namespace aidl::android::hardware::gnss::blanc {
++
++using ::ndk::ScopedAStatus;
++
++namespace {
++
++constexpr const char* kHalSocketPath = "/run/robot-bridge/hal.sock";
++
++int64_t currentRealtimeMs() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++                   std::chrono::system_clock::now().time_since_epoch())
++            .count();
++}
++
++int64_t currentBoottimeNs() {
++    struct timespec ts {};
++    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
++        return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
++    }
++    return ::android::elapsedRealtimeNano();
++}
++
++/* Minimal flat NDJSON extractors matching robot-linux-bridge hal.sock payloads */
++bool findJsonValuePos(const std::string& json, const char* key, size_t* valPos) {
++    const std::string needle = std::string("\"") + key + "\"";
++    size_t pos = 0;
++    while (true) {
++        pos = json.find(needle, pos);
++        if (pos == std::string::npos) return false;
++        size_t p = pos + needle.size();
++        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
++        if (p < json.size() && json[p] == ':') {
++            ++p;
++            while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
++            if (p < json.size()) {
++                *valPos = p;
++                return true;
++            }
++        }
++        pos = p;
++    }
++}
++
++bool jsonGetBool(const std::string& json, const char* key, bool* out) {
++    size_t p = 0;
++    if (!findJsonValuePos(json, key, &p)) return false;
++    if (json.compare(p, 4, "true") == 0) {
++        *out = true;
++        return true;
++    }
++    if (json.compare(p, 5, "false") == 0) {
++        *out = false;
++        return true;
++    }
++    return false;
++}
++
++bool jsonGetDouble(const std::string& json, const char* key, double* out) {
++    size_t p = 0;
++    if (!findJsonValuePos(json, key, &p)) return false;
++    char* end = nullptr;
++    double v = std::strtod(json.c_str() + p, &end);
++    if (end == json.c_str() + p || !std::isfinite(v)) return false;
++    *out = v;
++    return true;
++}
++
++bool jsonGetInt64(const std::string& json, const char* key, int64_t* out) {
++    size_t p = 0;
++    if (!findJsonValuePos(json, key, &p)) return false;
++    char* end = nullptr;
++    long long v = std::strtoll(json.c_str() + p, &end, 10);
++    if (end == json.c_str() + p) return false;
++    *out = static_cast<int64_t>(v);
++    return true;
++}
++
++bool jsonGetString(const std::string& json, const char* key, std::string* out) {
++    size_t p = 0;
++    if (!findJsonValuePos(json, key, &p)) return false;
++    if (json[p] != '"') return false;
++    ++p;
++    std::string res;
++    while (p < json.size()) {
++        char c = json[p++];
++        if (c == '"') {
++            *out = std::move(res);
++            return true;
++        }
++        if (c == '\\' && p < json.size()) {
++            char esc = json[p++];
++            switch (esc) {
++                case '"': res.push_back('"'); break;
++                case '\\': res.push_back('\\'); break;
++                case '/': res.push_back('/'); break;
++                case 'n': res.push_back('\n'); break;
++                case 'r': res.push_back('\r'); break;
++                case 't': res.push_back('\t'); break;
++                default: res.push_back(esc); break;
++            }
++        } else {
++            res.push_back(c);
++        }
++    }
++    return false;
++}
++
++int connectHalSocket(int timeoutMs) {
++    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) return -1;
++
++    if (timeoutMs > 0) {
++        struct timeval tv {};
++        tv.tv_sec = timeoutMs / 1000;
++        tv.tv_usec = (timeoutMs % 1000) * 1000;
++        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    }
++
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    std::strncpy(addr.sun_path, kHalSocketPath, sizeof(addr.sun_path) - 1);
++    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++        ::close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++bool sendAll(int fd, const std::string& data) {
++    size_t off = 0;
++    while (off < data.size()) {
++        ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (n == 0) return false;
++        off += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++GnssConstellationType nmeaTalkerToConstellation(const std::string& talker, int svid) {
++    if (talker == "GP") {
++        if (svid >= 33 && svid <= 64) return GnssConstellationType::SBAS;
++        if (svid >= 65 && svid <= 96) return GnssConstellationType::GLONASS;
++        return GnssConstellationType::GPS;
++    }
++    if (talker == "GL") return GnssConstellationType::GLONASS;
++    if (talker == "GA") return GnssConstellationType::GALILEO;
++    if (talker == "GB" || talker == "BD") return GnssConstellationType::BEIDOU;
++    if (talker == "GQ") return GnssConstellationType::QZSS;
++    if (talker == "GI") return GnssConstellationType::IRNSS;
++    return GnssConstellationType::GPS;
++}
++
++std::vector<std::string> splitCsv(const std::string& s) {
++    std::vector<std::string> out;
++    size_t start = 0;
++    while (true) {
++        size_t comma = s.find(',', start);
++        if (comma == std::string::npos) {
++            out.push_back(s.substr(start));
++            break;
++        }
++        out.push_back(s.substr(start, comma - start));
++        start = comma + 1;
++    }
++    return out;
++}
++
++/* Lightweight non-null extension stubs for optional GNSS sub-interfaces */
++class StubGnssMeasurement final : public BnGnssMeasurementInterface {
++  public:
++    ScopedAStatus setCallback(const std::shared_ptr<IGnssMeasurementCallback>&, bool,
++                              bool) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus close() override { return ScopedAStatus::ok(); }
++    ScopedAStatus setCallbackWithOptions(const std::shared_ptr<IGnssMeasurementCallback>&,
++                                         const Options&) override {
++        return ScopedAStatus::ok();
++    }
++};
++
++class StubAGnss final : public BnAGnss {
++  public:
++    ScopedAStatus setCallback(const std::shared_ptr<IAGnssCallback>&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus dataConnClosed() override { return ScopedAStatus::ok(); }
++    ScopedAStatus dataConnFailed() override { return ScopedAStatus::ok(); }
++    ScopedAStatus setServer(IAGnssCallback::AGnssType, const std::string&, int32_t) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus dataConnOpen(int64_t, const std::string&, ApnIpType) override {
++        return ScopedAStatus::ok();
++    }
++};
++
++class StubAGnssRil final : public BnAGnssRil {
++  public:
++    ScopedAStatus setCallback(const std::shared_ptr<IAGnssRilCallback>&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus setRefLocation(const AGnssRefLocation&) override { return ScopedAStatus::ok(); }
++    ScopedAStatus setSetId(SetIdType, const std::string&) override { return ScopedAStatus::ok(); }
++    ScopedAStatus updateNetworkState(const NetworkAttributes&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus injectNiSuplMessageData(const std::vector<uint8_t>&, int32_t) override {
++        return ScopedAStatus::ok();
++    }
++};
++
++class StubGnssVisibilityControl final : public visibility_control::BnGnssVisibilityControl {
++  public:
++    ScopedAStatus enableNfwLocationAccess(const std::vector<std::string>&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus setCallback(
++            const std::shared_ptr<visibility_control::IGnssVisibilityControlCallback>&) override {
++        return ScopedAStatus::ok();
++    }
++};
++
++class StubGnssAntennaInfo final : public BnGnssAntennaInfo {
++  public:
++    ScopedAStatus setCallback(const std::shared_ptr<IGnssAntennaInfoCallback>&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus close() override { return ScopedAStatus::ok(); }
++};
++
++class StubGnssAssistance final : public gnss_assistance::BnGnssAssistanceInterface {
++  public:
++    ScopedAStatus injectGnssAssistance(const gnss_assistance::GnssAssistance&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus setCallback(
++            const std::shared_ptr<gnss_assistance::IGnssAssistanceCallback>&) override {
++        return ScopedAStatus::ok();
++    }
++};
++
++class StubGnssPsds final : public BnGnssPsds {
++  public:
++    ScopedAStatus injectPsdsData(PsdsType, const std::vector<uint8_t>&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus setCallback(const std::shared_ptr<IGnssPsdsCallback>&) override {
++        return ScopedAStatus::ok();
++    }
++};
++
++class StubGnssBatching final : public BnGnssBatching {
++  public:
++    ScopedAStatus init(const std::shared_ptr<IGnssBatchingCallback>&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus getBatchSize(int32_t* _aidl_return) override {
++        if (_aidl_return) *_aidl_return = 0;
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus start(const Options&) override { return ScopedAStatus::ok(); }
++    ScopedAStatus flush() override { return ScopedAStatus::ok(); }
++    ScopedAStatus stop() override { return ScopedAStatus::ok(); }
++    ScopedAStatus cleanup() override { return ScopedAStatus::ok(); }
++};
++
++class StubGnssGeofence final : public BnGnssGeofence {
++  public:
++    ScopedAStatus setCallback(const std::shared_ptr<IGnssGeofenceCallback>&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus addGeofence(int32_t, double, double, double, int32_t, int32_t, int32_t,
++                              int32_t) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus pauseGeofence(int32_t) override { return ScopedAStatus::ok(); }
++    ScopedAStatus resumeGeofence(int32_t, int32_t) override { return ScopedAStatus::ok(); }
++    ScopedAStatus removeGeofence(int32_t) override { return ScopedAStatus::ok(); }
++};
++
++class StubGnssNavigationMessage final : public BnGnssNavigationMessageInterface {
++  public:
++    ScopedAStatus setCallback(const std::shared_ptr<IGnssNavigationMessageCallback>&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus close() override { return ScopedAStatus::ok(); }
++};
++
++class StubMeasurementCorrections final
++    : public measurement_corrections::BnMeasurementCorrectionsInterface {
++  public:
++    ScopedAStatus setCorrections(
++            const measurement_corrections::MeasurementCorrections&) override {
++        return ScopedAStatus::ok();
++    }
++    ScopedAStatus setCallback(
++            const std::shared_ptr<measurement_corrections::IMeasurementCorrectionsCallback>&)
++            override {
++        return ScopedAStatus::ok();
++    }
++};
++
++}  // namespace
++
++/* =========================================================================
++ * BlancGnssConfiguration
++ * ========================================================================= */
++ScopedAStatus BlancGnssConfiguration::setSuplVersion(int32_t) {
++    return ScopedAStatus::ok();
++}
++ScopedAStatus BlancGnssConfiguration::setSuplMode(int32_t) {
++    return ScopedAStatus::ok();
++}
++ScopedAStatus BlancGnssConfiguration::setLppProfile(int32_t) {
++    return ScopedAStatus::ok();
++}
++ScopedAStatus BlancGnssConfiguration::setGlonassPositioningProtocol(int32_t) {
++    return ScopedAStatus::ok();
++}
++ScopedAStatus BlancGnssConfiguration::setEmergencySuplPdn(bool) {
++    return ScopedAStatus::ok();
++}
++ScopedAStatus BlancGnssConfiguration::setEsExtensionSec(int32_t) {
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnssConfiguration::setBlocklist(
++        const std::vector<BlocklistedSource>& in_blocklist) {
++    std::lock_guard<std::mutex> lock(mMutex);
++    mBlocklist = in_blocklist;
++    return ScopedAStatus::ok();
++}
++
++bool BlancGnssConfiguration::isBlocklisted(const IGnssCallback::GnssSvInfo& sv) const {
++    std::lock_guard<std::mutex> lock(mMutex);
++    for (const auto& entry : mBlocklist) {
++        if (entry.constellation == sv.constellation &&
++            (entry.svid == 0 || entry.svid == sv.svid)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* =========================================================================
++ * BlancGnssPowerIndication
++ * ========================================================================= */
++ScopedAStatus BlancGnssPowerIndication::setCallback(
++        const std::shared_ptr<IGnssPowerIndicationCallback>& in_callback) {
++    if (in_callback == nullptr) {
++        return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mCallback = in_callback;
++    }
++    (void)in_callback->setCapabilitiesCb(IGnssPowerIndicationCallback::CAPABILITY_TOTAL);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnssPowerIndication::requestGnssPowerStats() {
++    std::shared_ptr<IGnssPowerIndicationCallback> cb;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        cb = mCallback;
++    }
++    if (!cb) return ScopedAStatus::ok();
++
++    GnssPowerStats stats {};
++    stats.elapsedRealtime.flags =
++            static_cast<int32_t>(ElapsedRealtime::HAS_TIMESTAMP_NS) |
++            static_cast<int32_t>(ElapsedRealtime::HAS_TIME_UNCERTAINTY_NS);
++    stats.elapsedRealtime.timestampNs = currentBoottimeNs();
++    stats.elapsedRealtime.timeUncertaintyNs = 1000000.0;
++    stats.totalEnergyMilliJoule = static_cast<double>(mReportedFixes.load()) * 18.0;
++    (void)cb->gnssPowerStatsCb(stats);
++    return ScopedAStatus::ok();
++}
++
++void BlancGnssPowerIndication::noteLocationReported() {
++    mReportedFixes.fetch_add(1, std::memory_order_relaxed);
++}
++
++/* =========================================================================
++ * BlancGnssDebug
++ * ========================================================================= */
++BlancGnssDebug::BlancGnssDebug(std::weak_ptr<BlancGnss> owner) : mOwner(std::move(owner)) {}
++
++ScopedAStatus BlancGnssDebug::getDebugData(DebugData* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    DebugData data {};
++    data.time.timeEstimateMs = currentRealtimeMs();
++    data.time.timeUncertaintyNs = 50000000.0f;
++    data.time.frequencyUncertaintyNsPerSec = 1000.0f;
++
++    if (auto owner = mOwner.lock()) {
++        if (auto loc = owner->getLastLocation()) {
++            data.position.valid = (loc->gnssLocationFlags & GnssLocation::HAS_LAT_LONG) != 0;
++            data.position.latitudeDegrees = loc->latitudeDegrees;
++            data.position.longitudeDegrees = loc->longitudeDegrees;
++            data.position.altitudeMeters = static_cast<float>(loc->altitudeMeters);
++            data.position.speedMetersPerSec = static_cast<float>(loc->speedMetersPerSec);
++            data.position.bearingDegrees = static_cast<float>(loc->bearingDegrees);
++            data.position.horizontalAccuracyMeters = loc->horizontalAccuracyMeters;
++            data.position.verticalAccuracyMeters = loc->verticalAccuracyMeters;
++            data.position.speedAccuracyMetersPerSecond = loc->speedAccuracyMetersPerSecond;
++            data.position.bearingAccuracyDegrees = loc->bearingAccuracyDegrees;
++            int64_t ageMs = currentRealtimeMs() - loc->timestampMillis;
++            data.position.ageSeconds = ageMs > 0 ? static_cast<float>(ageMs) / 1000.0f : 0.0f;
++        }
++    }
++
++    *_aidl_return = std::move(data);
++    return ScopedAStatus::ok();
++}
++
++/* =========================================================================
++ * BlancGnss
++ * ========================================================================= */
++BlancGnss::BlancGnss() {
++    mWakeEventFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++    mConfig = ndk::SharedRefBase::make<BlancGnssConfiguration>();
++    mPowerIndication = ndk::SharedRefBase::make<BlancGnssPowerIndication>();
++    mMeasurement = ndk::SharedRefBase::make<StubGnssMeasurement>();
++    mAGnss = ndk::SharedRefBase::make<StubAGnss>();
++    mAGnssRil = ndk::SharedRefBase::make<StubAGnssRil>();
++    mVisibilityControl = ndk::SharedRefBase::make<StubGnssVisibilityControl>();
++    mAntennaInfo = ndk::SharedRefBase::make<StubGnssAntennaInfo>();
++    mAssistance = ndk::SharedRefBase::make<StubGnssAssistance>();
++    mPsds = ndk::SharedRefBase::make<StubGnssPsds>();
++    mBatching = ndk::SharedRefBase::make<StubGnssBatching>();
++    mGeofence = ndk::SharedRefBase::make<StubGnssGeofence>();
++    mNavMsg = ndk::SharedRefBase::make<StubGnssNavigationMessage>();
++    mMeasCorr = ndk::SharedRefBase::make<StubMeasurementCorrections>();
++}
++
++BlancGnss::~BlancGnss() {
++    stopWorker();
++    if (mWakeEventFd >= 0) {
++        ::close(mWakeEventFd);
++        mWakeEventFd = -1;
++    }
++}
++
++void BlancGnss::wakeWorker() {
++    if (mWakeEventFd >= 0) {
++        uint64_t one = 1;
++        ssize_t ignored = ::write(mWakeEventFd, &one, sizeof(one));
++        (void)ignored;
++    }
++}
++
++void BlancGnss::drainWakeFd() {
++    if (mWakeEventFd >= 0) {
++        uint64_t val = 0;
++        while (::read(mWakeEventFd, &val, sizeof(val)) > 0) {
++        }
++    }
++}
++
++void BlancGnss::ensureWorkerStarted() {
++    std::lock_guard<std::mutex> lifecycleLock(mWorkerLifecycleMutex);
++    if (!mWorkerRunning.load()) {
++        if (mWorkerThread.joinable()) {
++            mWorkerThread.join();
++        }
++        mWorkerRunning.store(true);
++        mWorkerThread = std::thread(&BlancGnss::workerLoop, this);
++    }
++}
++
++void BlancGnss::stopWorker() {
++    std::lock_guard<std::mutex> lifecycleLock(mWorkerLifecycleMutex);
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        mActive = false;
++    }
++    mWorkerRunning.store(false);
++    wakeWorker();
++    if (mWorkerThread.joinable()) {
++        mWorkerThread.join();
++    }
++}
++
++std::optional<GnssLocation> BlancGnss::getLastLocation() const {
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    return mLastLocation;
++}
++
++void BlancGnss::reportGnssStatus(IGnssCallback::GnssStatusValue status) {
++    std::shared_ptr<IGnssCallback> cb;
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        cb = mCallback;
++    }
++    if (cb) {
++        (void)cb->gnssStatusCb(status);
++    }
++}
++
++ScopedAStatus BlancGnss::setCallback(const std::shared_ptr<IGnssCallback>& in_callback) {
++    if (in_callback == nullptr) {
++        return ScopedAStatus::fromServiceSpecificError(ERROR_INVALID_ARGUMENT);
++    }
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        mCallback = in_callback;
++    }
++
++    const int32_t capabilities = static_cast<int32_t>(IGnssCallback::CAPABILITY_SCHEDULING) |
++                                 static_cast<int32_t>(IGnssCallback::CAPABILITY_SINGLE_SHOT) |
++                                 static_cast<int32_t>(IGnssCallback::CAPABILITY_SATELLITE_BLOCKLIST);
++    (void)in_callback->gnssSetCapabilitiesCb(capabilities);
++
++    IGnssCallback::GnssSystemInfo sysInfo {};
++    sysInfo.yearOfHw = 2025;
++    sysInfo.name = "Motorola Razr Fold (blanc), ModemManager GNSS AIDL V6";
++    (void)in_callback->gnssSetSystemInfoCb(sysInfo);
++
++    std::vector<GnssSignalType> signals = {
++            {GnssConstellationType::GPS, 1.57542e9, GnssSignalType::CODE_TYPE_C},
++            {GnssConstellationType::GLONASS, 1.602e9, GnssSignalType::CODE_TYPE_C},
++            {GnssConstellationType::GALILEO, 1.57542e9, GnssSignalType::CODE_TYPE_C},
++            {GnssConstellationType::BEIDOU, 1.561098e9, GnssSignalType::CODE_TYPE_I},
++    };
++    (void)in_callback->gnssSetSignalTypeCapabilitiesCb(signals);
++
++    ensureWorkerStarted();
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::close() {
++    stop();
++    stopWorker();
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        mCallback = nullptr;
++    }
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::start() {
++    ensureWorkerStarted();
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        mActive = true;
++        mIntervalDirty = true;
++    }
++    wakeWorker();
++    reportGnssStatus(IGnssCallback::GnssStatusValue::ENGINE_ON);
++    reportGnssStatus(IGnssCallback::GnssStatusValue::SESSION_BEGIN);
++    LOG(INFO) << "GNSS session started";
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::stop() {
++    bool wasActive = false;
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        wasActive = mActive;
++        mActive = false;
++        mIntervalDirty = false;
++    }
++    wakeWorker();
++    if (wasActive) {
++        reportGnssStatus(IGnssCallback::GnssStatusValue::SESSION_END);
++        reportGnssStatus(IGnssCallback::GnssStatusValue::ENGINE_OFF);
++        LOG(INFO) << "GNSS session stopped";
++    }
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::setPositionMode(const PositionModeOptions& in_options) {
++    int32_t interval = in_options.minIntervalMs;
++    if (interval <= 0) {
++        interval = (in_options.recurrence == GnssPositionRecurrence::RECURRENCE_SINGLE) ? 0 : 1000;
++    }
++    interval = std::clamp(interval, 0, 60000);
++    bool shouldWake = false;
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        if (mMinIntervalMs != interval || mRecurrence != in_options.recurrence) {
++            mMinIntervalMs = interval;
++            mRecurrence = in_options.recurrence;
++            if (mActive) {
++                mIntervalDirty = true;
++                shouldWake = true;
++            }
++        }
++    }
++    if (shouldWake) wakeWorker();
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::injectTime(int64_t, int64_t, int32_t) {
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::injectLocation(const GnssLocation&) {
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::injectBestLocation(const GnssLocation&) {
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::deleteAidingData(GnssAidingData) {
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    mLastLocation.reset();
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::startSvStatus() {
++    mSvStatusActive.store(true);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::stopSvStatus() {
++    mSvStatusActive.store(false);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::startNmea() {
++    mNmeaActive.store(true);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::stopNmea() {
++    mNmeaActive.store(false);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionPsds(std::shared_ptr<IGnssPsds>* _aidl_return) {
++    *_aidl_return = mPsds;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionGnssConfiguration(
++        std::shared_ptr<IGnssConfiguration>* _aidl_return) {
++    *_aidl_return = mConfig;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionGnssMeasurement(
++        std::shared_ptr<IGnssMeasurementInterface>* _aidl_return) {
++    *_aidl_return = mMeasurement;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionGnssPowerIndication(
++        std::shared_ptr<IGnssPowerIndication>* _aidl_return) {
++    *_aidl_return = mPowerIndication;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionGnssBatching(std::shared_ptr<IGnssBatching>* _aidl_return) {
++    *_aidl_return = mBatching;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionGnssGeofence(std::shared_ptr<IGnssGeofence>* _aidl_return) {
++    *_aidl_return = mGeofence;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionGnssNavigationMessage(
++        std::shared_ptr<IGnssNavigationMessageInterface>* _aidl_return) {
++    *_aidl_return = mNavMsg;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionAGnss(std::shared_ptr<IAGnss>* _aidl_return) {
++    *_aidl_return = mAGnss;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionAGnssRil(std::shared_ptr<IAGnssRil>* _aidl_return) {
++    *_aidl_return = mAGnssRil;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionGnssDebug(std::shared_ptr<IGnssDebug>* _aidl_return) {
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    if (!mDebug) {
++        mDebug = ndk::SharedRefBase::make<BlancGnssDebug>(this->ref<BlancGnss>());
++    }
++    *_aidl_return = mDebug;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionGnssVisibilityControl(
++        std::shared_ptr<visibility_control::IGnssVisibilityControl>* _aidl_return) {
++    *_aidl_return = mVisibilityControl;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionGnssAntennaInfo(
++        std::shared_ptr<IGnssAntennaInfo>* _aidl_return) {
++    *_aidl_return = mAntennaInfo;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionMeasurementCorrections(
++        std::shared_ptr<measurement_corrections::IMeasurementCorrectionsInterface>* _aidl_return) {
++    *_aidl_return = mMeasCorr;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancGnss::getExtensionGnssAssistanceInterface(
++        std::shared_ptr<gnss_assistance::IGnssAssistanceInterface>* _aidl_return) {
++    *_aidl_return = mAssistance;
++    return ScopedAStatus::ok();
++}
++
++void BlancGnss::emitNmeaAndSv(int64_t timestampMs, const std::string& nmeaBlob) {
++    if (nmeaBlob.empty()) return;
++
++    std::shared_ptr<IGnssCallback> cb;
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        cb = mCallback;
++    }
++    if (!cb) return;
++
++    const bool wantNmea = mNmeaActive.load();
++    const bool wantSv = mSvStatusActive.load();
++    if (!wantNmea && !wantSv) return;
++
++    std::set<int> usedSvids;
++    std::vector<IGnssCallback::GnssSvInfo> svList;
++
++    std::istringstream iss(nmeaBlob);
++    std::string rawLine;
++    while (std::getline(iss, rawLine)) {
++        while (!rawLine.empty() && (rawLine.back() == '\r' || rawLine.back() == '\n')) {
++            rawLine.pop_back();
++        }
++        if (rawLine.size() < 6 || rawLine[0] != '$') continue;
++
++        if (wantNmea) {
++            std::string sentence = rawLine + "\r\n";
++            (void)cb->gnssNmeaCb(timestampMs, sentence);
++        }
++
++        if (!wantSv) continue;
++
++        // Strip optional NMEA checksum "*XX" before CSV parsing
++        std::string body = rawLine;
++        size_t star = body.find('*');
++        if (star != std::string::npos) {
++            body.erase(star);
++        }
++        auto fields = splitCsv(body);
++        if (fields.empty() || fields[0].size() < 6) continue;
++
++        const std::string talker = fields[0].substr(1, 2);
++        const std::string sentenceType = fields[0].substr(3, 3);
++
++        if (sentenceType == "GSA" && fields.size() >= 15) {
++            for (size_t i = 3; i < 15; ++i) {
++                if (!fields[i].empty()) {
++                    int prn = std::atoi(fields[i].c_str());
++                    if (prn > 0) usedSvids.insert(prn);
++                }
++            }
++        } else if (sentenceType == "GSV" && fields.size() >= 8) {
++            for (size_t i = 4; i + 3 < fields.size(); i += 4) {
++                if (fields[i].empty()) continue;
++                int svid = std::atoi(fields[i].c_str());
++                if (svid <= 0) continue;
++
++                IGnssCallback::GnssSvInfo info {};
++                info.constellation = nmeaTalkerToConstellation(talker, svid);
++                // Normalize GLONASS NMEA PRN 65..96 to AIDL OSN 1..32
++                if (info.constellation == GnssConstellationType::GLONASS && svid >= 65 &&
++                    svid <= 96) {
++                    info.svid = svid - 64;
++                } else {
++                    info.svid = svid;
++                }
++                info.elevationDegrees =
++                        fields[i + 1].empty() ? 0.0f : std::strtof(fields[i + 1].c_str(), nullptr);
++                info.azimuthDegrees =
++                        fields[i + 2].empty() ? 0.0f : std::strtof(fields[i + 2].c_str(), nullptr);
++                info.cN0Dbhz =
++                        fields[i + 3].empty() ? 0.0f : std::strtof(fields[i + 3].c_str(), nullptr);
++                info.basebandCN0DbHz = info.cN0Dbhz;
++                info.svFlag = static_cast<int32_t>(IGnssCallback::GnssSvFlags::NONE);
++                if (usedSvids.count(svid) > 0 || usedSvids.count(info.svid) > 0) {
++                    info.svFlag |= static_cast<int32_t>(IGnssCallback::GnssSvFlags::USED_IN_FIX);
++                }
++                if (mConfig && mConfig->isBlocklisted(info)) {
++                    info.svFlag &= ~static_cast<int32_t>(IGnssCallback::GnssSvFlags::USED_IN_FIX);
++                }
++                svList.push_back(info);
++            }
++        }
++    }
++
++    if (wantSv && !svList.empty()) {
++        // Re-apply usedSvids if GSA appeared after GSV in the same NMEA batch
++        if (!usedSvids.empty()) {
++            for (auto& info : svList) {
++                int rawPrn = (info.constellation == GnssConstellationType::GLONASS)
++                                     ? (info.svid + 64)
++                                     : info.svid;
++                if (usedSvids.count(info.svid) > 0 || usedSvids.count(rawPrn) > 0) {
++                    if (!mConfig || !mConfig->isBlocklisted(info)) {
++                        info.svFlag |=
++                                static_cast<int32_t>(IGnssCallback::GnssSvFlags::USED_IN_FIX);
++                    }
++                }
++            }
++        }
++        (void)cb->gnssSvStatusCb(svList);
++    }
++}
++
++void BlancGnss::handleBridgeJsonLine(const std::string& line) {
++    if (line.empty()) return;
++
++    std::string ev;
++    bool isEvent = jsonGetString(line, "event", &ev) && ev == "gnss_location";
++    bool isGetResp = false;
++    if (!isEvent) {
++        int64_t id = 0;
++        bool ok = false;
++        if (jsonGetInt64(line, "id", &id) && jsonGetBool(line, "ok", &ok)) {
++            if (id == 1 && !ok) {
++                LOG(WARNING) << "hal.sock gnss_start returned error: " << line;
++                return;
++            }
++            if (id == 2 && ok) {
++                isGetResp = true;
++            }
++        }
++    }
++    if (!isEvent && !isGetResp) return;
++
++    int64_t timestampMs = 0;
++    if (!jsonGetInt64(line, "timestampMs", &timestampMs) || timestampMs <= 0) {
++        timestampMs = currentRealtimeMs();
++    }
++
++    std::string nmea;
++    if (jsonGetString(line, "nmea", &nmea) && !nmea.empty()) {
++        emitNmeaAndSv(timestampMs, nmea);
++    }
++
++    bool hasFix = false;
++    if (!jsonGetBool(line, "hasFix", &hasFix) || !hasFix) {
++        return;
++    }
++
++    double lat = 0.0;
++    double lon = 0.0;
++    if (!jsonGetDouble(line, "latitude", &lat) || !jsonGetDouble(line, "longitude", &lon)) {
++        return;
++    }
++    if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
++        return;
++    }
++
++    GnssLocation loc {};
++    loc.gnssLocationFlags = GnssLocation::HAS_LAT_LONG;
++    loc.latitudeDegrees = lat;
++    loc.longitudeDegrees = lon;
++
++    bool hasAlt = false;
++    double alt = 0.0;
++    if (jsonGetBool(line, "hasAltitude", &hasAlt) && hasAlt &&
++        jsonGetDouble(line, "altitude", &alt)) {
++        loc.gnssLocationFlags |= GnssLocation::HAS_ALTITUDE;
++        loc.altitudeMeters = alt;
++    }
++
++    bool hasSpeed = false;
++    double speed = 0.0;
++    if (jsonGetBool(line, "hasSpeed", &hasSpeed) && hasSpeed &&
++        jsonGetDouble(line, "speedMps", &speed) && speed >= 0.0) {
++        loc.gnssLocationFlags |= GnssLocation::HAS_SPEED;
++        loc.speedMetersPerSec = speed;
++    }
++
++    bool hasBearing = false;
++    double bearing = 0.0;
++    if (jsonGetBool(line, "hasBearing", &hasBearing) && hasBearing &&
++        jsonGetDouble(line, "bearingDeg", &bearing)) {
++        if (bearing < 0.0) bearing += 360.0;
++        loc.gnssLocationFlags |= GnssLocation::HAS_BEARING;
++        loc.bearingDegrees = std::fmod(bearing, 360.0);
++    }
++
++    bool hasAcc = false;
++    double accM = 0.0;
++    double hdop = 0.0;
++    if (jsonGetBool(line, "hasAccuracy", &hasAcc) && hasAcc &&
++        jsonGetDouble(line, "accuracyM", &accM) && accM > 0.0) {
++        loc.gnssLocationFlags |= GnssLocation::HAS_HORIZONTAL_ACCURACY;
++        loc.horizontalAccuracyMeters = accM;
++    } else if (jsonGetDouble(line, "hdop", &hdop) && hdop > 0.0) {
++        loc.gnssLocationFlags |= GnssLocation::HAS_HORIZONTAL_ACCURACY;
++        loc.horizontalAccuracyMeters = std::clamp(hdop * 5.0, 3.0, 100.0);
++    } else {
++        loc.gnssLocationFlags |= GnssLocation::HAS_HORIZONTAL_ACCURACY;
++        loc.horizontalAccuracyMeters = 15.0;
++    }
++
++    bool hasVAcc = false;
++    double vAccM = 0.0;
++    if (jsonGetBool(line, "hasVerticalAccuracy", &hasVAcc) && hasVAcc &&
++        jsonGetDouble(line, "verticalAccuracyM", &vAccM) && vAccM > 0.0) {
++        loc.gnssLocationFlags |= GnssLocation::HAS_VERTICAL_ACCURACY;
++        loc.verticalAccuracyMeters = vAccM;
++    }
++
++    loc.timestampMillis = timestampMs;
++
++    int64_t elapsedNs = 0;
++    if (!jsonGetInt64(line, "elapsedRealtimeNs", &elapsedNs) || elapsedNs <= 0) {
++        elapsedNs = currentBoottimeNs();
++    }
++    loc.elapsedRealtime.flags =
++            static_cast<int32_t>(ElapsedRealtime::HAS_TIMESTAMP_NS) |
++            static_cast<int32_t>(ElapsedRealtime::HAS_TIME_UNCERTAINTY_NS);
++    loc.elapsedRealtime.timestampNs = elapsedNs;
++    loc.elapsedRealtime.timeUncertaintyNs = 50000000.0;
++
++    std::shared_ptr<IGnssCallback> cb;
++    bool singleShotComplete = false;
++    {
++        std::lock_guard<std::mutex> lock(mStateMutex);
++        if (!mActive) return;
++        mLastLocation = loc;
++        cb = mCallback;
++        if (mRecurrence == GnssPositionRecurrence::RECURRENCE_SINGLE) {
++            mActive = false;
++            singleShotComplete = true;
++        }
++    }
++
++    if (mPowerIndication) {
++        mPowerIndication->noteLocationReported();
++    }
++    if (cb) {
++        ScopedAStatus st = cb->gnssLocationCb(loc);
++        if (!st.isOk()) {
++            LOG(WARNING) << "gnssLocationCb failed: " << st.getDescription();
++        }
++    }
++    if (singleShotComplete) {
++        wakeWorker();
++        reportGnssStatus(IGnssCallback::GnssStatusValue::SESSION_END);
++        reportGnssStatus(IGnssCallback::GnssStatusValue::ENGINE_OFF);
++    }
++}
++
++void BlancGnss::workerLoop() {
++    int sockFd = -1;
++    std::string rxBuf;
++
++    auto disconnectBridge = [&](bool sendStopCmd) {
++        if (sockFd >= 0) {
++            if (sendStopCmd) {
++                (void)sendAll(sockFd, "{\"id\":3,\"cmd\":\"gnss_stop\"}\n");
++            }
++            ::close(sockFd);
++            sockFd = -1;
++        }
++        rxBuf.clear();
++    };
++
++    auto waitBackoffMs = [&](int ms) {
++        if (!mWorkerRunning.load()) return;
++        struct pollfd pfd {
++            .fd = mWakeEventFd, .events = POLLIN, .revents = 0
++        };
++        (void)::poll(&pfd, 1, ms);
++        drainWakeFd();
++    };
++
++    while (mWorkerRunning.load()) {
++        bool active = false;
++        bool intervalDirty = false;
++        int32_t intervalMs = 1000;
++        {
++            std::lock_guard<std::mutex> lock(mStateMutex);
++            active = mActive;
++            intervalDirty = mIntervalDirty;
++            intervalMs = mMinIntervalMs;
++            if (sockFd >= 0 && intervalDirty) {
++                mIntervalDirty = false;
++            }
++        }
++
++        if (!active) {
++            disconnectBridge(true);
++            waitBackoffMs(5000);
++            continue;
++        }
++
++        if (sockFd < 0) {
++            sockFd = connectHalSocket(2000);
++            if (sockFd < 0) {
++                waitBackoffMs(2000);
++                continue;
++            }
++
++            {
++                std::lock_guard<std::mutex> lock(mStateMutex);
++                intervalMs = mMinIntervalMs;
++                mIntervalDirty = false;
++            }
++
++            std::string startCmd = ::android::base::StringPrintf(
++                    "{\"id\":1,\"cmd\":\"gnss_start\",\"intervalMs\":%d,\"raw\":true,\"nmea\":true}\n",
++                    intervalMs);
++            if (!sendAll(sockFd, startCmd) ||
++                !sendAll(sockFd, "{\"id\":2,\"cmd\":\"gnss_get\"}\n")) {
++                disconnectBridge(false);
++                waitBackoffMs(1000);
++                continue;
++            }
++            LOG(INFO) << "Connected to hal.sock GNSS bridge (intervalMs=" << intervalMs << ")";
++        } else if (intervalDirty) {
++            std::string updateCmd = ::android::base::StringPrintf(
++                    "{\"id\":1,\"cmd\":\"gnss_start\",\"intervalMs\":%d,\"raw\":true,\"nmea\":true}\n",
++                    intervalMs);
++            if (!sendAll(sockFd, updateCmd)) {
++                disconnectBridge(false);
++                waitBackoffMs(1000);
++                continue;
++            }
++        }
++
++        struct pollfd pfds[2] = {
++                {.fd = sockFd, .events = POLLIN, .revents = 0},
++                {.fd = mWakeEventFd, .events = POLLIN, .revents = 0},
++        };
++        int pr = ::poll(pfds, 2, 5000);
++        if (pr < 0) {
++            if (errno == EINTR) continue;
++            disconnectBridge(false);
++            waitBackoffMs(1000);
++            continue;
++        }
++        if (pfds[1].revents & POLLIN) {
++            drainWakeFd();
++        }
++        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
++            disconnectBridge(false);
++            waitBackoffMs(1000);
++            continue;
++        }
++        if (pfds[0].revents & POLLIN) {
++            char chunk[4096];
++            ssize_t n = ::recv(sockFd, chunk, sizeof(chunk), 0);
++            if (n <= 0) {
++                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
++                    continue;
++                }
++                disconnectBridge(false);
++                waitBackoffMs(1000);
++                continue;
++            }
++            rxBuf.append(chunk, static_cast<size_t>(n));
++            if (rxBuf.size() > 262144) {
++                rxBuf.clear();
++                disconnectBridge(false);
++                waitBackoffMs(1000);
++                continue;
++            }
++            size_t nl = 0;
++            while ((nl = rxBuf.find('\n')) != std::string::npos) {
++                std::string line = rxBuf.substr(0, nl);
++                rxBuf.erase(0, nl + 1);
++                if (!line.empty() && line.back() == '\r') line.pop_back();
++                handleBridgeJsonLine(line);
++            }
++        }
++    }
++
++    disconnectBridge(true);
++}
++
++}  // namespace aidl::android::hardware::gnss::blanc
+diff --git a/gnss/BlancGnss.h b/gnss/BlancGnss.h
+new file mode 100644
+index 0000000..31292ad
+--- /dev/null
++++ b/gnss/BlancGnss.h
+@@ -0,0 +1,175 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Android GNSS AIDL V6 HAL bridging Qualcomm modem GNSS (ModemManager1.Modem.Location)
++ * via host robot-linux-bridge (/run/robot-bridge/hal.sock: gnss_start, gnss_stop,
++ * gnss_get, and async gnss_location push events on topic "gnss").
++ */
++
++#pragma once
++
++#include <aidl/android/hardware/gnss/BnAGnss.h>
++#include <aidl/android/hardware/gnss/BnAGnssRil.h>
++#include <aidl/android/hardware/gnss/BnGnss.h>
++#include <aidl/android/hardware/gnss/BnGnssAntennaInfo.h>
++#include <aidl/android/hardware/gnss/BnGnssBatching.h>
++#include <aidl/android/hardware/gnss/BnGnssConfiguration.h>
++#include <aidl/android/hardware/gnss/BnGnssDebug.h>
++#include <aidl/android/hardware/gnss/BnGnssGeofence.h>
++#include <aidl/android/hardware/gnss/BnGnssMeasurementInterface.h>
++#include <aidl/android/hardware/gnss/BnGnssNavigationMessageInterface.h>
++#include <aidl/android/hardware/gnss/BnGnssPowerIndication.h>
++#include <aidl/android/hardware/gnss/BnGnssPsds.h>
++#include <aidl/android/hardware/gnss/gnss_assistance/BnGnssAssistanceInterface.h>
++#include <aidl/android/hardware/gnss/measurement_corrections/BnMeasurementCorrectionsInterface.h>
++#include <aidl/android/hardware/gnss/visibility_control/BnGnssVisibilityControl.h>
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace aidl::android::hardware::gnss::blanc {
++
++class BlancGnssConfiguration final : public BnGnssConfiguration {
++  public:
++    ndk::ScopedAStatus setSuplVersion(int32_t in_version) override;
++    ndk::ScopedAStatus setSuplMode(int32_t in_mode) override;
++    ndk::ScopedAStatus setLppProfile(int32_t in_lppProfile) override;
++    ndk::ScopedAStatus setGlonassPositioningProtocol(int32_t in_protocol) override;
++    ndk::ScopedAStatus setEmergencySuplPdn(bool in_enable) override;
++    ndk::ScopedAStatus setEsExtensionSec(int32_t in_emergencyExtensionSeconds) override;
++    ndk::ScopedAStatus setBlocklist(
++            const std::vector<BlocklistedSource>& in_blocklist) override;
++
++    bool isBlocklisted(const IGnssCallback::GnssSvInfo& sv) const;
++
++  private:
++    mutable std::mutex mMutex;
++    std::vector<BlocklistedSource> mBlocklist;
++};
++
++class BlancGnssPowerIndication final : public BnGnssPowerIndication {
++  public:
++    ndk::ScopedAStatus setCallback(
++            const std::shared_ptr<IGnssPowerIndicationCallback>& in_callback) override;
++    ndk::ScopedAStatus requestGnssPowerStats() override;
++
++    void noteLocationReported();
++
++  private:
++    std::mutex mMutex;
++    std::shared_ptr<IGnssPowerIndicationCallback> mCallback;
++    std::atomic<uint64_t> mReportedFixes{0};
++};
++
++class BlancGnss;
++
++class BlancGnssDebug final : public BnGnssDebug {
++  public:
++    explicit BlancGnssDebug(std::weak_ptr<BlancGnss> owner);
++    ndk::ScopedAStatus getDebugData(DebugData* _aidl_return) override;
++
++  private:
++    std::weak_ptr<BlancGnss> mOwner;
++};
++
++class BlancGnss final : public BnGnss {
++  public:
++    BlancGnss();
++    ~BlancGnss() override;
++
++    ndk::ScopedAStatus setCallback(const std::shared_ptr<IGnssCallback>& in_callback) override;
++    ndk::ScopedAStatus close() override;
++
++    ndk::ScopedAStatus getExtensionPsds(std::shared_ptr<IGnssPsds>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionGnssConfiguration(
++            std::shared_ptr<IGnssConfiguration>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionGnssMeasurement(
++            std::shared_ptr<IGnssMeasurementInterface>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionGnssPowerIndication(
++            std::shared_ptr<IGnssPowerIndication>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionGnssBatching(
++            std::shared_ptr<IGnssBatching>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionGnssGeofence(
++            std::shared_ptr<IGnssGeofence>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionGnssNavigationMessage(
++            std::shared_ptr<IGnssNavigationMessageInterface>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionAGnss(std::shared_ptr<IAGnss>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionAGnssRil(std::shared_ptr<IAGnssRil>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionGnssDebug(std::shared_ptr<IGnssDebug>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionGnssVisibilityControl(
++            std::shared_ptr<visibility_control::IGnssVisibilityControl>* _aidl_return) override;
++
++    ndk::ScopedAStatus start() override;
++    ndk::ScopedAStatus stop() override;
++    ndk::ScopedAStatus injectTime(int64_t in_timeMs, int64_t in_timeReferenceMs,
++                                  int32_t in_uncertaintyMs) override;
++    ndk::ScopedAStatus injectLocation(const GnssLocation& in_location) override;
++    ndk::ScopedAStatus injectBestLocation(const GnssLocation& in_location) override;
++    ndk::ScopedAStatus deleteAidingData(GnssAidingData in_aidingDataFlags) override;
++    ndk::ScopedAStatus setPositionMode(const PositionModeOptions& in_options) override;
++
++    ndk::ScopedAStatus getExtensionGnssAntennaInfo(
++            std::shared_ptr<IGnssAntennaInfo>* _aidl_return) override;
++    ndk::ScopedAStatus getExtensionMeasurementCorrections(
++            std::shared_ptr<measurement_corrections::IMeasurementCorrectionsInterface>*
++                    _aidl_return) override;
++
++    ndk::ScopedAStatus startSvStatus() override;
++    ndk::ScopedAStatus stopSvStatus() override;
++    ndk::ScopedAStatus startNmea() override;
++    ndk::ScopedAStatus stopNmea() override;
++
++    ndk::ScopedAStatus getExtensionGnssAssistanceInterface(
++            std::shared_ptr<gnss_assistance::IGnssAssistanceInterface>* _aidl_return) override;
++
++    std::optional<GnssLocation> getLastLocation() const;
++
++  private:
++    void wakeWorker();
++    void drainWakeFd();
++    void ensureWorkerStarted();
++    void stopWorker();
++    void workerLoop();
++    void handleBridgeJsonLine(const std::string& line);
++    void emitNmeaAndSv(int64_t timestampMs, const std::string& nmeaBlob);
++    void reportGnssStatus(IGnssCallback::GnssStatusValue status);
++
++    mutable std::mutex mStateMutex;
++    std::shared_ptr<IGnssCallback> mCallback;
++    std::optional<GnssLocation> mLastLocation;
++    bool mActive = false;
++    bool mIntervalDirty = false;
++    int32_t mMinIntervalMs = 1000;
++    GnssPositionRecurrence mRecurrence = GnssPositionRecurrence::RECURRENCE_PERIODIC;
++
++    std::atomic<bool> mSvStatusActive{false};
++    std::atomic<bool> mNmeaActive{false};
++    std::mutex mWorkerLifecycleMutex;
++    std::atomic<bool> mWorkerRunning{false};
++    int mWakeEventFd = -1;
++    std::thread mWorkerThread;
++
++    std::shared_ptr<BlancGnssConfiguration> mConfig;
++    std::shared_ptr<BlancGnssPowerIndication> mPowerIndication;
++    std::shared_ptr<BlancGnssDebug> mDebug;
++    std::shared_ptr<IGnssMeasurementInterface> mMeasurement;
++    std::shared_ptr<IAGnss> mAGnss;
++    std::shared_ptr<IAGnssRil> mAGnssRil;
++    std::shared_ptr<visibility_control::IGnssVisibilityControl> mVisibilityControl;
++    std::shared_ptr<IGnssAntennaInfo> mAntennaInfo;
++    std::shared_ptr<gnss_assistance::IGnssAssistanceInterface> mAssistance;
++    std::shared_ptr<IGnssPsds> mPsds;
++    std::shared_ptr<IGnssBatching> mBatching;
++    std::shared_ptr<IGnssGeofence> mGeofence;
++    std::shared_ptr<IGnssNavigationMessageInterface> mNavMsg;
++    std::shared_ptr<measurement_corrections::IMeasurementCorrectionsInterface> mMeasCorr;
++};
++
++}  // namespace aidl::android::hardware::gnss::blanc
+diff --git a/gnss/gnss-blanc.rc b/gnss/gnss-blanc.rc
+new file mode 100644
+index 0000000..d2d9c52
+--- /dev/null
++++ b/gnss/gnss-blanc.rc
+@@ -0,0 +1,5 @@
++service vendor.gnss-blanc /vendor/bin/hw/android.hardware.gnss-service.blanc
++    class hal
++    user gps
++    group system
++    interface aidl android.hardware.gnss.IGnss/default
+diff --git a/gnss/gnss-blanc.xml b/gnss/gnss-blanc.xml
+new file mode 100644
+index 0000000..1b9b0d1
+--- /dev/null
++++ b/gnss/gnss-blanc.xml
+@@ -0,0 +1,7 @@
++<manifest version="1.0" type="device">
++    <hal format="aidl">
++        <name>android.hardware.gnss</name>
++        <version>6</version>
++        <fqname>IGnss/default</fqname>
++    </hal>
++</manifest>
+diff --git a/gnss/service.cpp b/gnss/service.cpp
+new file mode 100644
+index 0000000..09f3f3e
+--- /dev/null
++++ b/gnss/service.cpp
+@@ -0,0 +1,32 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "android.hardware.gnss-service.blanc"
++
++#include "BlancGnss.h"
++
++#include <android-base/logging.h>
++#include <android/binder_manager.h>
++#include <android/binder_process.h>
++
++#include <cstdlib>
++#include <string>
++
++int main() {
++    ::android::base::InitLogging(nullptr, ::android::base::LogdLogger(::android::base::SYSTEM));
++    ::android::base::SetDefaultTag("blanc-gnss-hal");
++
++    ABinderProcess_setThreadPoolMaxThreadCount(4);
++
++    auto gnss = ndk::SharedRefBase::make<aidl::android::hardware::gnss::blanc::BlancGnss>();
++    const std::string instance =
++            std::string(aidl::android::hardware::gnss::blanc::BlancGnss::descriptor) + "/default";
++    binder_status_t status = AServiceManager_addService(gnss->asBinder().get(), instance.c_str());
++    CHECK_EQ(status, STATUS_OK) << "Failed to register " << instance;
++
++    LOG(INFO) << "Registered blanc GNSS AIDL V6 HAL: " << instance;
++    ABinderProcess_joinThreadPool();
++    return EXIT_FAILURE;
++}
+diff --git a/thermal/Android.bp b/thermal/Android.bp
+new file mode 100644
+index 0000000..5358007
+--- /dev/null
++++ b/thermal/Android.bp
+@@ -0,0 +1,22 @@
++cc_binary {
++    name: "android.hardware.thermal-service.blanc",
++    relative_install_path: "hw",
++    init_rc: ["thermal-blanc.rc"],
++    vintf_fragments: ["thermal-blanc.xml"],
++    vendor: true,
++    cflags: [
++        "-Wall",
++        "-Wextra",
++        "-Werror",
++    ],
++    srcs: [
++        "BlancThermal.cpp",
++        "service.cpp",
++    ],
++    shared_libs: [
++        "android.hardware.thermal-V3-ndk",
++        "libbase",
++        "libbinder_ndk",
++        "liblog",
++    ],
++}
+diff --git a/thermal/BlancThermal.cpp b/thermal/BlancThermal.cpp
+new file mode 100644
+index 0000000..97d7c70
+--- /dev/null
++++ b/thermal/BlancThermal.cpp
+@@ -0,0 +1,980 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "android.hardware.thermal-service.blanc"
++
++#include "BlancThermal.h"
++
++#include <android-base/logging.h>
++#include <android-base/strings.h>
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <dirent.h>
++#include <fstream>
++#include <limits>
++#include <set>
++#include <sstream>
++#include <utility>
++
++namespace aidl::android::hardware::thermal::blanc {
++
++using ::ndk::ScopedAStatus;
++
++namespace {
++
++constexpr const char* kThermalSysfsRoot = "/sys/class/thermal";
++constexpr const char* kPowerSupplyRoot = "/sys/class/power_supply";
++constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
++constexpr size_t kMaxSkinHistory = 12;
++
++bool interfacesEqual(const std::shared_ptr<::ndk::ICInterface>& left,
++                     const std::shared_ptr<::ndk::ICInterface>& right) {
++    if (left == nullptr || right == nullptr || !left->isRemote() || !right->isRemote()) {
++        return left == right;
++    }
++    return left->asBinder() == right->asBinder();
++}
++
++std::string toLower(std::string s) {
++    for (char& ch : s) {
++        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
++    }
++    return s;
++}
++
++bool readTrimmedLine(const std::string& path, std::string* out) {
++    std::ifstream ifs(path);
++    if (!ifs.is_open()) return false;
++    std::string line;
++    if (!std::getline(ifs, line)) return false;
++    *out = ::android::base::Trim(line);
++    return !out->empty();
++}
++
++bool readInt64File(const std::string& path, int64_t* out) {
++    std::string s;
++    if (!readTrimmedLine(path, &s)) return false;
++    char* end = nullptr;
++    long long v = std::strtoll(s.c_str(), &end, 10);
++    if (end == s.c_str()) return false;
++    *out = static_cast<int64_t>(v);
++    return true;
++}
++
++int parseTrailingIndex(const std::string& name, const char* prefix) {
++    const size_t prefixLen = std::strlen(prefix);
++    if (name.rfind(prefix, 0) != 0) return -1;
++    const char* numStr = name.c_str() + prefixLen;
++    if (*numStr == '\0' || !std::isdigit(static_cast<unsigned char>(*numStr))) return -1;
++    char* end = nullptr;
++    long idx = std::strtol(numStr, &end, 10);
++    if (end == numStr || *end != '\0' || idx < 0) return -1;
++    return static_cast<int>(idx);
++}
++
++bool containsAny(const std::string& haystack, std::initializer_list<const char*> needles) {
++    for (const char* n : needles) {
++        if (haystack.find(n) != std::string::npos) return true;
++    }
++    return false;
++}
++
++bool startsWithAny(const std::string& haystack, std::initializer_list<const char*> prefixes) {
++    for (const char* p : prefixes) {
++        if (haystack.rfind(p, 0) == 0) return true;
++    }
++    return false;
++}
++
++struct TripSummary {
++    float passiveC = kNaN;
++    float hotC = kNaN;
++    float criticalC = kNaN;
++};
++
++TripSummary readZoneTrips(const std::string& zoneDir) {
++    TripSummary trips;
++    DIR* dir = opendir(zoneDir.c_str());
++    if (!dir) return trips;
++
++    struct dirent* de = nullptr;
++    while ((de = readdir(dir)) != nullptr) {
++        std::string fname = de->d_name;
++        if (fname.rfind("trip_point_", 0) != 0) continue;
++        constexpr const char* kSuffix = "_type";
++        const size_t suffixLen = std::strlen(kSuffix);
++        if (fname.size() <= suffixLen ||
++            fname.compare(fname.size() - suffixLen, suffixLen, kSuffix) != 0) {
++            continue;
++        }
++
++        std::string base = fname.substr(0, fname.size() - suffixLen);
++        std::string typeStr;
++        int64_t tempMilli = 0;
++        if (!readTrimmedLine(zoneDir + "/" + fname, &typeStr)) continue;
++        if (!readInt64File(zoneDir + "/" + base + "_temp", &tempMilli)) continue;
++        if (tempMilli <= 0 || tempMilli > 250000) continue;
++
++        float tempC = static_cast<float>(tempMilli) / 1000.0f;
++        std::string lowType = toLower(typeStr);
++        if (lowType == "critical") {
++            if (std::isnan(trips.criticalC) || tempC < trips.criticalC) trips.criticalC = tempC;
++        } else if (lowType == "hot") {
++            if (std::isnan(trips.hotC) || tempC < trips.hotC) trips.hotC = tempC;
++        } else if (lowType == "passive" || lowType == "active") {
++            if (std::isnan(trips.passiveC) || tempC < trips.passiveC) trips.passiveC = tempC;
++        }
++    }
++    closedir(dir);
++    return trips;
++}
++
++std::array<float, 7> buildHotThresholds(TemperatureType type, const TripSummary& trips) {
++    std::array<float, 7> th{kNaN, kNaN, kNaN, kNaN, kNaN, kNaN, kNaN};
++
++    switch (type) {
++        case TemperatureType::SKIN:
++            th = {kNaN, 37.0f, 40.0f, 43.0f, 46.0f, 50.0f, 55.0f};
++            break;
++        case TemperatureType::BATTERY:
++            th = {kNaN, 40.0f, 43.0f, 46.0f, 50.0f, 55.0f, 60.0f};
++            break;
++        case TemperatureType::USB_PORT:
++            th = {kNaN, 50.0f, 55.0f, 60.0f, 65.0f, 70.0f, 75.0f};
++            break;
++        case TemperatureType::POWER_AMPLIFIER:
++        case TemperatureType::DISPLAY:
++        case TemperatureType::CAMERA:
++        case TemperatureType::FLASHLIGHT:
++        case TemperatureType::SPEAKER:
++            th = {kNaN, 50.0f, 58.0f, 66.0f, 75.0f, 85.0f, 95.0f};
++            break;
++        case TemperatureType::BCL_VOLTAGE:
++        case TemperatureType::BCL_CURRENT:
++        case TemperatureType::BCL_PERCENTAGE:
++            // BCL virtual metrics are non-Celsius; leave thresholds unset (NaN)
++            return th;
++        case TemperatureType::CPU:
++        case TemperatureType::GPU:
++        case TemperatureType::NPU:
++        case TemperatureType::MODEM:
++        case TemperatureType::WIFI:
++        case TemperatureType::SOC:
++        default: {
++            // SM8845 TSENS typically defines hot=120C, critical=125C
++            float shutdownC = !std::isnan(trips.criticalC) ? trips.criticalC : 120.0f;
++            float emergencyC = !std::isnan(trips.hotC) ? std::min(trips.hotC, shutdownC)
++                                                       : std::max(70.0f, shutdownC - 5.0f);
++            float criticalC = std::max(65.0f, emergencyC - 10.0f);
++            float severeC = std::max(60.0f, criticalC - 10.0f);
++            float moderateC = std::max(55.0f, severeC - 10.0f);
++            float lightC = std::max(50.0f, moderateC - 10.0f);
++            if (!std::isnan(trips.passiveC) && trips.passiveC >= 40.0f &&
++                trips.passiveC < severeC) {
++                lightC = trips.passiveC;
++                moderateC = std::min(severeC, lightC + (severeC - lightC) * 0.5f);
++            }
++            th = {kNaN, lightC, moderateC, severeC, criticalC, emergencyC, shutdownC};
++            break;
++        }
++    }
++
++    // Clamp to real hardware hot/critical trip points if lower than defaults, preserving monotonicity
++    if (!std::isnan(trips.criticalC) && trips.criticalC < th[6]) {
++        th[6] = trips.criticalC;
++    }
++    if (!std::isnan(trips.hotC) && trips.hotC < th[5]) {
++        th[5] = std::min(trips.hotC, th[6]);
++    }
++    for (int i = 5; i >= 1; --i) {
++        if (th[i] > th[i + 1]) {
++            th[i] = th[i + 1];
++        }
++    }
++    for (size_t i = 2; i < th.size(); ++i) {
++        if (th[i] < th[i - 1]) {
++            th[i] = th[i - 1];
++        }
++    }
++    return th;
++}
++
++bool isDedicatedSkinZone(const std::string& lowType) {
++    return containsAny(lowType, {"skin", "shell", "quiet-therm", "quiet_therm", "xo-therm",
++                                 "xo_therm", "sys-therm", "sys_therm", "board-therm",
++                                 "board_therm"});
++}
++
++TemperatureType classifyZoneType(const std::string& rawType, bool* isBclOut) {
++    *isBclOut = false;
++    const std::string low = toLower(rawType);
++
++    if (containsAny(low, {"bcl"})) {
++        *isBclOut = true;
++        if (containsAny(low, {"volt", "vbat", "uv", "mv"})) return TemperatureType::BCL_VOLTAGE;
++        if (containsAny(low, {"curr", "ibat", "ua", "ma"})) return TemperatureType::BCL_CURRENT;
++        return TemperatureType::BCL_PERCENTAGE;
++    }
++    if (startsWithAny(low, {"cpu", "qmx", "cluster", "silver", "gold", "prime", "oryon"})) {
++        return TemperatureType::CPU;
++    }
++    if (startsWithAny(low, {"gpu", "adreno", "kgsl"})) {
++        return TemperatureType::GPU;
++    }
++    if (startsWithAny(low, {"nsp", "npu", "hvx", "hmx", "cdsp"})) {
++        return TemperatureType::NPU;
++    }
++    if (containsAny(low, {"battery", "batt", "chg", "charger", "bms"})) {
++        return TemperatureType::BATTERY;
++    }
++    if (containsAny(low, {"wifi", "wlan", "ath12k", "ath11k", "iwlwifi", "wcn", "phy"})) {
++        return TemperatureType::WIFI;
++    }
++    if (containsAny(low, {"mdm", "modem", "q6"})) {
++        return TemperatureType::MODEM;
++    }
++    if (containsAny(low, {"camera", "cam-", "cam_"})) {
++        return TemperatureType::CAMERA;
++    }
++    if (containsAny(low, {"usb", "typec", "conn-therm", "conn_therm"})) {
++        return TemperatureType::USB_PORT;
++    }
++    if (containsAny(low, {"disp", "panel", "dsi", "oled"})) {
++        return TemperatureType::DISPLAY;
++    }
++    if (containsAny(low, {"pa-therm", "pa_therm", "rf-therm", "rf_therm", "pm8", "pmk8", "pm7",
++                          "pmic"})) {
++        return TemperatureType::POWER_AMPLIFIER;
++    }
++    if (containsAny(low, {"ddr", "video", "soc", "aoss", "ufs", "mem"})) {
++        return TemperatureType::SOC;
++    }
++    return TemperatureType::SOC;
++}
++
++CoolingType classifyCoolingType(const std::string& rawType) {
++    const std::string low = toLower(rawType);
++    if (containsAny(low, {"cpu", "cpufreq", "cluster"})) return CoolingType::CPU;
++    if (containsAny(low, {"gpu", "adreno", "kgsl", "devfreq"})) return CoolingType::GPU;
++    if (containsAny(low, {"wifi", "wlan", "ath", "ieee80211", "wcn"})) return CoolingType::WIFI;
++    if (containsAny(low, {"batt", "chg", "charger"})) return CoolingType::BATTERY;
++    if (containsAny(low, {"mdm", "modem"})) return CoolingType::MODEM;
++    if (containsAny(low, {"nsp", "npu", "cdsp"})) return CoolingType::NPU;
++    if (containsAny(low, {"disp", "backlight", "panel", "dsi", "lcd"})) return CoolingType::DISPLAY;
++    if (containsAny(low, {"fan"})) return CoolingType::FAN;
++    if (containsAny(low, {"pa", "rf"})) return CoolingType::POWER_AMPLIFIER;
++    if (containsAny(low, {"spk", "speaker"})) return CoolingType::SPEAKER;
++    if (containsAny(low, {"cam"})) return CoolingType::CAMERA;
++    if (containsAny(low, {"flash", "led"})) return CoolingType::FLASHLIGHT;
++    if (containsAny(low, {"usb"})) return CoolingType::USB_PORT;
++    return CoolingType::COMPONENT;
++}
++
++std::string findBatteryPowerSupplyTempPath() {
++    DIR* dir = opendir(kPowerSupplyRoot);
++    if (!dir) return "";
++    std::string result;
++    struct dirent* de = nullptr;
++    while ((de = readdir(dir)) != nullptr) {
++        if (de->d_name[0] == '.') continue;
++        std::string base = std::string(kPowerSupplyRoot) + "/" + de->d_name;
++        std::string psType;
++        if (readTrimmedLine(base + "/type", &psType) && psType == "Battery") {
++            std::string tempPath = base + "/temp";
++            int64_t dummy = 0;
++            if (readInt64File(tempPath, &dummy)) {
++                result = tempPath;
++                break;
++            }
++        }
++    }
++    closedir(dir);
++    return result;
++}
++
++}  // namespace
++
++BlancThermal::BlancThermal() {
++    mBatteryPowerSupplyTempPath = findBatteryPowerSupplyTempPath();
++    discoverThermalZones();
++    discoverCoolingDevices();
++
++    {
++        std::lock_guard<std::mutex> lock(mDataMutex);
++        for (auto& s : mSensors) {
++            float val = readSensorValueLocked(s);
++            s.lastSeverity = computeSeverity(val, s.hotThresholds, s.coldThresholds);
++            if (s.type == TemperatureType::SKIN && !std::isnan(val)) {
++                recordSkinSampleLocked(val);
++            }
++        }
++        for (auto& c : mCoolingDevices) {
++            c.lastState = readCoolingValue(c);
++        }
++    }
++
++    mRunning.store(true);
++    mMonitorThread = std::thread(&BlancThermal::monitorLoop, this);
++    LOG(INFO) << "BlancThermal initialized: " << mSensors.size() << " thermal sensors, "
++              << mCoolingDevices.size() << " cooling devices";
++}
++
++BlancThermal::~BlancThermal() {
++    mRunning.store(false);
++    mCbCv.notify_all();
++    if (mMonitorThread.joinable()) {
++        mMonitorThread.join();
++    }
++}
++
++void BlancThermal::discoverThermalZones() {
++    std::lock_guard<std::mutex> lock(mDataMutex);
++    mSensors.clear();
++    mSkinSensorIndex = -1;
++
++    std::vector<std::pair<int, std::string>> zones;
++    DIR* dir = opendir(kThermalSysfsRoot);
++    if (dir) {
++        struct dirent* de = nullptr;
++        while ((de = readdir(dir)) != nullptr) {
++            int idx = parseTrailingIndex(de->d_name, "thermal_zone");
++            if (idx >= 0) {
++                zones.emplace_back(idx, std::string(kThermalSysfsRoot) + "/" + de->d_name);
++            }
++        }
++        closedir(dir);
++    }
++
++    std::sort(zones.begin(), zones.end(),
++              [](const auto& a, const auto& b) { return a.first < b.first; });
++
++    // Track (type, name) pairs to guarantee uniqueness per Temperature.aidl contract
++    std::set<std::pair<int32_t, std::string>> usedNames;
++    bool hasBatteryZone = false;
++    bool hasPhysicalSkin = false;
++
++    for (const auto& [idx, zoneDir] : zones) {
++        std::string rawType;
++        if (!readTrimmedLine(zoneDir + "/type", &rawType)) {
++            rawType = "thermal_zone" + std::to_string(idx);
++        }
++
++        const std::string lowType = toLower(rawType);
++        bool isBcl = false;
++        TemperatureType mappedType = TemperatureType::SOC;
++        if (!hasPhysicalSkin && isDedicatedSkinZone(lowType)) {
++            mappedType = TemperatureType::SKIN;
++            hasPhysicalSkin = true;
++        } else {
++            mappedType = classifyZoneType(rawType, &isBcl);
++        }
++
++        std::string uniqueName = rawType;
++        auto key = std::make_pair(static_cast<int32_t>(mappedType), uniqueName);
++        if (usedNames.count(key) > 0) {
++            uniqueName = rawType + "-z" + std::to_string(idx);
++            key.second = uniqueName;
++        }
++        usedNames.insert(key);
++
++        TripSummary trips = readZoneTrips(zoneDir);
++
++        SensorEntry entry;
++        entry.name = uniqueName;
++        entry.sysfsTempPath = zoneDir + "/temp";
++        entry.type = mappedType;
++        entry.isVirtualSkin = false;
++        entry.isBcl = isBcl;
++        entry.scale = isBcl ? 1.0f : 0.001f;
++        entry.hotThresholds = buildHotThresholds(mappedType, trips);
++        entry.coldThresholds.fill(kNaN);
++
++        if (mappedType == TemperatureType::BATTERY) {
++            hasBatteryZone = true;
++        }
++        if (mappedType == TemperatureType::SKIN) {
++            mSkinSensorIndex = static_cast<int>(mSensors.size());
++        }
++        mSensors.push_back(std::move(entry));
++    }
++
++    // If Linux thermal_zones does not include a battery zone, expose /sys/class/power_supply battery
++    if (!hasBatteryZone && !mBatteryPowerSupplyTempPath.empty()) {
++        SensorEntry batt;
++        batt.name = "battery";
++        batt.sysfsTempPath = mBatteryPowerSupplyTempPath;
++        batt.type = TemperatureType::BATTERY;
++        batt.scale = 0.1f;  // power_supply/temp is tenths of a degree C
++        batt.hotThresholds = buildHotThresholds(TemperatureType::BATTERY, TripSummary{});
++        batt.coldThresholds.fill(kNaN);
++        mSensors.push_back(std::move(batt));
++    }
++
++    // Android ThermalManagerService and VTS require exactly ONE TemperatureType::SKIN sensor
++    // with valid non-NaN value and strictly non-decreasing hot thresholds.
++    if (!hasPhysicalSkin) {
++        SensorEntry skin;
++        skin.name = "skin";
++        skin.type = TemperatureType::SKIN;
++        skin.isVirtualSkin = true;
++        skin.hotThresholds = buildHotThresholds(TemperatureType::SKIN, TripSummary{});
++        skin.coldThresholds.fill(kNaN);
++        mSkinSensorIndex = static_cast<int>(mSensors.size());
++        mSensors.push_back(std::move(skin));
++    }
++}
++
++void BlancThermal::discoverCoolingDevices() {
++    std::lock_guard<std::mutex> lock(mDataMutex);
++    mCoolingDevices.clear();
++
++    std::vector<std::pair<int, std::string>> cdevs;
++    DIR* dir = opendir(kThermalSysfsRoot);
++    if (dir) {
++        struct dirent* de = nullptr;
++        while ((de = readdir(dir)) != nullptr) {
++            int idx = parseTrailingIndex(de->d_name, "cooling_device");
++            if (idx >= 0) {
++                cdevs.emplace_back(idx, std::string(kThermalSysfsRoot) + "/" + de->d_name);
++            }
++        }
++        closedir(dir);
++    }
++
++    std::sort(cdevs.begin(), cdevs.end(),
++              [](const auto& a, const auto& b) { return a.first < b.first; });
++
++    std::set<std::pair<int32_t, std::string>> usedNames;
++    for (const auto& [idx, cdevDir] : cdevs) {
++        std::string rawType;
++        if (!readTrimmedLine(cdevDir + "/type", &rawType)) {
++            rawType = "cooling_device" + std::to_string(idx);
++        }
++        CoolingType mappedType = classifyCoolingType(rawType);
++        std::string uniqueName = rawType;
++        auto key = std::make_pair(static_cast<int32_t>(mappedType), uniqueName);
++        if (usedNames.count(key) > 0) {
++            uniqueName = rawType + "-c" + std::to_string(idx);
++            key.second = uniqueName;
++        }
++        usedNames.insert(key);
++
++        CoolingEntry entry;
++        entry.name = uniqueName;
++        entry.sysfsCurStatePath = cdevDir + "/cur_state";
++        entry.sysfsMaxStatePath = cdevDir + "/max_state";
++        entry.type = mappedType;
++        mCoolingDevices.push_back(std::move(entry));
++    }
++}
++
++float BlancThermal::computeVirtualSkinLocked() const {
++    // Prefer real battery or PMIC temperature if available; otherwise derive conservative
++    // chassis/skin estimate from active CPU/GPU/SoC TSENS sensors.
++    float battC = kNaN;
++    float pmicMaxC = kNaN;
++    float socMaxC = kNaN;
++
++    for (const auto& s : mSensors) {
++        if (s.isVirtualSkin || s.isBcl || s.type == TemperatureType::SKIN) continue;
++        float val = readSensorValueLocked(s);
++        if (std::isnan(val)) continue;
++        if (s.type == TemperatureType::BATTERY) {
++            if (std::isnan(battC) || val > battC) battC = val;
++        } else if (s.type == TemperatureType::POWER_AMPLIFIER) {
++            if (std::isnan(pmicMaxC) || val > pmicMaxC) pmicMaxC = val;
++        } else if (s.type == TemperatureType::CPU || s.type == TemperatureType::GPU ||
++                   s.type == TemperatureType::SOC) {
++            if (std::isnan(socMaxC) || val > socMaxC) socMaxC = val;
++        }
++    }
++
++    if (!std::isnan(battC) && !std::isnan(pmicMaxC)) {
++        return std::clamp(0.65f * battC + 0.35f * (pmicMaxC - 4.0f), 15.0f, 65.0f);
++    }
++    if (!std::isnan(battC) && !std::isnan(socMaxC)) {
++        return std::clamp(0.70f * battC + 0.30f * (socMaxC * 0.65f + 10.0f), 15.0f, 65.0f);
++    }
++    if (!std::isnan(battC)) {
++        return std::clamp(battC, 15.0f, 65.0f);
++    }
++    if (!std::isnan(pmicMaxC)) {
++        return std::clamp(pmicMaxC - 5.0f, 15.0f, 65.0f);
++    }
++    if (!std::isnan(socMaxC)) {
++        return std::clamp(socMaxC * 0.45f + 16.0f, 20.0f, 60.0f);
++    }
++    // Fallback if sysfs thermal & power_supply are both absent
++    return 30.0f;
++}
++
++float BlancThermal::readSensorValueLocked(const SensorEntry& entry) const {
++    if (entry.isVirtualSkin) {
++        return computeVirtualSkinLocked();
++    }
++    int64_t raw = 0;
++    if (!readInt64File(entry.sysfsTempPath, &raw)) {
++        return (entry.type == TemperatureType::SKIN) ? computeVirtualSkinLocked() : kNaN;
++    }
++    if (entry.isBcl) {
++        return static_cast<float>(raw);
++    }
++    float tempC = static_cast<float>(raw) * entry.scale;
++    // Guard against uninitialized / invalid kernel sensor readings
++    if (tempC < -50.0f || tempC > 200.0f) {
++        return (entry.type == TemperatureType::SKIN) ? computeVirtualSkinLocked() : kNaN;
++    }
++    return tempC;
++}
++
++int64_t BlancThermal::readCoolingValue(const CoolingEntry& entry) const {
++    int64_t cur = 0;
++    if (!readInt64File(entry.sysfsCurStatePath, &cur)) {
++        return 0;
++    }
++    return cur < 0 ? 0 : cur;
++}
++
++ThrottlingSeverity BlancThermal::computeSeverity(
++        float value, const std::array<float, kSeverityCount>& hot,
++        const std::array<float, kSeverityCount>& cold) {
++    if (std::isnan(value)) {
++        return ThrottlingSeverity::NONE;
++    }
++    int32_t level = static_cast<int32_t>(ThrottlingSeverity::NONE);
++    for (int32_t i = static_cast<int32_t>(kSeverityCount) - 1; i >= 1; --i) {
++        if (!std::isnan(hot[static_cast<size_t>(i)]) && value >= hot[static_cast<size_t>(i)]) {
++            level = std::max(level, i);
++            break;
++        }
++    }
++    for (int32_t i = static_cast<int32_t>(kSeverityCount) - 1; i >= 1; --i) {
++        if (!std::isnan(cold[static_cast<size_t>(i)]) && value <= cold[static_cast<size_t>(i)]) {
++            level = std::max(level, i);
++            break;
++        }
++    }
++    return static_cast<ThrottlingSeverity>(level);
++}
++
++void BlancThermal::recordSkinSampleLocked(float tempC) {
++    if (std::isnan(tempC)) return;
++    auto now = std::chrono::steady_clock::now();
++    if (!mSkinHistory.empty()) {
++        auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++                            now - mSkinHistory.back().ts)
++                            .count();
++        if (dtMs < 500) {
++            mSkinHistory.back().tempC = tempC;
++            return;
++        }
++    }
++    mSkinHistory.push_back(SkinSample{now, tempC});
++    while (mSkinHistory.size() > kMaxSkinHistory) {
++        mSkinHistory.pop_front();
++    }
++}
++
++bool BlancThermal::hasAnyCallbacksLocked() const {
++    return !mThermalCallbacks.empty() || !mCoolingCallbacks.empty();
++}
++
++void BlancThermal::monitorLoop() {
++    while (mRunning.load()) {
++        {
++            std::unique_lock<std::mutex> cbLock(mCbMutex);
++            if (!hasAnyCallbacksLocked()) {
++                mCbCv.wait(cbLock, [this]() {
++                    return !mRunning.load() || hasAnyCallbacksLocked();
++                });
++            } else {
++                mCbCv.wait_for(cbLock, std::chrono::seconds(2),
++                               [this]() { return !mRunning.load(); });
++            }
++            if (!mRunning.load()) break;
++            if (!hasAnyCallbacksLocked()) continue;
++        }
++
++        std::vector<Temperature> changedTemps;
++        std::vector<CoolingDevice> changedCdevs;
++        {
++            std::lock_guard<std::mutex> lock(mDataMutex);
++            for (auto& s : mSensors) {
++                float val = readSensorValueLocked(s);
++                if (s.type == TemperatureType::SKIN && !std::isnan(val)) {
++                    recordSkinSampleLocked(val);
++                }
++                ThrottlingSeverity sev = computeSeverity(val, s.hotThresholds, s.coldThresholds);
++                if (sev != s.lastSeverity) {
++                    s.lastSeverity = sev;
++                    Temperature t;
++                    t.type = s.type;
++                    t.name = s.name;
++                    t.value = val;
++                    t.throttlingStatus = sev;
++                    changedTemps.push_back(std::move(t));
++                }
++            }
++            for (auto& c : mCoolingDevices) {
++                int64_t val = readCoolingValue(c);
++                if (val != c.lastState) {
++                    c.lastState = val;
++                    CoolingDevice cd;
++                    cd.type = c.type;
++                    cd.name = c.name;
++                    cd.value = val;
++                    cd.powerLimitMw = 0;
++                    cd.powerMw = 0;
++                    cd.timeWindowMs = 0;
++                    changedCdevs.push_back(std::move(cd));
++                }
++            }
++        }
++
++        if (!changedTemps.empty()) {
++            std::vector<ThermalCallbackEntry> cbs;
++            {
++                std::lock_guard<std::mutex> cbLock(mCbMutex);
++                cbs = mThermalCallbacks;
++            }
++            std::vector<std::shared_ptr<IThermalChangedCallback>> deadCbs;
++            for (const auto& entry : cbs) {
++                for (const auto& temp : changedTemps) {
++                    if (entry.filterType.has_value() && *entry.filterType != temp.type) continue;
++                    ScopedAStatus st = entry.callback->notifyThrottling(temp);
++                    if (!st.isOk() && st.getStatus() == STATUS_DEAD_OBJECT) {
++                        deadCbs.push_back(entry.callback);
++                        break;
++                    }
++                }
++            }
++            if (!deadCbs.empty()) {
++                std::lock_guard<std::mutex> cbLock(mCbMutex);
++                for (const auto& dead : deadCbs) {
++                    mThermalCallbacks.erase(
++                            std::remove_if(mThermalCallbacks.begin(), mThermalCallbacks.end(),
++                                           [&](const ThermalCallbackEntry& e) {
++                                               return interfacesEqual(e.callback, dead);
++                                           }),
++                            mThermalCallbacks.end());
++                }
++            }
++        }
++
++        if (!changedCdevs.empty()) {
++            std::vector<CoolingCallbackEntry> cbs;
++            {
++                std::lock_guard<std::mutex> cbLock(mCbMutex);
++                cbs = mCoolingCallbacks;
++            }
++            std::vector<std::shared_ptr<ICoolingDeviceChangedCallback>> deadCbs;
++            for (const auto& entry : cbs) {
++                for (const auto& cd : changedCdevs) {
++                    if (entry.filterType != cd.type) continue;
++                    ScopedAStatus st = entry.callback->notifyCoolingDeviceChanged(cd);
++                    if (!st.isOk() && st.getStatus() == STATUS_DEAD_OBJECT) {
++                        deadCbs.push_back(entry.callback);
++                        break;
++                    }
++                }
++            }
++            if (!deadCbs.empty()) {
++                std::lock_guard<std::mutex> cbLock(mCbMutex);
++                for (const auto& dead : deadCbs) {
++                    mCoolingCallbacks.erase(
++                            std::remove_if(mCoolingCallbacks.begin(), mCoolingCallbacks.end(),
++                                           [&](const CoolingCallbackEntry& e) {
++                                               return interfacesEqual(e.callback, dead);
++                                           }),
++                            mCoolingCallbacks.end());
++                }
++            }
++        }
++    }
++}
++
++ScopedAStatus BlancThermal::getCoolingDevices(std::vector<CoolingDevice>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Null output vector");
++    }
++    _aidl_return->clear();
++    std::lock_guard<std::mutex> lock(mDataMutex);
++    _aidl_return->reserve(mCoolingDevices.size());
++    for (const auto& c : mCoolingDevices) {
++        CoolingDevice out;
++        out.type = c.type;
++        out.name = c.name;
++        out.value = readCoolingValue(c);
++        out.powerLimitMw = 0;
++        out.powerMw = 0;
++        out.timeWindowMs = 0;
++        _aidl_return->push_back(std::move(out));
++    }
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::getCoolingDevicesWithType(CoolingType in_type,
++                                                      std::vector<CoolingDevice>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Null output vector");
++    }
++    _aidl_return->clear();
++    std::lock_guard<std::mutex> lock(mDataMutex);
++    for (const auto& c : mCoolingDevices) {
++        if (c.type != in_type) continue;
++        CoolingDevice out;
++        out.type = c.type;
++        out.name = c.name;
++        out.value = readCoolingValue(c);
++        out.powerLimitMw = 0;
++        out.powerMw = 0;
++        out.timeWindowMs = 0;
++        _aidl_return->push_back(std::move(out));
++    }
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::getTemperatures(std::vector<Temperature>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Null output vector");
++    }
++    _aidl_return->clear();
++    std::lock_guard<std::mutex> lock(mDataMutex);
++    _aidl_return->reserve(mSensors.size());
++    for (const auto& s : mSensors) {
++        float val = readSensorValueLocked(s);
++        if (s.type == TemperatureType::SKIN && !std::isnan(val)) {
++            recordSkinSampleLocked(val);
++        }
++        Temperature out;
++        out.type = s.type;
++        out.name = s.name;
++        out.value = val;
++        out.throttlingStatus = computeSeverity(val, s.hotThresholds, s.coldThresholds);
++        _aidl_return->push_back(std::move(out));
++    }
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::getTemperaturesWithType(TemperatureType in_type,
++                                                    std::vector<Temperature>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Null output vector");
++    }
++    _aidl_return->clear();
++    std::lock_guard<std::mutex> lock(mDataMutex);
++    for (const auto& s : mSensors) {
++        if (s.type != in_type) continue;
++        float val = readSensorValueLocked(s);
++        if (s.type == TemperatureType::SKIN && !std::isnan(val)) {
++            recordSkinSampleLocked(val);
++        }
++        Temperature out;
++        out.type = s.type;
++        out.name = s.name;
++        out.value = val;
++        out.throttlingStatus = computeSeverity(val, s.hotThresholds, s.coldThresholds);
++        _aidl_return->push_back(std::move(out));
++    }
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::getTemperatureThresholds(
++        std::vector<TemperatureThreshold>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Null output vector");
++    }
++    _aidl_return->clear();
++    std::lock_guard<std::mutex> lock(mDataMutex);
++    _aidl_return->reserve(mSensors.size());
++    for (const auto& s : mSensors) {
++        TemperatureThreshold out;
++        out.type = s.type;
++        out.name = s.name;
++        out.hotThrottlingThresholds.assign(s.hotThresholds.begin(), s.hotThresholds.end());
++        out.coldThrottlingThresholds.assign(s.coldThresholds.begin(), s.coldThresholds.end());
++        _aidl_return->push_back(std::move(out));
++    }
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::getTemperatureThresholdsWithType(
++        TemperatureType in_type, std::vector<TemperatureThreshold>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Null output vector");
++    }
++    _aidl_return->clear();
++    std::lock_guard<std::mutex> lock(mDataMutex);
++    for (const auto& s : mSensors) {
++        if (s.type != in_type) continue;
++        TemperatureThreshold out;
++        out.type = s.type;
++        out.name = s.name;
++        out.hotThrottlingThresholds.assign(s.hotThresholds.begin(), s.hotThresholds.end());
++        out.coldThrottlingThresholds.assign(s.coldThresholds.begin(), s.coldThresholds.end());
++        _aidl_return->push_back(std::move(out));
++    }
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::registerThermalChangedCallback(
++        const std::shared_ptr<IThermalChangedCallback>& in_callback) {
++    if (in_callback == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Invalid nullptr callback");
++    }
++    {
++        std::lock_guard<std::mutex> lock(mCbMutex);
++        if (std::any_of(mThermalCallbacks.begin(), mThermalCallbacks.end(),
++                        [&](const ThermalCallbackEntry& e) {
++                            return interfacesEqual(e.callback, in_callback);
++                        })) {
++            return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                               "Callback already registered");
++        }
++        mThermalCallbacks.push_back(ThermalCallbackEntry{in_callback, std::nullopt});
++    }
++    mCbCv.notify_all();
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::registerThermalChangedCallbackWithType(
++        const std::shared_ptr<IThermalChangedCallback>& in_callback, TemperatureType in_type) {
++    if (in_callback == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Invalid nullptr callback");
++    }
++    {
++        std::lock_guard<std::mutex> lock(mCbMutex);
++        if (std::any_of(mThermalCallbacks.begin(), mThermalCallbacks.end(),
++                        [&](const ThermalCallbackEntry& e) {
++                            return interfacesEqual(e.callback, in_callback);
++                        })) {
++            return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                               "Callback already registered");
++        }
++        mThermalCallbacks.push_back(ThermalCallbackEntry{in_callback, in_type});
++    }
++    mCbCv.notify_all();
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::unregisterThermalChangedCallback(
++        const std::shared_ptr<IThermalChangedCallback>& in_callback) {
++    if (in_callback == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Invalid nullptr callback");
++    }
++    std::lock_guard<std::mutex> lock(mCbMutex);
++    auto it = std::remove_if(mThermalCallbacks.begin(), mThermalCallbacks.end(),
++                             [&](const ThermalCallbackEntry& e) {
++                                 return interfacesEqual(e.callback, in_callback);
++                             });
++    if (it == mThermalCallbacks.end()) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Callback wasn't registered");
++    }
++    mThermalCallbacks.erase(it, mThermalCallbacks.end());
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::registerCoolingDeviceChangedCallbackWithType(
++        const std::shared_ptr<ICoolingDeviceChangedCallback>& in_callback, CoolingType in_type) {
++    if (in_callback == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Invalid nullptr callback");
++    }
++    {
++        std::lock_guard<std::mutex> lock(mCbMutex);
++        if (std::any_of(mCoolingCallbacks.begin(), mCoolingCallbacks.end(),
++                        [&](const CoolingCallbackEntry& e) {
++                            return interfacesEqual(e.callback, in_callback);
++                        })) {
++            return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                               "Callback already registered");
++        }
++        mCoolingCallbacks.push_back(CoolingCallbackEntry{in_callback, in_type});
++    }
++    mCbCv.notify_all();
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::unregisterCoolingDeviceChangedCallback(
++        const std::shared_ptr<ICoolingDeviceChangedCallback>& in_callback) {
++    if (in_callback == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Invalid nullptr callback");
++    }
++    std::lock_guard<std::mutex> lock(mCbMutex);
++    auto it = std::remove_if(mCoolingCallbacks.begin(), mCoolingCallbacks.end(),
++                             [&](const CoolingCallbackEntry& e) {
++                                 return interfacesEqual(e.callback, in_callback);
++                             });
++    if (it == mCoolingCallbacks.end()) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Callback wasn't registered");
++    }
++    mCoolingCallbacks.erase(it, mCoolingCallbacks.end());
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancThermal::forecastSkinTemperature(int32_t in_forecastSeconds,
++                                                    float* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "Null return pointer");
++    }
++    if (in_forecastSeconds < 0) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "forecastSeconds cannot be negative");
++    }
++    if (in_forecastSeconds > 60) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(
++                EX_UNSUPPORTED_OPERATION, "forecastSeconds exceeds supported range [0, 60]");
++    }
++
++    std::lock_guard<std::mutex> lock(mDataMutex);
++    float currentSkin = 30.0f;
++    if (mSkinSensorIndex >= 0 && static_cast<size_t>(mSkinSensorIndex) < mSensors.size()) {
++        float val = readSensorValueLocked(mSensors[static_cast<size_t>(mSkinSensorIndex)]);
++        if (!std::isnan(val)) {
++            currentSkin = val;
++        }
++    }
++    recordSkinSampleLocked(currentSkin);
++
++    if (in_forecastSeconds == 0 || mSkinHistory.size() < 2) {
++        *_aidl_return = currentSkin;
++        return ScopedAStatus::ok();
++    }
++
++    const auto& oldest = mSkinHistory.front();
++    const auto& newest = mSkinHistory.back();
++    double dtSec = std::chrono::duration<double>(newest.ts - oldest.ts).count();
++    float slope = 0.0f;
++    if (dtSec >= 1.0) {
++        slope = static_cast<float>((newest.tempC - oldest.tempC) / dtSec);
++        // Clamp slope so transient sensor noise does not cause runaway forecasts
++        slope = std::clamp(slope, -0.15f, 0.15f);
++    }
++
++    // Damped projection over [0, 60] seconds
++    float delta = std::clamp(slope * static_cast<float>(in_forecastSeconds) * 0.75f, -5.0f, 8.0f);
++    *_aidl_return = std::clamp(currentSkin + delta, 10.0f, 85.0f);
++    return ScopedAStatus::ok();
++}
++
++}  // namespace aidl::android::hardware::thermal::blanc
+diff --git a/thermal/BlancThermal.h b/thermal/BlancThermal.h
+new file mode 100644
+index 0000000..69371ba
+--- /dev/null
++++ b/thermal/BlancThermal.h
+@@ -0,0 +1,130 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Android Thermal AIDL V3 HAL for Motorola Razr Fold (blanc, SM8845 / Linux 7.4).
++ * Reads real /sys/class/thermal/thermal_zone* and /sys/class/thermal/cooling_device*
++ * sysfs nodes directly with safe SM8845 zone mapping, threshold derivation,
++ * throttling change callbacks, and damped skin temperature forecasting.
++ */
++
++#pragma once
++
++#include <aidl/android/hardware/thermal/BnThermal.h>
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace aidl::android::hardware::thermal::blanc {
++
++class BlancThermal final : public BnThermal {
++  public:
++    BlancThermal();
++    ~BlancThermal() override;
++
++    ndk::ScopedAStatus getCoolingDevices(std::vector<CoolingDevice>* _aidl_return) override;
++    ndk::ScopedAStatus getCoolingDevicesWithType(
++            CoolingType in_type, std::vector<CoolingDevice>* _aidl_return) override;
++
++    ndk::ScopedAStatus getTemperatures(std::vector<Temperature>* _aidl_return) override;
++    ndk::ScopedAStatus getTemperaturesWithType(
++            TemperatureType in_type, std::vector<Temperature>* _aidl_return) override;
++
++    ndk::ScopedAStatus getTemperatureThresholds(
++            std::vector<TemperatureThreshold>* _aidl_return) override;
++    ndk::ScopedAStatus getTemperatureThresholdsWithType(
++            TemperatureType in_type, std::vector<TemperatureThreshold>* _aidl_return) override;
++
++    ndk::ScopedAStatus registerThermalChangedCallback(
++            const std::shared_ptr<IThermalChangedCallback>& in_callback) override;
++    ndk::ScopedAStatus registerThermalChangedCallbackWithType(
++            const std::shared_ptr<IThermalChangedCallback>& in_callback,
++            TemperatureType in_type) override;
++    ndk::ScopedAStatus unregisterThermalChangedCallback(
++            const std::shared_ptr<IThermalChangedCallback>& in_callback) override;
++
++    ndk::ScopedAStatus registerCoolingDeviceChangedCallbackWithType(
++            const std::shared_ptr<ICoolingDeviceChangedCallback>& in_callback,
++            CoolingType in_type) override;
++    ndk::ScopedAStatus unregisterCoolingDeviceChangedCallback(
++            const std::shared_ptr<ICoolingDeviceChangedCallback>& in_callback) override;
++
++    ndk::ScopedAStatus forecastSkinTemperature(int32_t in_forecastSeconds,
++                                               float* _aidl_return) override;
++
++  private:
++    static constexpr size_t kSeverityCount = 7;
++
++    struct SensorEntry {
++        std::string name;
++        std::string sysfsTempPath;
++        TemperatureType type = TemperatureType::UNKNOWN;
++        bool isVirtualSkin = false;
++        bool isBcl = false;
++        float scale = 0.001f;  // millidegrees C -> C
++        std::array<float, kSeverityCount> hotThresholds{};
++        std::array<float, kSeverityCount> coldThresholds{};
++        ThrottlingSeverity lastSeverity = ThrottlingSeverity::NONE;
++    };
++
++    struct CoolingEntry {
++        std::string name;
++        std::string sysfsCurStatePath;
++        std::string sysfsMaxStatePath;
++        CoolingType type = CoolingType::COMPONENT;
++        int64_t lastState = 0;
++    };
++
++    struct ThermalCallbackEntry {
++        std::shared_ptr<IThermalChangedCallback> callback;
++        std::optional<TemperatureType> filterType;
++    };
++
++    struct CoolingCallbackEntry {
++        std::shared_ptr<ICoolingDeviceChangedCallback> callback;
++        CoolingType filterType;
++    };
++
++    struct SkinSample {
++        std::chrono::steady_clock::time_point ts;
++        float tempC = 0.0f;
++    };
++
++    void discoverThermalZones();
++    void discoverCoolingDevices();
++    float readSensorValueLocked(const SensorEntry& entry) const;
++    float computeVirtualSkinLocked() const;
++    int64_t readCoolingValue(const CoolingEntry& entry) const;
++    static ThrottlingSeverity computeSeverity(float value,
++                                              const std::array<float, kSeverityCount>& hot,
++                                              const std::array<float, kSeverityCount>& cold);
++    void recordSkinSampleLocked(float tempC);
++    void monitorLoop();
++    bool hasAnyCallbacksLocked() const;
++
++    mutable std::mutex mDataMutex;
++    std::vector<SensorEntry> mSensors;
++    std::vector<CoolingEntry> mCoolingDevices;
++    std::deque<SkinSample> mSkinHistory;
++    std::string mBatteryPowerSupplyTempPath;
++    int mSkinSensorIndex = -1;
++
++    std::mutex mCbMutex;
++    std::condition_variable mCbCv;
++    std::vector<ThermalCallbackEntry> mThermalCallbacks;
++    std::vector<CoolingCallbackEntry> mCoolingCallbacks;
++    std::atomic<bool> mRunning{false};
++    std::thread mMonitorThread;
++};
++
++}  // namespace aidl::android::hardware::thermal::blanc
+diff --git a/thermal/service.cpp b/thermal/service.cpp
+new file mode 100644
+index 0000000..7d52506
+--- /dev/null
++++ b/thermal/service.cpp
+@@ -0,0 +1,35 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "android.hardware.thermal-service.blanc"
++
++#include "BlancThermal.h"
++
++#include <android-base/logging.h>
++#include <android/binder_manager.h>
++#include <android/binder_process.h>
++
++#include <cstdlib>
++#include <string>
++
++int main() {
++    ::android::base::InitLogging(nullptr, ::android::base::LogdLogger(::android::base::SYSTEM));
++    ::android::base::SetDefaultTag("blanc-thermal-hal");
++
++    ABinderProcess_setThreadPoolMaxThreadCount(2);
++
++    auto thermal = ndk::SharedRefBase::make<
++            aidl::android::hardware::thermal::blanc::BlancThermal>();
++    const std::string instance =
++            std::string(aidl::android::hardware::thermal::blanc::BlancThermal::descriptor) +
++            "/default";
++    binder_status_t status =
++            AServiceManager_addService(thermal->asBinder().get(), instance.c_str());
++    CHECK_EQ(status, STATUS_OK) << "Failed to register " << instance;
++
++    LOG(INFO) << "Registered blanc Thermal AIDL V3 HAL: " << instance;
++    ABinderProcess_joinThreadPool();
++    return EXIT_FAILURE;
++}
+diff --git a/thermal/thermal-blanc.rc b/thermal/thermal-blanc.rc
+new file mode 100644
+index 0000000..cbb68a8
+--- /dev/null
++++ b/thermal/thermal-blanc.rc
+@@ -0,0 +1,5 @@
++service vendor.thermal-blanc /vendor/bin/hw/android.hardware.thermal-service.blanc
++    class hal
++    user system
++    group system
++    interface aidl android.hardware.thermal.IThermal/default
+diff --git a/thermal/thermal-blanc.xml b/thermal/thermal-blanc.xml
+new file mode 100644
+index 0000000..148ddbf
+--- /dev/null
++++ b/thermal/thermal-blanc.xml
+@@ -0,0 +1,7 @@
++<manifest version="1.0" type="device">
++    <hal format="aidl">
++        <name>android.hardware.thermal</name>
++        <version>3</version>
++        <fqname>IThermal/default</fqname>
++    </hal>
++</manifest>
+diff --git a/vibrator/Android.bp b/vibrator/Android.bp
+new file mode 100644
+index 0000000..be981d6
+--- /dev/null
++++ b/vibrator/Android.bp
+@@ -0,0 +1,23 @@
++cc_binary {
++    name: "android.hardware.vibrator-service.blanc",
++    relative_install_path: "hw",
++    init_rc: ["vibrator-blanc.rc"],
++    vintf_fragments: ["vibrator-blanc.xml"],
++    vendor: true,
++    cflags: [
++        "-Wall",
++        "-Wextra",
++        "-Werror",
++        "-Wno-deprecated-declarations",
++    ],
++    srcs: [
++        "BlancVibrator.cpp",
++        "service.cpp",
++    ],
++    shared_libs: [
++        "android.hardware.vibrator-V3-ndk",
++        "libbase",
++        "libbinder_ndk",
++        "liblog",
++    ],
++}
+diff --git a/vibrator/BlancVibrator.cpp b/vibrator/BlancVibrator.cpp
+new file mode 100644
+index 0000000..5d0f2be
+--- /dev/null
++++ b/vibrator/BlancVibrator.cpp
+@@ -0,0 +1,489 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "android.hardware.vibrator-service.blanc"
++
++#include "BlancVibrator.h"
++
++#include <android-base/logging.h>
++#include <android-base/stringprintf.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <cstring>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace aidl::android::hardware::vibrator::blanc {
++
++using ::ndk::ScopedAStatus;
++
++namespace {
++
++constexpr const char* kHalSocketPath = "/run/robot-bridge/hal.sock";
++constexpr int32_t kMaxWireDurationMs = 5000;
++constexpr int kSocketTimeoutMs = 150;
++
++float strengthToScale(EffectStrength strength, bool* valid) {
++    *valid = true;
++    switch (strength) {
++        case EffectStrength::LIGHT:
++            return 0.40f;
++        case EffectStrength::MEDIUM:
++            return 0.70f;
++        case EffectStrength::STRONG:
++            return 1.00f;
++        default:
++            *valid = false;
++            return 0.70f;
++    }
++}
++
++int connectHalSock(int timeoutMs) {
++    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) return -1;
++
++    struct timeval tv {};
++    tv.tv_sec = timeoutMs / 1000;
++    tv.tv_usec = (timeoutMs % 1000) * 1000;
++    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    std::strncpy(addr.sun_path, kHalSocketPath, sizeof(addr.sun_path) - 1);
++    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++        ::close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++bool writeAll(int fd, const std::string& data) {
++    size_t off = 0;
++    while (off < data.size()) {
++        ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (n == 0) return false;
++        off += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++bool readLine(int fd, std::string* out) {
++    out->clear();
++    char ch = 0;
++    while (out->size() < 4096) {
++        ssize_t n = ::recv(fd, &ch, 1, 0);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (n == 0) return !out->empty();
++        if (ch == '\n') return true;
++        if (ch != '\r') out->push_back(ch);
++    }
++    return true;
++}
++
++}  // namespace
++
++BlancVibrator::BlancVibrator() {
++    mWorker = std::thread(&BlancVibrator::workerLoop, this);
++}
++
++BlancVibrator::~BlancVibrator() {
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mRunning = false;
++        ++mGeneration;
++    }
++    mCv.notify_all();
++    if (mWorker.joinable()) {
++        mWorker.join();
++    }
++    closeSocket();
++}
++
++void BlancVibrator::closeSocket() {
++    if (mSockFd >= 0) {
++        ::close(mSockFd);
++        mSockFd = -1;
++    }
++}
++
++void BlancVibrator::fireCallback(const std::shared_ptr<IVibratorCallback>& cb) {
++    if (!cb) return;
++    ScopedAStatus st = cb->onComplete();
++    if (!st.isOk()) {
++        LOG(WARNING) << "IVibratorCallback::onComplete failed: " << st.getDescription();
++    }
++}
++
++bool BlancVibrator::sendHalRpc(const std::string& jsonLine) {
++    for (int attempt = 0; attempt < 2; ++attempt) {
++        if (mSockFd < 0) {
++            mSockFd = connectHalSock(kSocketTimeoutMs);
++            if (mSockFd < 0) {
++                if (!mLoggedUnavailable) {
++                    LOG(INFO) << "hal.sock unavailable for haptics (non-fatal, running gracefully)";
++                    mLoggedUnavailable = true;
++                }
++                return false;
++            }
++        }
++        std::string resp;
++        if (writeAll(mSockFd, jsonLine) && readLine(mSockFd, &resp)) {
++            if (resp.find("\"ok\":true") != std::string::npos) {
++                mLoggedUnavailable = false;
++                return true;
++            }
++            if (!mLoggedUnavailable) {
++                LOG(INFO) << "Host haptics unavailable or rejected (" << resp
++                          << "); continuing gracefully without blocking";
++                mLoggedUnavailable = true;
++            }
++            return false;
++        }
++        closeSocket();
++    }
++    return false;
++}
++
++void BlancVibrator::sendVibratePulse(int32_t durationMs, float amplitude) {
++    int32_t clampedDur = std::clamp(durationMs, 1, kMaxWireDurationMs);
++    float clampedAmp = std::clamp(amplitude, 0.01f, 1.0f);
++    std::string req = ::android::base::StringPrintf(
++            "{\"id\":%u,\"cmd\":\"haptics_vibrate\",\"durationMs\":%d,\"amplitude\":%.3f}\n",
++            mNextRpcId++, clampedDur, clampedAmp);
++    (void)sendHalRpc(req);
++}
++
++void BlancVibrator::sendStop() {
++    std::string req =
++            ::android::base::StringPrintf("{\"id\":%u,\"cmd\":\"haptics_stop\"}\n", mNextRpcId++);
++    (void)sendHalRpc(req);
++}
++
++void BlancVibrator::workerLoop() {
++    while (true) {
++        WorkItem item;
++        {
++            std::unique_lock<std::mutex> lock(mMutex);
++            mCv.wait(lock, [this]() { return !mRunning || mHasPending; });
++            if (!mRunning) break;
++            item = std::move(mPending);
++            mHasPending = false;
++        }
++
++        if (item.stopOnly) {
++            sendStop();
++            continue;
++        }
++
++        bool cancelled = false;
++        for (const auto& step : item.steps) {
++            if (step.delayBeforeMs > 0) {
++                std::unique_lock<std::mutex> lock(mMutex);
++                bool interrupted = mCv.wait_for(
++                        lock, std::chrono::milliseconds(step.delayBeforeMs),
++                        [this, gen = item.generation]() {
++                            return !mRunning || mGeneration != gen;
++                        });
++                if (interrupted) {
++                    cancelled = true;
++                    break;
++                }
++            }
++
++            if (step.durationMs > 0) {
++                sendVibratePulse(step.durationMs, step.amplitude);
++                std::unique_lock<std::mutex> lock(mMutex);
++                bool interrupted = mCv.wait_for(
++                        lock, std::chrono::milliseconds(step.durationMs),
++                        [this, gen = item.generation]() {
++                            return !mRunning || mGeneration != gen;
++                        });
++                if (interrupted) {
++                    cancelled = true;
++                    break;
++                }
++            }
++        }
++
++        if (!cancelled) {
++            std::shared_ptr<IVibratorCallback> cbToNotify;
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (mGeneration == item.generation && mActiveCallback == item.callback) {
++                    cbToNotify = std::move(mActiveCallback);
++                }
++            }
++            fireCallback(cbToNotify);
++        }
++    }
++    closeSocket();
++}
++
++ScopedAStatus BlancVibrator::getCapabilities(int32_t* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    *_aidl_return = static_cast<int32_t>(IVibrator::CAP_ON_CALLBACK) |
++                    static_cast<int32_t>(IVibrator::CAP_PERFORM_CALLBACK) |
++                    static_cast<int32_t>(IVibrator::CAP_AMPLITUDE_CONTROL);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancVibrator::off() {
++    std::shared_ptr<IVibratorCallback> prevCb;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        ++mGeneration;
++        prevCb = std::move(mActiveCallback);
++        mPending = WorkItem{};
++        mPending.generation = mGeneration;
++        mPending.stopOnly = true;
++        mHasPending = true;
++    }
++    mCv.notify_all();
++    // Per IVibrator.aidl, canceling a vibration with a callback must still invoke onComplete()
++    fireCallback(prevCb);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancVibrator::on(int32_t in_timeoutMs,
++                                const std::shared_ptr<IVibratorCallback>& in_callback) {
++    if (in_timeoutMs <= 0) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
++                                                           "timeoutMs must be positive");
++    }
++
++    std::shared_ptr<IVibratorCallback> prevCb;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        ++mGeneration;
++        prevCb = std::move(mActiveCallback);
++        mActiveCallback = in_callback;
++
++        WorkItem work;
++        work.generation = mGeneration;
++        work.stopOnly = false;
++        work.callback = in_callback;
++        work.steps.push_back(PulseStep{0, in_timeoutMs, mAmplitude});
++        mPending = std::move(work);
++        mHasPending = true;
++    }
++    mCv.notify_all();
++    fireCallback(prevCb);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancVibrator::perform(Effect in_effect, EffectStrength in_strength,
++                                     const std::shared_ptr<IVibratorCallback>& in_callback,
++                                     int32_t* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++
++    bool validStrength = false;
++    float amp = strengthToScale(in_strength, &validStrength);
++    if (!validStrength) {
++        return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++    }
++
++    std::vector<PulseStep> steps;
++    int32_t totalDurationMs = 0;
++
++    switch (in_effect) {
++        case Effect::TEXTURE_TICK:
++            steps.push_back(PulseStep{0, 8, std::clamp(amp * 0.7f, 0.2f, 0.8f)});
++            totalDurationMs = 8;
++            break;
++        case Effect::TICK:
++            steps.push_back(PulseStep{0, 12, std::clamp(amp * 0.85f, 0.25f, 0.9f)});
++            totalDurationMs = 12;
++            break;
++        case Effect::POP:
++            steps.push_back(PulseStep{0, 18, amp});
++            totalDurationMs = 18;
++            break;
++        case Effect::CLICK:
++            steps.push_back(PulseStep{0, 20, amp});
++            totalDurationMs = 20;
++            break;
++        case Effect::HEAVY_CLICK:
++            steps.push_back(PulseStep{0, 30, std::clamp(amp * 1.15f, 0.4f, 1.0f)});
++            totalDurationMs = 30;
++            break;
++        case Effect::THUD:
++            steps.push_back(PulseStep{0, 35, std::clamp(amp * 0.95f, 0.35f, 1.0f)});
++            totalDurationMs = 35;
++            break;
++        case Effect::DOUBLE_CLICK:
++            steps.push_back(PulseStep{0, 18, amp});
++            steps.push_back(PulseStep{60, 18, amp});
++            totalDurationMs = 96;
++            break;
++        default:
++            return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++    }
++
++    std::shared_ptr<IVibratorCallback> prevCb;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        ++mGeneration;
++        prevCb = std::move(mActiveCallback);
++        mActiveCallback = in_callback;
++
++        WorkItem work;
++        work.generation = mGeneration;
++        work.stopOnly = false;
++        work.callback = in_callback;
++        work.steps = std::move(steps);
++        mPending = std::move(work);
++        mHasPending = true;
++    }
++    mCv.notify_all();
++    fireCallback(prevCb);
++
++    *_aidl_return = totalDurationMs;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancVibrator::getSupportedEffects(std::vector<Effect>* _aidl_return) {
++    if (_aidl_return == nullptr) {
++        return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    *_aidl_return = {
++            Effect::CLICK,
++            Effect::DOUBLE_CLICK,
++            Effect::TICK,
++            Effect::THUD,
++            Effect::POP,
++            Effect::HEAVY_CLICK,
++            Effect::TEXTURE_TICK,
++    };
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancVibrator::setAmplitude(float in_amplitude) {
++    if (!(in_amplitude > 0.0f && in_amplitude <= 1.0f)) {
++        return ScopedAStatus::fromExceptionCodeWithMessage(
++                EX_ILLEGAL_ARGUMENT, "amplitude must be in (0.0, 1.0]");
++    }
++    std::lock_guard<std::mutex> lock(mMutex);
++    mAmplitude = in_amplitude;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus BlancVibrator::setExternalControl(bool) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getCompositionDelayMax(int32_t*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getCompositionSizeMax(int32_t*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getSupportedPrimitives(std::vector<CompositePrimitive>*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getPrimitiveDuration(CompositePrimitive, int32_t*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::compose(const std::vector<CompositeEffect>&,
++                                     const std::shared_ptr<IVibratorCallback>&) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getSupportedAlwaysOnEffects(std::vector<Effect>*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::alwaysOnEnable(int32_t, Effect, EffectStrength) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::alwaysOnDisable(int32_t) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getResonantFrequency(float*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getQFactor(float*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getFrequencyResolution(float*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getFrequencyMinimum(float*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getBandwidthAmplitudeMap(std::vector<float>*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getPwlePrimitiveDurationMax(int32_t*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getPwleCompositionSizeMax(int32_t*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getSupportedBraking(std::vector<Braking>*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::composePwle(const std::vector<PrimitivePwle>&,
++                                         const std::shared_ptr<IVibratorCallback>&) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::performVendorEffect(const VendorEffect&,
++                                                 const std::shared_ptr<IVibratorCallback>&) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getFrequencyToOutputAccelerationMap(
++        std::vector<FrequencyAccelerationMapEntry>*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getPwleV2PrimitiveDurationMaxMillis(int32_t*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getPwleV2CompositionSizeMax(int32_t*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::getPwleV2PrimitiveDurationMinMillis(int32_t*) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++ScopedAStatus BlancVibrator::composePwleV2(const CompositePwleV2&,
++                                           const std::shared_ptr<IVibratorCallback>&) {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++}  // namespace aidl::android::hardware::vibrator::blanc
+diff --git a/vibrator/BlancVibrator.h b/vibrator/BlancVibrator.h
+new file mode 100644
+index 0000000..0f9a640
+--- /dev/null
++++ b/vibrator/BlancVibrator.h
+@@ -0,0 +1,114 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Android Vibrator AIDL V3 HAL bridging vibration & haptic effects to host
++ * robot-linux-bridge (/run/robot-bridge/hal.sock: haptics_vibrate / haptics_stop).
++ * All bridge I/O runs asynchronously on a dedicated worker thread so UI and
++ * VibratorManagerService binder threads never block or fail even when host
++ * haptics hardware is absent.
++ */
++
++#pragma once
++
++#include <aidl/android/hardware/vibrator/BnVibrator.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace aidl::android::hardware::vibrator::blanc {
++
++class BlancVibrator final : public BnVibrator {
++  public:
++    BlancVibrator();
++    ~BlancVibrator() override;
++
++    ndk::ScopedAStatus getCapabilities(int32_t* _aidl_return) override;
++    ndk::ScopedAStatus off() override;
++    ndk::ScopedAStatus on(int32_t in_timeoutMs,
++                          const std::shared_ptr<IVibratorCallback>& in_callback) override;
++    ndk::ScopedAStatus perform(Effect in_effect, EffectStrength in_strength,
++                               const std::shared_ptr<IVibratorCallback>& in_callback,
++                               int32_t* _aidl_return) override;
++    ndk::ScopedAStatus getSupportedEffects(std::vector<Effect>* _aidl_return) override;
++    ndk::ScopedAStatus setAmplitude(float in_amplitude) override;
++    ndk::ScopedAStatus setExternalControl(bool in_enabled) override;
++    ndk::ScopedAStatus getCompositionDelayMax(int32_t* _aidl_return) override;
++    ndk::ScopedAStatus getCompositionSizeMax(int32_t* _aidl_return) override;
++    ndk::ScopedAStatus getSupportedPrimitives(
++            std::vector<CompositePrimitive>* _aidl_return) override;
++    ndk::ScopedAStatus getPrimitiveDuration(CompositePrimitive in_primitive,
++                                            int32_t* _aidl_return) override;
++    ndk::ScopedAStatus compose(const std::vector<CompositeEffect>& in_composite,
++                               const std::shared_ptr<IVibratorCallback>& in_callback) override;
++    ndk::ScopedAStatus getSupportedAlwaysOnEffects(std::vector<Effect>* _aidl_return) override;
++    ndk::ScopedAStatus alwaysOnEnable(int32_t in_id, Effect in_effect,
++                                      EffectStrength in_strength) override;
++    ndk::ScopedAStatus alwaysOnDisable(int32_t in_id) override;
++    ndk::ScopedAStatus getResonantFrequency(float* _aidl_return) override;
++    ndk::ScopedAStatus getQFactor(float* _aidl_return) override;
++    ndk::ScopedAStatus getFrequencyResolution(float* _aidl_return) override;
++    ndk::ScopedAStatus getFrequencyMinimum(float* _aidl_return) override;
++    ndk::ScopedAStatus getBandwidthAmplitudeMap(std::vector<float>* _aidl_return) override;
++    ndk::ScopedAStatus getPwlePrimitiveDurationMax(int32_t* _aidl_return) override;
++    ndk::ScopedAStatus getPwleCompositionSizeMax(int32_t* _aidl_return) override;
++    ndk::ScopedAStatus getSupportedBraking(std::vector<Braking>* _aidl_return) override;
++    ndk::ScopedAStatus composePwle(
++            const std::vector<PrimitivePwle>& in_composite,
++            const std::shared_ptr<IVibratorCallback>& in_callback) override;
++    ndk::ScopedAStatus performVendorEffect(
++            const VendorEffect& in_vendorEffect,
++            const std::shared_ptr<IVibratorCallback>& in_callback) override;
++    ndk::ScopedAStatus getFrequencyToOutputAccelerationMap(
++            std::vector<FrequencyAccelerationMapEntry>* _aidl_return) override;
++    ndk::ScopedAStatus getPwleV2PrimitiveDurationMaxMillis(int32_t* _aidl_return) override;
++    ndk::ScopedAStatus getPwleV2CompositionSizeMax(int32_t* _aidl_return) override;
++    ndk::ScopedAStatus getPwleV2PrimitiveDurationMinMillis(int32_t* _aidl_return) override;
++    ndk::ScopedAStatus composePwleV2(
++            const CompositePwleV2& in_composite,
++            const std::shared_ptr<IVibratorCallback>& in_callback) override;
++
++  private:
++    struct PulseStep {
++        int32_t delayBeforeMs = 0;
++        int32_t durationMs = 0;
++        float amplitude = 0.7f;
++    };
++
++    struct WorkItem {
++        uint64_t generation = 0;
++        bool stopOnly = false;
++        std::vector<PulseStep> steps;
++        std::shared_ptr<IVibratorCallback> callback;
++    };
++
++    void workerLoop();
++    bool sendHalRpc(const std::string& jsonLine);
++    void sendVibratePulse(int32_t durationMs, float amplitude);
++    void sendStop();
++    void closeSocket();
++    static void fireCallback(const std::shared_ptr<IVibratorCallback>& cb);
++
++    std::mutex mMutex;
++    std::condition_variable mCv;
++    bool mRunning = true;
++    uint64_t mGeneration = 0;
++    float mAmplitude = 0.7f;
++    bool mHasPending = false;
++    WorkItem mPending;
++    std::shared_ptr<IVibratorCallback> mActiveCallback;
++
++    // Owned exclusively by worker thread
++    int mSockFd = -1;
++    uint32_t mNextRpcId = 1;
++    bool mLoggedUnavailable = false;
++    std::thread mWorker;
++};
++
++}  // namespace aidl::android::hardware::vibrator::blanc
+diff --git a/vibrator/service.cpp b/vibrator/service.cpp
+new file mode 100644
+index 0000000..a81c553
+--- /dev/null
++++ b/vibrator/service.cpp
+@@ -0,0 +1,34 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "android.hardware.vibrator-service.blanc"
++
++#include "BlancVibrator.h"
++
++#include <android-base/logging.h>
++#include <android/binder_manager.h>
++#include <android/binder_process.h>
++
++#include <cstdlib>
++#include <string>
++
++int main() {
++    ::android::base::InitLogging(nullptr, ::android::base::LogdLogger(::android::base::SYSTEM));
++    ::android::base::SetDefaultTag("blanc-vibrator-hal");
++
++    ABinderProcess_setThreadPoolMaxThreadCount(2);
++
++    auto vib = ndk::SharedRefBase::make<
++            aidl::android::hardware::vibrator::blanc::BlancVibrator>();
++    const std::string instance =
++            std::string(aidl::android::hardware::vibrator::blanc::BlancVibrator::descriptor) +
++            "/default";
++    binder_status_t status = AServiceManager_addService(vib->asBinder().get(), instance.c_str());
++    CHECK_EQ(status, STATUS_OK) << "Failed to register " << instance;
++
++    LOG(INFO) << "Registered blanc Vibrator AIDL V3 HAL: " << instance;
++    ABinderProcess_joinThreadPool();
++    return EXIT_FAILURE;
++}
+diff --git a/vibrator/vibrator-blanc.rc b/vibrator/vibrator-blanc.rc
+new file mode 100644
+index 0000000..8f26aae
+--- /dev/null
++++ b/vibrator/vibrator-blanc.rc
+@@ -0,0 +1,5 @@
++service vendor.vibrator-blanc /vendor/bin/hw/android.hardware.vibrator-service.blanc
++    class hal
++    user system
++    group system
++    interface aidl android.hardware.vibrator.IVibrator/default
+diff --git a/vibrator/vibrator-blanc.xml b/vibrator/vibrator-blanc.xml
+new file mode 100644
+index 0000000..6531432
+--- /dev/null
++++ b/vibrator/vibrator-blanc.xml
+@@ -0,0 +1,7 @@
++<manifest version="1.0" type="device">
++    <hal format="aidl">
++        <name>android.hardware.vibrator</name>
++        <version>3</version>
++        <fqname>IVibrator/default</fqname>
++    </hal>
++</manifest>

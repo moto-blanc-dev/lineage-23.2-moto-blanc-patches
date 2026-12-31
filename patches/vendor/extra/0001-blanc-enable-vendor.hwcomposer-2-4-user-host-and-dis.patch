@@ -1,0 +1,38 @@
+From 257e96f0ee2854b4973d63515381c6b0e8e8c45e Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:50:18 +0800
+Subject: [PATCH] blanc: enable vendor.hwcomposer-2-4 (user host) and disable
+ 2-1
+
+---
+ rootdir/etc/init.waydroid.rc | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/rootdir/etc/init.waydroid.rc b/rootdir/etc/init.waydroid.rc
+index 6201145..1c06cc9 100644
+--- a/rootdir/etc/init.waydroid.rc
++++ b/rootdir/etc/init.waydroid.rc
+@@ -47,16 +47,20 @@ service vendor.hwcomposer-2-1 /vendor/bin/hw/android.hardware.graphics.composer@
+     capabilities SYS_NICE
+     onrestart restart surfaceflinger
+     task_profiles ServiceCapacityLow
++    disabled
+ 
+ service vendor.hwcomposer-2-4 /vendor/bin/hw/android.hardware.graphics.composer@2.4-service
+     override
++    interface android.hardware.graphics.composer@2.1::IComposer default
++    interface android.hardware.graphics.composer@2.2::IComposer default
++    interface android.hardware.graphics.composer@2.3::IComposer default
++    interface android.hardware.graphics.composer@2.4::IComposer default
+     class hal animation
+-    user system
+-    group graphics drmrpc
++    user host
++    group system graphics drmrpc input
+     capabilities SYS_NICE
+     onrestart restart surfaceflinger
+     task_profiles ServiceCapacityLow
+-    disabled
+ 
+ service vendor.camera-provider-2-4 /vendor/bin/hw/android.hardware.camera.provider@2.4-service
+     override

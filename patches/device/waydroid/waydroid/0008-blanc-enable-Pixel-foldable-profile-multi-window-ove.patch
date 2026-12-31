@@ -1,0 +1,105 @@
+From 0407e9867242aebc0d85ffe3e90793645c78e0fa Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 20:02:47 +0800
+Subject: [PATCH 08/17] blanc: enable Pixel foldable profile, multi-window
+ overlays, and inner-screen Desktop Windowing
+
+---
+ device.mk                                     |  4 +--
+ .../base/core/res/res/values/config.xml       | 29 +++++++++++++++++++
+ .../Settings/res/values-zh-rCN/config.xml     | 11 +++++++
+ .../apps/Settings/res/values/config.xml       | 12 ++++++++
+ 4 files changed, 54 insertions(+), 2 deletions(-)
+ create mode 100644 overlay/packages/apps/Settings/res/values-zh-rCN/config.xml
+ create mode 100644 overlay/packages/apps/Settings/res/values/config.xml
+
+diff --git a/device.mk b/device.mk
+index 96ccd4e..2884d4d 100644
+--- a/device.mk
++++ b/device.mk
+@@ -24,8 +24,8 @@ else
+ # Inherit from aosp products.
+ $(call inherit-product, $(SRC_TARGET_DIR)/product/full_base.mk)
+ 
+-# Inherit some common ROM stuff (full phone + telephony for blanc foldable)
+-$(call inherit-product-if-exists, vendor/lineage/config/common_full_phone.mk)
++# Inherit LineageOS book-style foldable + telephony + large-screen stack (Pixel Fold style)
++$(call inherit-product-if-exists, vendor/lineage/config/common_full_foldable_book_telephony.mk)
+ $(call inherit-product-if-exists, vendor/bliss/config/common_full_phone.mk)
+ endif
+ 
+diff --git a/overlay/frameworks/base/core/res/res/values/config.xml b/overlay/frameworks/base/core/res/res/values/config.xml
+index 51fb9fb..f33ddc0 100644
+--- a/overlay/frameworks/base/core/res/res/values/config.xml
++++ b/overlay/frameworks/base/core/res/res/values/config.xml
+@@ -61,6 +61,35 @@
+     <bool name="config_windowManagerPauseRotationWhenUnfolding">true</bool>
+     <integer name="config_pauseRotationWhenUnfolding_displaySwitchTimeout">800</integer>
+ 
++    <!-- Pixel book-style foldable multi-window, split-screen, posture & AppCompat defaults -->
++    <bool name="config_leftRightSplitInPortrait">true</bool>
++    <bool name="config_decoupleStatusBarAndDisplayCutoutFromScreenSize">true</bool>
++    <string name="config_display_features" translatable="false">fold-[1116,0,1116,2484]</string>
++    <string-array name="config_device_state_postures" translatable="false">
++        <item>0:1</item> <!-- CLOSED -> COMMON_STATE_NO_FOLDING_FEATURES -->
++        <item>2:3</item> <!-- OPENED -> COMMON_STATE_FLAT -->
++    </string-array>
++    <string-array name="config_perDeviceStateRotationLockDefaults" translatable="false">
++        <item>0:1</item> <!-- FOLDED -> LOCKED -->
++        <item>2:2</item> <!-- UNFOLDED -> UNLOCKED -->
++    </string-array>
++
++    <!-- Per-app Aspect Ratio override & Letterbox AppCompat (Pixel Fold style) -->
++    <bool name="config_appCompatUserAppAspectRatioSettingsIsEnabled">true</bool>
++    <bool name="config_appCompatUserAppAspectRatioFullscreenIsEnabled">true</bool>
++    <bool name="config_letterboxIsDisplayAspectRatioForFixedOrientationLetterboxEnabled">true</bool>
++    <bool name="config_letterboxIsHorizontalReachabilityEnabled">true</bool>
++    <bool name="config_letterboxIsVerticalReachabilityEnabled">true</bool>
++    <bool name="config_letterboxIsSplitScreenAspectRatioForUnresizableAppsEnabled">true</bool>
++    <integer name="config_letterboxActivityCornersRadius">-1</integer>
++    <integer name="config_letterboxBackgroundType">3</integer>
++
++    <!-- Native Android 16 Desktop Windowing on unfolded large inner display (>=600dp) -->
++    <bool name="config_isDesktopModeSupported">true</bool>
++    <bool name="config_canInternalDisplayHostDesktops">true</bool>
++    <bool name="config_isDesktopModeDevOptionSupported">true</bool>
++    <bool name="config_dragToMaximizeInDesktopMode">true</bool>
++
+     <!-- Mainline Linux 7.4 uses /sys/class/udc/<controller>/state instead of legacy android_usb -->
+     <bool name="config_enableUdcSysfsUsbStateUpdate">true</bool>
+ </resources>
+diff --git a/overlay/packages/apps/Settings/res/values-zh-rCN/config.xml b/overlay/packages/apps/Settings/res/values-zh-rCN/config.xml
+new file mode 100644
+index 0000000..6733013
+--- /dev/null
++++ b/overlay/packages/apps/Settings/res/values-zh-rCN/config.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++     SPDX-License-Identifier: Apache-2.0
++-->
++<resources>
++    <string-array name="config_settableAutoRotationDeviceStatesDescriptions">
++        <item>折叠时自动旋转</item>
++        <item>展开时自动旋转</item>
++    </string-array>
++</resources>
+diff --git a/overlay/packages/apps/Settings/res/values/config.xml b/overlay/packages/apps/Settings/res/values/config.xml
+new file mode 100644
+index 0000000..d84d491
+--- /dev/null
++++ b/overlay/packages/apps/Settings/res/values/config.xml
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++     SPDX-License-Identifier: Apache-2.0
++-->
++<resources>
++    <!-- Descriptions matching config_perDeviceStateRotationLockDefaults ([0=CLOSED, 2=OPENED]) -->
++    <string-array name="config_settableAutoRotationDeviceStatesDescriptions">
++        <item>Auto-rotate when folded</item>
++        <item>Auto-rotate when unfolded</item>
++    </string-array>
++</resources>

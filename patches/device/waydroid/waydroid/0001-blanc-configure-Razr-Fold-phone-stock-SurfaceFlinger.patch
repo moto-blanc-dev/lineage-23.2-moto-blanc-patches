@@ -1,0 +1,251 @@
+From bdc17d7b105d2e1665add0af9272a238911a1ff8 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 12:11:45 +0800
+Subject: [PATCH 01/17] blanc: configure Razr Fold phone, stock SurfaceFlinger,
+ Adreno 829 MSM, lockscreen, and no Updater
+
+---
+ configs/external_camera_config.xml            | 21 +++++++--
+ device.mk                                     | 47 +++++++++++--------
+ manifest.xml                                  |  5 +-
+ .../base/core/res/res/values/config.xml       | 19 +++++---
+ .../SettingsProvider/res/values/config.xml    |  4 +-
+ waydroid_arm64_only/BoardConfig.mk            |  5 +-
+ .../lineage_waydroid_arm64_only.mk            |  6 +--
+ 7 files changed, 69 insertions(+), 38 deletions(-)
+
+diff --git a/configs/external_camera_config.xml b/configs/external_camera_config.xml
+index 7b4a45d..85c05a0 100644
+--- a/configs/external_camera_config.xml
++++ b/configs/external_camera_config.xml
+@@ -5,9 +5,24 @@
+ 
+ <ExternalCamera>
+     <Provider>
+-        <ignore> <!-- Internal video devices to be ignored by external camera HAL -->
+-            <!-- <id>0</id> -->
+-            <!-- <id>1</id> -->
++        <ignore> <!-- Ignore qcom-camss & qcom-iris nodes owned by WirePlumber (avoid EBUSY) -->
++            <id>0</id>
++            <id>1</id>
++            <id>2</id>
++            <id>3</id>
++            <id>4</id>
++            <id>5</id>
++            <id>6</id>
++            <id>7</id>
++            <id>8</id>
++            <id>9</id>
++            <id>10</id>
++            <id>11</id>
++            <id>12</id>
++            <id>13</id>
++            <id>14</id>
++            <id>15</id>
++            <id>16</id>
+         </ignore>
+     </Provider>
+     <!-- See ExternalCameraUtils.cpp for default values of Device configurations below -->
+diff --git a/device.mk b/device.mk
+index 0d31d99..c955d6a 100644
+--- a/device.mk
++++ b/device.mk
+@@ -24,9 +24,9 @@ else
+ # Inherit from aosp products.
+ $(call inherit-product, $(SRC_TARGET_DIR)/product/full_base.mk)
+ 
+-# Inherit some common ROM stuff
+-$(call inherit-product-if-exists, vendor/lineage/config/common_full_tablet_wifionly.mk)
+-$(call inherit-product-if-exists, vendor/bliss/config/common_full_tablet_wifionly.mk)
++# Inherit some common ROM stuff (full phone + telephony for blanc foldable)
++$(call inherit-product-if-exists, vendor/lineage/config/common_full_phone.mk)
++$(call inherit-product-if-exists, vendor/bliss/config/common_full_phone.mk)
+ endif
+ 
+ $(call inherit-product, $(SRC_TARGET_DIR)/product/product_launched_with_p.mk)
+@@ -76,7 +76,7 @@ PRODUCT_PACKAGES += \
+ USE_CAMERA_V4L2_HAL := true
+ 
+ PRODUCT_PACKAGES += \
+-    android.hardware.camera.provider@2.7-external-service \
++    android.hardware.camera.provider-V1-external-service \
+     camera.v4l2
+ 
+ PRODUCT_COPY_FILES += \
+@@ -89,9 +89,8 @@ PRODUCT_PACKAGES += \
+     android.hardware.graphics.mapper@2.0-impl-2.1 \
+     vendor.waydroid.task@1.0-service
+ 
+-# One Wayland client in place of SurfaceFlinger and the composer HAL.
+-# Set this to false to keep the stock pair.
+-WAYDROID_NATIVE_COMPOSITOR ?= true
++# Keep 100% original Android SurfaceFlinger + Waydroid hwcomposer on blanc
++WAYDROID_NATIVE_COMPOSITOR ?= false
+ ifeq ($(WAYDROID_NATIVE_COMPOSITOR),true)
+ PRODUCT_PACKAGES += \
+     waydroid-compositor
+@@ -141,20 +140,18 @@ PRODUCT_PACKAGES += \
+     libGLESv2_mesa \
+     libgallium_dri \
+     libgbm_mesa_wrapper \
+-    vulkan.lvp \
+-    vulkan.virtio
++    vulkan.lvp
+ 
+ ifneq ($(filter %_x86 %_x86_64,$(TARGET_PRODUCT)),)
+ PRODUCT_PACKAGES += \
++    vulkan.virtio \
+     vulkan.intel \
+     vulkan.intel_hasvk \
+     vulkan.radeon \
+     vulkan.nouveau
+ else
+ PRODUCT_PACKAGES += \
+-    vulkan.freedreno \
+-    vulkan.broadcom \
+-    vulkan.panfrost
++    vulkan.freedreno
+ endif
+ 
+ PRODUCT_COPY_FILES += \
+@@ -274,11 +271,6 @@ DEVICE_PACKAGE_OVERLAYS += \
+     $(LOCAL_PATH)/overlay \
+     $(LOCAL_PATH)/overlay-lineage
+ 
+-ifneq ($(PRODUCT_IS_ATV),true)
+-DEVICE_PACKAGE_OVERLAYS += \
+-    $(LOCAL_PATH)/overlay-tablet
+-endif
+-
+ # Permissions
+ PRODUCT_COPY_FILES += \
+     $(LOCAL_PATH)/configs/empty_permission.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions.disabled/empty_permission.xml \
+@@ -296,6 +288,10 @@ PRODUCT_COPY_FILES += \
+     frameworks/native/data/etc/android.hardware.sensor.gyroscope.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.gyroscope.xml \
+     frameworks/native/data/etc/android.hardware.sensor.light.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.light.xml \
+     frameworks/native/data/etc/android.hardware.sensor.proximity.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.proximity.xml \
++    frameworks/native/data/etc/android.hardware.sensor.hinge_angle.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.hinge_angle.xml \
++    frameworks/native/data/etc/android.hardware.fingerprint.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.fingerprint.xml \
++    frameworks/native/data/etc/android.hardware.telephony.gsm.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.gsm.xml \
++    frameworks/native/data/etc/android.hardware.telephony.ims.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.ims.xml \
+     frameworks/native/data/etc/android.hardware.sensor.relative_humidity.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.relative_humidity.xml \
+     frameworks/native/data/etc/android.hardware.touchscreen.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.xml \
+     frameworks/native/data/etc/android.hardware.usb.accessory.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.usb.accessory.xml \
+@@ -342,9 +338,22 @@ $(call inherit-product-if-exists, vendor/intel/proprietary/houdini/native_bridge
+ PRODUCT_SYSTEM_DEFAULT_PROPERTIES += persist.sys.nativebridge=1
+ endif
+ 
+-# Updater
++# Biometrics (Goodix fprintd side-mounted fingerprint bridge for blanc) & Phone Dialer
+ PRODUCT_PACKAGES += \
+-    WaydroidUpdater
++    android.hardware.biometrics.fingerprint-service.blanc \
++    Dialer
++
++# Blanc mainline Linux defaults
++PRODUCT_PROPERTY_OVERRIDES += \
++    ro.blanc.phone=1 \
++    ro.sf.lcd_density=420 \
++    persist.waydroid.suspend=false \
++    persist.waydroid.multi_windows=false \
++    ro.hardware.gralloc=minigbm_gbm_mesa \
++    ro.hardware.egl=mesa \
++    ro.hardware.vulkan=freedreno \
++    ro.hardware.hwcomposer=waydroid \
++    gralloc.gbm.device=/dev/dri/renderD128
+ 
+ # DocumentsUI
+ PRODUCT_PACKAGES += \
+diff --git a/manifest.xml b/manifest.xml
+index af1bce4..1ff948b 100644
+--- a/manifest.xml
++++ b/manifest.xml
+@@ -53,10 +53,9 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+             <instance>default</instance>
+         </interface>
+     </hal>
+-    <hal format="hidl">
++    <hal format="aidl">
+         <name>android.hardware.camera.provider</name>
+-        <transport>hwbinder</transport>
+-        <version>2.7</version>
++        <version>1</version>
+         <interface>
+             <name>ICameraProvider</name>
+             <instance>external/0</instance>
+diff --git a/overlay/frameworks/base/core/res/res/values/config.xml b/overlay/frameworks/base/core/res/res/values/config.xml
+index e3dd341..9f2c366 100644
+--- a/overlay/frameworks/base/core/res/res/values/config.xml
++++ b/overlay/frameworks/base/core/res/res/values/config.xml
+@@ -29,11 +29,18 @@
+          screen -->
+     <integer name="config_maxUiWidth">0</integer>
+ 
+-    <!-- The host owns the lock screen. A guest keyguard only blocks app windows after a wake. -->
+-    <bool name="config_disableLockscreenByDefault">true</bool>
++    <!-- Enable real Android SystemUI lockscreen (backed by PAM + fprintd on blanc) -->
++    <bool name="config_disableLockscreenByDefault">false</bool>
+ 
+-    <!-- The host warns about its own battery. -1 keeps every level above the guest's low and
+-         critical thresholds; the low level is clamped up to the critical one, so set both. -->
+-    <integer name="config_criticalBatteryWarningLevel">-1</integer>
+-    <integer name="config_lowBatteryWarningLevel">-1</integer>
++    <!-- Real battery warnings driven by mainline UPower/Health HAL -->
++    <integer name="config_criticalBatteryWarningLevel">5</integer>
++    <integer name="config_lowBatteryWarningLevel">15</integer>
++
++    <!-- Default to gesture navigation on Razr Fold -->
++    <integer name="config_navBarInteractionMode">2</integer>
++
++    <!-- Default outer DSI-1 punch-hole cutout (1080x2520: 502,0,76,116);
++         dynamically switched to inner DSI-2 (2080,0,152,116) when unfolded -->
++    <string translatable="false" name="config_mainBuiltInDisplayCutout">@left M 502,0 L 578,0 L 578,116 L 502,116 Z</string>
++    <bool name="config_fillMainBuiltInDisplayCutout">false</bool>
+ </resources>
+diff --git a/overlay/frameworks/base/packages/SettingsProvider/res/values/config.xml b/overlay/frameworks/base/packages/SettingsProvider/res/values/config.xml
+index 8986556..756aebe 100644
+--- a/overlay/frameworks/base/packages/SettingsProvider/res/values/config.xml
++++ b/overlay/frameworks/base/packages/SettingsProvider/res/values/config.xml
+@@ -18,8 +18,8 @@
+ -->
+ 
+ <resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+-    <!-- Disable the lockscreen -->
+-    <bool name="def_lockscreen_disabled">true</bool>
++    <!-- Keep native Android lockscreen enabled on blanc -->
++    <bool name="def_lockscreen_disabled">false</bool>
+ 
+     <!-- Allow users to use both the on-screen keyboard, as well as a real
+          keyboard -->
+diff --git a/waydroid_arm64_only/BoardConfig.mk b/waydroid_arm64_only/BoardConfig.mk
+index e3a7745..3be38c6 100644
+--- a/waydroid_arm64_only/BoardConfig.mk
++++ b/waydroid_arm64_only/BoardConfig.mk
+@@ -32,8 +32,9 @@ TARGET_2ND_CPU_VARIANT :=
+ AUDIOSERVER_MULTILIB := first
+ 
+ ifneq ($(TARGET_USE_MESA),false)
+-BOARD_MESA3D_GALLIUM_DRIVERS += asahi freedreno v3d vc4 etnaviv nouveau tegra panfrost lima
+-BOARD_MESA3D_VULKAN_DRIVERS += asahi broadcom freedreno panfrost
++BOARD_MESA3D_GALLIUM_DRIVERS := freedreno llvmpipe zink
++BOARD_MESA3D_VULKAN_DRIVERS := freedreno swrast
++BOARD_MESA3D_MESON_ARGS += -Dfreedreno-kmds=msm
+ BOARD_MESA3D_GALLIUM_VA := disabled
+ BOARD_MESA3D_VIDEO_CODECS := all
+ endif
+diff --git a/waydroid_arm64_only/lineage_waydroid_arm64_only.mk b/waydroid_arm64_only/lineage_waydroid_arm64_only.mk
+index c424d77..d48ad70 100644
+--- a/waydroid_arm64_only/lineage_waydroid_arm64_only.mk
++++ b/waydroid_arm64_only/lineage_waydroid_arm64_only.mk
+@@ -27,8 +27,8 @@ ifeq ($(ANDROID_USE_GAPPS),true)
+ $(call inherit-product, vendor/gapps/arm64/arm64-vendor.mk)
+ endif
+ 
+-PRODUCT_BRAND := waydroid
++PRODUCT_BRAND := motorola
+ PRODUCT_DEVICE := waydroid_arm64_only
+-PRODUCT_MANUFACTURER := Waydroid
++PRODUCT_MANUFACTURER := motorola
+ PRODUCT_NAME := lineage_waydroid_arm64_only
+-PRODUCT_MODEL := WayDroid arm64 only Device
++PRODUCT_MODEL := Razr Fold

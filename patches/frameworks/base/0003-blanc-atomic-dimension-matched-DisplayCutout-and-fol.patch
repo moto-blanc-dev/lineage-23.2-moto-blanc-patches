@@ -1,0 +1,88 @@
+From c130648cc47cbcc66b811242a46efc1f827a98ec Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 16:06:04 +0800
+Subject: [PATCH 03/10] blanc: atomic dimension-matched DisplayCutout and
+ foldable physicalDisplayChanged
+
+Change-Id: I1c8009dcad668f047adb35b072f42adbd4147e8b
+---
+ core/java/android/view/DisplayCutout.java     | 38 ++++++++++---------
+ .../server/wm/DeferredDisplayUpdater.java     | 15 +++++++-
+ 2 files changed, 34 insertions(+), 19 deletions(-)
+
+diff --git a/core/java/android/view/DisplayCutout.java b/core/java/android/view/DisplayCutout.java
+index d4f1659ce..c0d7cf5ab 100644
+--- a/core/java/android/view/DisplayCutout.java
++++ b/core/java/android/view/DisplayCutout.java
+@@ -1186,25 +1186,27 @@ public final class DisplayCutout {
+             int displayWidth, int displayHeight) {
+         if (android.os.SystemProperties.getBoolean("ro.blanc.phone", false)) {
+             int cx = -1, cy = 0, cw = 0, ch = 0;
+-            final String prop = android.os.SystemProperties.get("waydroid.display_cutout", "");
+-            if (!TextUtils.isEmpty(prop)) {
+-                final String[] parts = prop.split(",");
+-                if (parts.length == 4) {
+-                    try {
+-                        cx = Integer.parseInt(parts[0].trim());
+-                        cy = Integer.parseInt(parts[1].trim());
+-                        cw = Integer.parseInt(parts[2].trim());
+-                        ch = Integer.parseInt(parts[3].trim());
+-                    } catch (NumberFormatException ignored) {
+-                        cx = -1;
+-                    }
+-                }
++            // Match panel dimensions first so cutout switches atomically with DisplayInfo
++            // without racing system properties.
++            if (displayWidth == 1080 && displayHeight == 2520) {
++                cx = 502; cy = 0; cw = 76; ch = 116;
++            } else if (displayWidth == 2232 && displayHeight == 2484) {
++                cx = 2080; cy = 0; cw = 152; ch = 116;
+             }
+-            if (cx < 0 || cw <= 0 || ch <= 0) {
+-                if (displayWidth == 1080 && displayHeight == 2520) {
+-                    cx = 502; cy = 0; cw = 76; ch = 116;
+-                } else if (displayWidth == 2232 && displayHeight == 2484) {
+-                    cx = 2080; cy = 0; cw = 152; ch = 116;
++            if (cx < 0) {
++                final String prop = android.os.SystemProperties.get("waydroid.display_cutout", "");
++                if (!TextUtils.isEmpty(prop)) {
++                    final String[] parts = prop.split(",");
++                    if (parts.length == 4) {
++                        try {
++                            cx = Integer.parseInt(parts[0].trim());
++                            cy = Integer.parseInt(parts[1].trim());
++                            cw = Integer.parseInt(parts[2].trim());
++                            ch = Integer.parseInt(parts[3].trim());
++                        } catch (NumberFormatException ignored) {
++                            cx = -1;
++                        }
++                    }
+                 }
+             }
+             if (cx >= 0 && cw > 0 && ch > 0) {
+diff --git a/services/core/java/com/android/server/wm/DeferredDisplayUpdater.java b/services/core/java/com/android/server/wm/DeferredDisplayUpdater.java
+index 9d60cf49e..5e0afb098 100644
+--- a/services/core/java/com/android/server/wm/DeferredDisplayUpdater.java
++++ b/services/core/java/com/android/server/wm/DeferredDisplayUpdater.java
+@@ -345,7 +345,20 @@ class DeferredDisplayUpdater {
+     private boolean isPhysicalDisplayUpdated(@Nullable DisplayInfo first,
+             @Nullable DisplayInfo second) {
+         if (first == null || second == null) return true;
+-        return !Objects.equals(first.uniqueId, second.uniqueId);
++        if (!Objects.equals(first.uniqueId, second.uniqueId)) return true;
++        if (android.os.SystemProperties.getBoolean("ro.blanc.phone", false)) {
++            // Waydroid HWC presents outer (1080x2520) and inner (2232x2484) panels on
++            // the same primary HWC display ID; treat non-rotation size switches as a
++            // physical foldable panel switch so BLAST sync & UnfoldTransitionHandler run.
++            final boolean sameDims = (first.logicalWidth == second.logicalWidth
++                    && first.logicalHeight == second.logicalHeight);
++            final boolean swappedDims = (first.logicalWidth == second.logicalHeight
++                    && first.logicalHeight == second.logicalWidth);
++            if (!sameDims && !swappedDims) {
++                return true;
++            }
++        }
++        return false;
+     }
+ 
+     /**

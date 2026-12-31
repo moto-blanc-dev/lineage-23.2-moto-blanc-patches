@@ -1,0 +1,1341 @@
+From ce0e5715fd13d0094f8b9bb927aeddd07b42f0f7 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 12:11:45 +0800
+Subject: [PATCH 01/20] blanc: bridge hwcomposer DPMS/cutouts, lights, sensors,
+ and Goodix fprintd fingerprint HAL
+
+---
+ fingerprint/Android.bp                        |  16 +
+ fingerprint/BlancFingerprint.cpp              | 462 ++++++++++++++++++
+ fingerprint/fingerprint-blanc.rc              |   5 +
+ fingerprint/fingerprint-blanc.xml             |  10 +
+ hwcomposer/hwcomposer.cpp                     |  67 ++-
+ hwcomposer/wayland-hwc.cpp                    |   8 +
+ lights/Light.cpp                              |  74 ++-
+ sensors/Sensors.cpp                           | 452 ++++++++++++++++-
+ sensors/Sensors.h                             |  29 +-
+ ...d.hardware.sensors@1.0-service.waydroid.rc |   2 +-
+ sensors/service.cpp                           |   5 +-
+ 11 files changed, 1103 insertions(+), 27 deletions(-)
+ create mode 100644 fingerprint/Android.bp
+ create mode 100644 fingerprint/BlancFingerprint.cpp
+ create mode 100644 fingerprint/fingerprint-blanc.rc
+ create mode 100644 fingerprint/fingerprint-blanc.xml
+
+diff --git a/fingerprint/Android.bp b/fingerprint/Android.bp
+new file mode 100644
+index 0000000..1d358c2
+--- /dev/null
++++ b/fingerprint/Android.bp
+@@ -0,0 +1,16 @@
++cc_binary {
++    name: "android.hardware.biometrics.fingerprint-service.blanc",
++    relative_install_path: "hw",
++    init_rc: ["fingerprint-blanc.rc"],
++    vintf_fragments: ["fingerprint-blanc.xml"],
++    vendor: true,
++    srcs: ["BlancFingerprint.cpp"],
++    shared_libs: [
++        "libbase",
++        "libbinder_ndk",
++        "liblog",
++        "android.hardware.biometrics.fingerprint-V4-ndk",
++        "android.hardware.biometrics.common-V4-ndk",
++        "android.hardware.keymaster-V4-ndk",
++    ],
++}
+diff --git a/fingerprint/BlancFingerprint.cpp b/fingerprint/BlancFingerprint.cpp
+new file mode 100644
+index 0000000..b140e90
+--- /dev/null
++++ b/fingerprint/BlancFingerprint.cpp
+@@ -0,0 +1,462 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Minimal Android Biometrics Fingerprint AIDL V4 HAL bridging Goodix side-mounted
++ * fingerprint sensor via robot-linux-bridge (/run/robot-bridge/auth.sock -> fprintd).
++ */
++
++#define LOG_TAG "android.hardware.biometrics.fingerprint-service.blanc"
++
++#include <aidl/android/hardware/biometrics/common/BnCancellationSignal.h>
++#include <aidl/android/hardware/biometrics/fingerprint/AcquiredInfo.h>
++#include <aidl/android/hardware/biometrics/fingerprint/BnFingerprint.h>
++#include <aidl/android/hardware/biometrics/fingerprint/BnSession.h>
++#include <aidl/android/hardware/biometrics/fingerprint/Error.h>
++#include <aidl/android/hardware/biometrics/fingerprint/FingerprintSensorType.h>
++#include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
++#include <aidl/android/hardware/biometrics/fingerprint/SensorLocation.h>
++#include <aidl/android/hardware/biometrics/fingerprint/SensorProps.h>
++#include <android-base/logging.h>
++#include <android/binder_manager.h>
++#include <android/binder_process.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <poll.h>
++#include <random>
++#include <string>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++namespace aidl::android::hardware::biometrics::fingerprint {
++
++namespace common = aidl::android::hardware::biometrics::common;
++namespace keymaster = aidl::android::hardware::keymaster;
++
++namespace {
++constexpr const char* kAuthSockPath = "/run/robot-bridge/auth.sock";
++constexpr int32_t kSensorId = 1;
++constexpr int32_t kMaxEnrollments = 5;
++
++int connectAuthSock(int timeoutMs) {
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) return -1;
++    if (timeoutMs > 0) {
++        struct timeval tv { .tv_sec = timeoutMs / 1000, .tv_usec = (timeoutMs % 1000) * 1000 };
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    }
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    strncpy(addr.sun_path, kAuthSockPath, sizeof(addr.sun_path) - 1);
++    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++std::string authRpc(const std::string& req) {
++    int fd = connectAuthSock(1000);
++    if (fd < 0) return "";
++    if (write(fd, req.data(), req.size()) != static_cast<ssize_t>(req.size())) {
++        close(fd);
++        return "";
++    }
++    std::string out;
++    char buf[1024];
++    ssize_t n;
++    while ((n = read(fd, buf, sizeof(buf))) > 0) {
++        out.append(buf, static_cast<size_t>(n));
++        if (out.find('\n') != std::string::npos) break;
++    }
++    close(fd);
++    return out;
++}
++
++std::vector<int32_t> queryEnrolledIds() {
++    std::vector<int32_t> ids;
++    std::string resp = authRpc("{\"id\":1,\"cmd\":\"fp_list\"}\n");
++    size_t pos = resp.find("\"fingers\":[");
++    if (pos == std::string::npos) return ids;
++    pos += strlen("\"fingers\":[");
++    size_t end = resp.find(']', pos);
++    if (end == std::string::npos) return ids;
++    std::string arr = resp.substr(pos, end - pos);
++    int32_t idx = 1;
++    size_t q = 0;
++    while ((q = arr.find('"', q)) != std::string::npos) {
++        size_t q2 = arr.find('"', q + 1);
++        if (q2 == std::string::npos) break;
++        if (q2 > q + 1) {
++            ids.push_back(idx++);
++        }
++        q = q2 + 1;
++    }
++    return ids;
++}
++
++class BlancCancelSignal : public common::BnCancellationSignal {
++  public:
++    explicit BlancCancelSignal(std::function<void()> onCancel) : mOnCancel(std::move(onCancel)) {}
++    ndk::ScopedAStatus cancel() override {
++        if (!mCancelled.exchange(true) && mOnCancel) {
++            mOnCancel();
++        }
++        return ndk::ScopedAStatus::ok();
++    }
++  private:
++    std::atomic<bool> mCancelled{false};
++    std::function<void()> mOnCancel;
++};
++
++class BlancSession : public BnSession {
++  public:
++    BlancSession(int32_t sensorId, int32_t userId, std::shared_ptr<ISessionCallback> cb)
++        : mSensorId(sensorId), mUserId(userId), mCb(std::move(cb)) {
++        std::random_device rd;
++        mAuthId = (static_cast<int64_t>(rd()) << 32) | rd();
++        if (mAuthId == 0) mAuthId = 1;
++    }
++
++    ~BlancSession() override {
++        stopActiveOp();
++    }
++
++    ndk::ScopedAStatus generateChallenge() override {
++        std::random_device rd;
++        int64_t ch = (static_cast<int64_t>(rd()) << 32) | rd();
++        if (ch == 0) ch = 42;
++        mChallenge = ch;
++        mCb->onChallengeGenerated(ch);
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus revokeChallenge(int64_t challenge) override {
++        mCb->onChallengeRevoked(challenge);
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus enroll(const keymaster::HardwareAuthToken&,
++                              std::shared_ptr<common::ICancellationSignal>* out) override {
++        stopActiveOp();
++        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
++        {
++            std::lock_guard<std::mutex> lock(mOpLock);
++            mCancelFlag = cancelFlag;
++            mOpThread = std::thread([this, cancelFlag]() { runEnroll(cancelFlag); });
++        }
++        *out = ndk::SharedRefBase::make<BlancCancelSignal>([this, cancelFlag]() {
++            cancelFlag->store(true);
++            (void)authRpc("{\"id\":10,\"cmd\":\"fp_enroll_stop\"}\n");
++        });
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus authenticate(int64_t operationId,
++                                    std::shared_ptr<common::ICancellationSignal>* out) override {
++        stopActiveOp();
++        auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
++        {
++            std::lock_guard<std::mutex> lock(mOpLock);
++            mCancelFlag = cancelFlag;
++            mOpThread = std::thread([this, operationId, cancelFlag]() {
++                runAuthenticate(operationId, cancelFlag);
++            });
++        }
++        *out = ndk::SharedRefBase::make<BlancCancelSignal>([this, cancelFlag]() {
++            cancelFlag->store(true);
++            (void)authRpc("{\"id\":11,\"cmd\":\"fp_verify_stop\"}\n");
++        });
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus detectInteraction(
++            std::shared_ptr<common::ICancellationSignal>* out) override {
++        return authenticate(0, out);
++    }
++
++    ndk::ScopedAStatus enumerateEnrollments() override {
++        auto ids = queryEnrolledIds();
++        mCb->onEnrollmentsEnumerated(ids);
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus removeEnrollments(const std::vector<int32_t>& enrollmentIds) override {
++        (void)authRpc("{\"id\":12,\"cmd\":\"fp_delete\"}\n");
++        mCb->onEnrollmentsRemoved(enrollmentIds);
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus getAuthenticatorId() override {
++        auto ids = queryEnrolledIds();
++        mCb->onAuthenticatorIdRetrieved(ids.empty() ? 0 : mAuthId);
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus invalidateAuthenticatorId() override {
++        std::random_device rd;
++        mAuthId = (static_cast<int64_t>(rd()) << 32) | rd();
++        if (mAuthId == 0) mAuthId = 1;
++        mCb->onAuthenticatorIdInvalidated(mAuthId);
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus resetLockout(const keymaster::HardwareAuthToken&) override {
++        mCb->onLockoutCleared();
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus close() override {
++        stopActiveOp();
++        mClosed = true;
++        mCb->onSessionClosed();
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus onPointerDown(int32_t, int32_t, int32_t, float, float) override {
++        return ndk::ScopedAStatus::ok();
++    }
++    ndk::ScopedAStatus onPointerUp(int32_t) override { return ndk::ScopedAStatus::ok(); }
++    ndk::ScopedAStatus onUiReady() override { return ndk::ScopedAStatus::ok(); }
++
++    ndk::ScopedAStatus authenticateWithContext(
++            int64_t operationId, const common::OperationContext&,
++            std::shared_ptr<common::ICancellationSignal>* out) override {
++        return authenticate(operationId, out);
++    }
++
++    ndk::ScopedAStatus enrollWithContext(
++            const keymaster::HardwareAuthToken& hat, const common::OperationContext&,
++            std::shared_ptr<common::ICancellationSignal>* out) override {
++        return enroll(hat, out);
++    }
++
++    ndk::ScopedAStatus detectInteractionWithContext(
++            const common::OperationContext&,
++            std::shared_ptr<common::ICancellationSignal>* out) override {
++        return detectInteraction(out);
++    }
++
++    ndk::ScopedAStatus onPointerDownWithContext(const PointerContext&) override {
++        return ndk::ScopedAStatus::ok();
++    }
++    ndk::ScopedAStatus onPointerUpWithContext(const PointerContext&) override {
++        return ndk::ScopedAStatus::ok();
++    }
++    ndk::ScopedAStatus onContextChanged(const common::OperationContext&) override {
++        return ndk::ScopedAStatus::ok();
++    }
++    ndk::ScopedAStatus onPointerCancelWithContext(const PointerContext&) override {
++        return ndk::ScopedAStatus::ok();
++    }
++    ndk::ScopedAStatus setIgnoreDisplayTouches(bool) override {
++        return ndk::ScopedAStatus::ok();
++    }
++
++    bool isClosed() const { return mClosed.load(); }
++
++  private:
++    void stopActiveOp() {
++        std::thread toJoin;
++        {
++            std::lock_guard<std::mutex> lock(mOpLock);
++            if (mCancelFlag) mCancelFlag->store(true);
++            if (mOpThread.joinable()) toJoin = std::move(mOpThread);
++        }
++        if (toJoin.joinable()) toJoin.join();
++    }
++
++    void runAuthenticate(int64_t operationId, std::shared_ptr<std::atomic<bool>> cancelFlag) {
++        int fd = connectAuthSock(0);
++        if (fd < 0) {
++            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            return;
++        }
++        const char* req = "{\"id\":20,\"cmd\":\"fp_verify_start\",\"finger\":\"any\"}\n";
++        if (write(fd, req, strlen(req)) != static_cast<ssize_t>(strlen(req))) {
++            ::close(fd);
++            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            return;
++        }
++
++        std::string buf;
++        char tmp[512];
++        bool done = false;
++        while (!done && !cancelFlag->load()) {
++            struct pollfd pfd { .fd = fd, .events = POLLIN, .revents = 0 };
++            int pr = ::poll(&pfd, 1, 200);
++            if (pr < 0) break;
++            if (pr == 0) continue;
++            ssize_t n = read(fd, tmp, sizeof(tmp));
++            if (n <= 0) break;
++            buf.append(tmp, static_cast<size_t>(n));
++            size_t nl;
++            while ((nl = buf.find('\n')) != std::string::npos) {
++                std::string line = buf.substr(0, nl);
++                buf.erase(0, nl + 1);
++                if (line.find("\"ok\":false") != std::string::npos) {
++                    mCb->onError(Error::HW_UNAVAILABLE, 0);
++                    done = true;
++                    break;
++                }
++                if (line.find("\"state\":\"verify_match\"") != std::string::npos) {
++                    keymaster::HardwareAuthToken hat {};
++                    hat.challenge = operationId;
++                    hat.userId = mUserId;
++                    hat.authenticatorId = mAuthId;
++                    hat.authenticatorType = keymaster::HardwareAuthenticatorType::FINGERPRINT;
++                    hat.timestamp.milliSeconds = std::chrono::duration_cast<std::chrono::milliseconds>(
++                            std::chrono::steady_clock::now().time_since_epoch()).count();
++                    mCb->onAuthenticationSucceeded(1, hat);
++                    done = true;
++                    break;
++                } else if (line.find("\"state\":\"verify_no_match\"") != std::string::npos) {
++                    mCb->onAuthenticationFailed();
++                    done = true;
++                    break;
++                } else if (line.find("\"state\":\"verify_retry\"") != std::string::npos) {
++                    mCb->onAcquired(AcquiredInfo::PARTIAL, 0);
++                } else if (line.find("\"state\":\"error\"") != std::string::npos) {
++                    mCb->onError(Error::UNABLE_TO_PROCESS, 0);
++                    done = true;
++                    break;
++                }
++            }
++        }
++        ::close(fd);
++        if (!done && cancelFlag->load()) {
++            mCb->onError(Error::CANCELED, 0);
++        }
++    }
++
++    void runEnroll(std::shared_ptr<std::atomic<bool>> cancelFlag) {
++        int fd = connectAuthSock(0);
++        if (fd < 0) {
++            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            return;
++        }
++        const char* req = "{\"id\":21,\"cmd\":\"fp_enroll_start\",\"finger\":\"right-index-finger\"}\n";
++        if (write(fd, req, strlen(req)) != static_cast<ssize_t>(strlen(req))) {
++            ::close(fd);
++            mCb->onError(Error::HW_UNAVAILABLE, 0);
++            return;
++        }
++
++        std::string buf;
++        char tmp[512];
++        bool done = false;
++        int remaining = 10;
++        while (!done && !cancelFlag->load()) {
++            struct pollfd pfd { .fd = fd, .events = POLLIN, .revents = 0 };
++            int pr = ::poll(&pfd, 1, 200);
++            if (pr < 0) break;
++            if (pr == 0) continue;
++            ssize_t n = read(fd, tmp, sizeof(tmp));
++            if (n <= 0) break;
++            buf.append(tmp, static_cast<size_t>(n));
++            size_t nl;
++            while ((nl = buf.find('\n')) != std::string::npos) {
++                std::string line = buf.substr(0, nl);
++                buf.erase(0, nl + 1);
++                if (line.find("\"ok\":false") != std::string::npos) {
++                    mCb->onError(Error::UNABLE_TO_PROCESS, 0);
++                    done = true;
++                    break;
++                }
++                if (line.find("\"state\":\"enroll_completed\"") != std::string::npos) {
++                    mCb->onEnrollmentProgress(1, 0);
++                    done = true;
++                    break;
++                } else if (line.find("\"state\":\"enroll_stage\"") != std::string::npos) {
++                    if (remaining > 1) remaining--;
++                    size_t p = line.find("\"percent\":");
++                    if (p != std::string::npos) {
++                        int pct = atoi(line.c_str() + p + 10);
++                        int est = (100 - pct + 9) / 10;
++                        if (est < 1) est = 1;
++                        remaining = est;
++                    }
++                    mCb->onEnrollmentProgress(1, remaining);
++                } else if (line.find("\"state\":\"error\"") != std::string::npos) {
++                    mCb->onError(Error::UNABLE_TO_PROCESS, 0);
++                    done = true;
++                    break;
++                }
++            }
++        }
++        ::close(fd);
++        if (!done && cancelFlag->load()) {
++            mCb->onError(Error::CANCELED, 0);
++        }
++    }
++
++    int32_t mSensorId;
++    int32_t mUserId;
++    int64_t mAuthId = 1;
++    int64_t mChallenge = 0;
++    std::shared_ptr<ISessionCallback> mCb;
++    std::atomic<bool> mClosed{false};
++    std::mutex mOpLock;
++    std::shared_ptr<std::atomic<bool>> mCancelFlag;
++    std::thread mOpThread;
++};
++
++class BlancFingerprint : public BnFingerprint {
++  public:
++    ndk::ScopedAStatus getSensorProps(std::vector<SensorProps>* out) override {
++        std::vector<common::ComponentInfo> comp = {
++                {"fingerprintSensor", "goodix/blanc/1.0", "1.0", "00000001", ""},
++                {"matchingAlgorithm", "", "", "", "fprintd"}};
++        common::CommonProps cp = {kSensorId, common::SensorStrength::STRONG, kMaxEnrollments, comp};
++        // Side-mounted power button fingerprint on right edge of Motorola Razr Fold (blanc)
++        SensorLocation loc {};
++        loc.sensorLocationX = 1080;
++        loc.sensorLocationY = 1180;
++        loc.sensorRadius = 80;
++        std::vector<SensorLocation> locs = {loc};
++        *out = {{cp, FingerprintSensorType::POWER_BUTTON, locs,
++                 false /* supportsNavigationGestures */,
++                 false /* supportsDetectInteraction */,
++                 false /* halHandlesDisplayTouches */,
++                 false /* halControlsIllumination */,
++                 std::nullopt}};
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus createSession(int32_t sensorId, int32_t userId,
++                                     const std::shared_ptr<ISessionCallback>& cb,
++                                     std::shared_ptr<ISession>* out) override {
++        mSession = ndk::SharedRefBase::make<BlancSession>(sensorId, userId, cb);
++        *out = mSession;
++        return ndk::ScopedAStatus::ok();
++    }
++
++  private:
++    std::shared_ptr<BlancSession> mSession;
++};
++
++}  // namespace
++}  // namespace aidl::android::hardware::biometrics::fingerprint
++
++int main() {
++    ABinderProcess_setThreadPoolMaxThreadCount(4);
++    auto hal = ndk::SharedRefBase::make<
++            aidl::android::hardware::biometrics::fingerprint::BlancFingerprint>();
++    const std::string instance = std::string(
++            aidl::android::hardware::biometrics::fingerprint::BlancFingerprint::descriptor) + "/default";
++    binder_status_t status = AServiceManager_addService(hal->asBinder().get(), instance.c_str());
++    CHECK_EQ(status, STATUS_OK);
++    LOG(INFO) << "blanc Goodix fprintd Fingerprint AIDL HAL registered: " << instance;
++    ABinderProcess_joinThreadPool();
++    return EXIT_FAILURE;
++}
+diff --git a/fingerprint/fingerprint-blanc.rc b/fingerprint/fingerprint-blanc.rc
+new file mode 100644
+index 0000000..2e14151
+--- /dev/null
++++ b/fingerprint/fingerprint-blanc.rc
+@@ -0,0 +1,5 @@
++service vendor.fingerprint-blanc /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.blanc
++    class hal
++    user system
++    group system
++    interface aidl android.hardware.biometrics.fingerprint.IFingerprint/default
+diff --git a/fingerprint/fingerprint-blanc.xml b/fingerprint/fingerprint-blanc.xml
+new file mode 100644
+index 0000000..7601429
+--- /dev/null
++++ b/fingerprint/fingerprint-blanc.xml
+@@ -0,0 +1,10 @@
++<manifest version="1.0" type="device">
++    <hal format="aidl">
++        <name>android.hardware.biometrics.fingerprint</name>
++        <version>4</version>
++        <interface>
++            <name>IFingerprint</name>
++            <instance>default</instance>
++        </interface>
++    </hal>
++</manifest>
+diff --git a/hwcomposer/hwcomposer.cpp b/hwcomposer/hwcomposer.cpp
+index 2546424..99c350d 100644
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -885,7 +885,65 @@ static int hwc_event_control(struct hwc_composer_device_1* dev, int disp,
+     }
+ }
+ 
+-static int hwc_set_power_move(struct hwc_composer_device_1 *dev __unused, int disp __unused, int mode __unused) {
++static void send_blanc_dpms(const char* mode) {
++    auto try_sock = [](const char* path, const std::string& payload) -> bool {
++        if (!path || !*path) return false;
++        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++        if (fd < 0) return false;
++        struct timeval tv { .tv_sec = 0, .tv_usec = 500000 };
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++        struct sockaddr_un addr {};
++        addr.sun_family = AF_UNIX;
++        if (strlen(path) >= sizeof(addr.sun_path)) {
++            close(fd);
++            return false;
++        }
++        strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
++        if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++            close(fd);
++            return false;
++        }
++        ssize_t n = write(fd, payload.data(), payload.size());
++        char buf[256];
++        if (n > 0) {
++            (void)read(fd, buf, sizeof(buf));
++        }
++        close(fd);
++        return n == static_cast<ssize_t>(payload.size());
++    };
++
++    std::string bridge_msg = std::string("{\"id\":1,\"cmd\":\"display_dpms_set\",\"mode\":\"") + mode + "\"}\n";
++    if (try_sock("/run/robot-bridge/sys.sock", bridge_msg)) {
++        return;
++    }
++    const char* xdg = getenv("XDG_RUNTIME_DIR");
++    std::string wm_sock = xdg ? (std::string(xdg) + "/robot-wm.sock") : "/run/user/1000/robot-wm.sock";
++    std::string wm_msg = std::string("dpms ") + mode + "\n";
++    try_sock(wm_sock.c_str(), wm_msg);
++}
++
++static int hwc_set_power_move(struct hwc_composer_device_1 *dev __unused, int disp, int mode) {
++    if (disp != HWC_DISPLAY_PRIMARY) {
++        return 0;
++    }
++    if (!property_get_bool("ro.blanc.phone", false)) {
++        return 0;
++    }
++    switch (mode) {
++        case HWC_POWER_MODE_OFF:
++            send_blanc_dpms("off");
++            break;
++        case HWC_POWER_MODE_DOZE:
++        case HWC_POWER_MODE_DOZE_SUSPEND:
++            send_blanc_dpms("doze");
++            break;
++        case HWC_POWER_MODE_NORMAL:
++            send_blanc_dpms("on");
++            break;
++        default:
++            break;
++    }
+     return 0;
+ }
+ 
+@@ -951,6 +1009,13 @@ static int32_t hwc_attribute(struct waydroid_hwc_composer_device_1* pdev,
+                 height -= atoi(property);
+             std::string height_str = std::to_string(height);
+             property_set("waydroid.display_height", height_str.c_str());
++            if (property_get_bool("ro.blanc.phone", false)) {
++                if (width == 1080 && height == 2520) {
++                    property_set("waydroid.display_cutout", "502,0,76,116");
++                } else if (width == 2232 && height == 2484) {
++                    property_set("waydroid.display_cutout", "2080,0,152,116");
++                }
++            }
+             return height;
+         }
+         case HWC_DISPLAY_DPI_X:
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index 574fc31..b4d6df2 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -388,6 +388,14 @@ do_hotplug(struct display *display) {
+         std::string height_str = std::to_string(height);
+         property_set("waydroid.display_height", height_str.c_str());
+ 
++        if (property_get_bool("ro.blanc.phone", false)) {
++            if (width == 1080 && height == 2520) {
++                property_set("waydroid.display_cutout", "502,0,76,116");
++            } else if (width == 2232 && height == 2484) {
++                property_set("waydroid.display_cutout", "2080,0,152,116");
++            }
++        }
++
+         reset_input_pipe(display, INPUT_TOUCH);
+     }
+     display->needHotplug = true;
+diff --git a/lights/Light.cpp b/lights/Light.cpp
+index d59ea8b..30031ea 100644
+--- a/lights/Light.cpp
++++ b/lights/Light.cpp
+@@ -17,27 +17,91 @@
+  * limitations under the License.
+  */
+ 
++#define LOG_TAG "android.hardware.light@2.0-service.waydroid"
++
+ #include "Light.h"
+ 
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <log/log.h>
++
+ namespace android {
+ namespace hardware {
+ namespace light {
+ namespace V2_0 {
+ namespace implementation {
+ 
++namespace {
++constexpr const char* kSysSockPath = "/run/robot-bridge/sys.sock";
++
++float rgbToBrightness(uint32_t color) {
++    uint32_t r = (color >> 16) & 0xff;
++    uint32_t g = (color >> 8) & 0xff;
++    uint32_t b = color & 0xff;
++    float lum = (77.0f * r + 150.0f * g + 29.0f * b) / (256.0f * 255.0f);
++    return std::clamp(lum, 0.0f, 1.0f);
++}
++
++void sendBridgeBrightness(float brightness) {
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) return;
++
++    struct timeval tv { .tv_sec = 0, .tv_usec = 500000 };
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    strncpy(addr.sun_path, kSysSockPath, sizeof(addr.sun_path) - 1);
++    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++        close(fd);
++        return;
++    }
++
++    char payload[160];
++    int len = snprintf(payload, sizeof(payload),
++                       "{\"id\":1,\"cmd\":\"display_brightness_set\",\"display\":\"active\",\"brightness\":%.4f}\n",
++                       brightness);
++    if (len > 0 && len < static_cast<int>(sizeof(payload))) {
++        (void)write(fd, payload, static_cast<size_t>(len));
++        char resp[128];
++        (void)read(fd, resp, sizeof(resp));
++    }
++    close(fd);
++}
++}  // namespace
++
+ Light::Light() {
+     mLights.emplace(Type::BACKLIGHT, std::bind(&Light::handleBacklight, this, std::placeholders::_1));
+ }
+ 
+-void Light::handleBacklight(const LightState&) {
+-}	
++void Light::handleBacklight(const LightState& state) {
++    float brightness = rgbToBrightness(state.color);
++    sendBridgeBrightness(brightness);
++}
+ 
+-Return<Status> Light::setLight(Type, const LightState&) {
+-	return Status::SUCCESS;
++Return<Status> Light::setLight(Type type, const LightState& state) {
++    std::lock_guard<std::mutex> lock(mLock);
++    auto it = mLights.find(type);
++    if (it == mLights.end()) {
++        return Status::LIGHT_NOT_SUPPORTED;
++    }
++    it->second(state);
++    return Status::SUCCESS;
+ }
+ 
+ Return<void> Light::getSupportedTypes(getSupportedTypes_cb _hidl_cb) {
+-    _hidl_cb(std::vector<Type>());
++    std::vector<Type> types;
++    types.reserve(mLights.size());
++    for (const auto& kv : mLights) {
++        types.push_back(kv.first);
++    }
++    _hidl_cb(types);
+     return Void();
+ }
+ 
+diff --git a/sensors/Sensors.cpp b/sensors/Sensors.cpp
+index 1e80cf3..99a536c 100644
+--- a/sensors/Sensors.cpp
++++ b/sensors/Sensors.cpp
+@@ -20,67 +20,485 @@
+ 
+ #include "Sensors.h"
+ 
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
+ namespace android {
+ namespace hardware {
+ namespace sensors {
+ namespace V1_0 {
+ namespace implementation {
+ 
++namespace {
++constexpr const char* kHalSockPath = "/run/robot-bridge/hal.sock";
++constexpr int32_t kHandleAccel = 1;
++constexpr int32_t kHandleGyro = 2;
++constexpr int32_t kHandleLight = 3;
++constexpr int32_t kHandleProx = 4;
++constexpr int32_t kHandleHinge = 5;
++constexpr SensorType kSensorTypeHingeAngle = static_cast<SensorType>(36);
++
++int64_t elapsedRealtimeNs() {
++    struct timespec ts {};
++    clock_gettime(CLOCK_BOOTTIME, &ts);
++    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
++}
++
++bool jsonGetDouble(const std::string& json, const char* key, double* out) {
++    std::string pat = std::string("\"") + key + "\":";
++    size_t pos = json.find(pat);
++    if (pos == std::string::npos) return false;
++    pos += pat.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    char* end = nullptr;
++    double v = strtod(json.c_str() + pos, &end);
++    if (end == json.c_str() + pos) return false;
++    *out = v;
++    return true;
++}
++
++bool jsonGetBool(const std::string& json, const char* key, bool* out) {
++    std::string pat = std::string("\"") + key + "\":";
++    size_t pos = json.find(pat);
++    if (pos == std::string::npos) return false;
++    pos += pat.size();
++    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
++    if (json.compare(pos, 4, "true") == 0) {
++        *out = true;
++        return true;
++    }
++    if (json.compare(pos, 5, "false") == 0) {
++        *out = false;
++        return true;
++    }
++    return false;
++}
++
++bool jsonGetVec3(const std::string& json, const char* key, float out[3]) {
++    std::string pat = std::string("\"") + key + "\":[";
++    size_t pos = json.find(pat);
++    if (pos == std::string::npos) return false;
++    pos += pat.size();
++    const char* p = json.c_str() + pos;
++    char* end = nullptr;
++    for (int i = 0; i < 3; i++) {
++        while (*p == ' ' || *p == ',' || *p == '\t') p++;
++        out[i] = strtof(p, &end);
++        if (end == p) return false;
++        p = end;
++    }
++    return true;
++}
++
++const char* handleToName(int32_t handle) {
++    switch (handle) {
++        case kHandleAccel: return "accelerometer";
++        case kHandleGyro: return "gyroscope";
++        case kHandleLight: return "light";
++        case kHandleProx: return "proximity";
++        case kHandleHinge: return "hinge_angle";
++        default: return nullptr;
++    }
++}
++}  // namespace
++
+ Sensors::Sensors() {
++    mWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++}
++
++Sensors::~Sensors() {
++    mStopping.store(true);
++    wakePoll();
++    {
++        std::lock_guard<std::mutex> lock(mSubLock);
++        closeSubSocketLocked();
++    }
++    if (mWakeFd >= 0) {
++        close(mWakeFd);
++        mWakeFd = -1;
++    }
++}
++
++void Sensors::wakePoll() {
++    if (mWakeFd >= 0) {
++        uint64_t one = 1;
++        (void)write(mWakeFd, &one, sizeof(one));
++    }
++}
++
++void Sensors::drainWakeFd() {
++    if (mWakeFd >= 0) {
++        uint64_t val = 0;
++        while (read(mWakeFd, &val, sizeof(val)) > 0) {}
++    }
++}
++
++int Sensors::connectHalSocket(int timeoutMs) {
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) return -1;
++    if (timeoutMs > 0) {
++        struct timeval tv { .tv_sec = timeoutMs / 1000, .tv_usec = (timeoutMs % 1000) * 1000 };
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    }
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    strncpy(addr.sun_path, kHalSockPath, sizeof(addr.sun_path) - 1);
++    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++std::string Sensors::sendRpc(const std::string& req) {
++    int fd = connectHalSocket(500);
++    if (fd < 0) return "";
++    if (write(fd, req.data(), req.size()) != static_cast<ssize_t>(req.size())) {
++        close(fd);
++        return "";
++    }
++    std::string resp;
++    char buf[1024];
++    ssize_t n;
++    while ((n = read(fd, buf, sizeof(buf))) > 0) {
++        resp.append(buf, static_cast<size_t>(n));
++        if (resp.find('\n') != std::string::npos) break;
++    }
++    close(fd);
++    return resp;
++}
++
++bool Sensors::ensureSubSocketLocked() {
++    if (mSubFd >= 0) return true;
++    int fd = connectHalSocket(500);
++    if (fd < 0) return false;
++    // Clear timeouts for blocking event stream after connect+subscribe
++    struct timeval tv { .tv_sec = 0, .tv_usec = 0 };
++    const char* sub = "{\"id\":1,\"cmd\":\"subscribe\",\"topics\":[\"sensors\",\"fold\"],\"sensorPeriodMs\":50}\n";
++    if (write(fd, sub, strlen(sub)) != static_cast<ssize_t>(strlen(sub))) {
++        close(fd);
++        return false;
++    }
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    mSubFd = fd;
++    mSubBuf.clear();
++    return true;
++}
++
++void Sensors::closeSubSocketLocked() {
++    if (mSubFd >= 0) {
++        close(mSubFd);
++        mSubFd = -1;
++    }
++    mSubBuf.clear();
+ }
+ 
+ Return<void> Sensors::getSensorsList(getSensorsList_cb _hidl_cb) {
+-    hidl_vec<SensorInfo> out;
++    std::vector<SensorInfo> list;
++    std::string resp = sendRpc("{\"id\":1,\"cmd\":\"sensors_list\"}\n");
++
++    auto addSensor = [&](int32_t handle, const char* name, const char* vendor,
++                         SensorType type, const char* typeStr, float maxRange,
++                         float res, int32_t minDelay, uint32_t flags) {
++        SensorInfo info {};
++        info.sensorHandle = handle;
++        info.name = name;
++        info.vendor = vendor;
++        info.version = 1;
++        info.type = type;
++        info.typeAsString = typeStr;
++        info.maxRange = maxRange;
++        info.resolution = res;
++        info.power = 0.1f;
++        info.minDelay = minDelay;
++        info.fifoReservedEventCount = 0;
++        info.fifoMaxEventCount = 0;
++        info.requiredPermission = "";
++        info.maxDelay = 1000000;
++        info.flags = flags;
++        list.push_back(info);
++    };
++
++    if (resp.find("\"accelerometer\"") != std::string::npos) {
++        addSensor(kHandleAccel, "blanc IIO Accelerometer", "Linux IIO",
++                  SensorType::ACCELEROMETER, "android.sensor.accelerometer",
++                  78.4f, 0.01f, 10000, static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
++    }
++    if (resp.find("\"gyroscope\"") != std::string::npos) {
++        addSensor(kHandleGyro, "blanc IIO Gyroscope", "Linux IIO",
++                  SensorType::GYROSCOPE, "android.sensor.gyroscope",
++                  34.9f, 0.001f, 10000, static_cast<uint32_t>(SensorFlagBits::CONTINUOUS_MODE));
++    }
++    if (resp.find("\"light\"") != std::string::npos) {
++        addSensor(kHandleLight, "blanc IIO Light", "Linux IIO",
++                  SensorType::LIGHT, "android.sensor.light",
++                  40000.0f, 1.0f, 0, static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE));
++    }
++    if (resp.find("\"proximity\"") != std::string::npos) {
++        addSensor(kHandleProx, "blanc IIO Proximity", "Linux IIO",
++                  SensorType::PROXIMITY, "android.sensor.proximity",
++                  5.0f, 5.0f, 0,
++                  static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE) |
++                  static_cast<uint32_t>(SensorFlagBits::WAKE_UP));
++    }
+ 
++    // Always expose Motorola Razr Fold Hall hinge angle sensor (0 deg folded / 180 deg unfolded)
++    addSensor(kHandleHinge, "blanc Hall Hinge", "Motorola",
++              kSensorTypeHingeAngle, "android.sensor.hinge_angle",
++              180.0f, 1.0f, 0,
++              static_cast<uint32_t>(SensorFlagBits::ON_CHANGE_MODE) |
++              static_cast<uint32_t>(SensorFlagBits::WAKE_UP));
++
++    hidl_vec<SensorInfo> out(list);
+     _hidl_cb(out);
+     return Void();
+ }
+ 
+-Return<Result> Sensors::setOperationMode(OperationMode) {
+-    return Result::INVALID_OPERATION;
++Return<Result> Sensors::setOperationMode(OperationMode mode) {
++    return mode == OperationMode::NORMAL ? Result::OK : Result::INVALID_OPERATION;
+ }
+ 
+-Return<Result> Sensors::activate(
+-        int32_t, bool) {
++Return<Result> Sensors::activate(int32_t handle, bool enabled) {
++    const char* name = handleToName(handle);
++    if (!name) return Result::BAD_VALUE;
++    int32_t period = 50;
++    {
++        std::lock_guard<std::mutex> lock(mLock);
++        mActive[handle] = enabled;
++        if (mPeriodMs.count(handle)) period = mPeriodMs[handle];
++        if (handle == kHandleHinge && enabled) mHingeDirty = true;
++    }
++    char req[192];
++    snprintf(req, sizeof(req),
++             "{\"id\":2,\"cmd\":\"sensors_set_active\",\"sensor\":\"%s\",\"enabled\":%s,\"periodMs\":%d}\n",
++             name, enabled ? "true" : "false", period);
++    (void)sendRpc(req);
++    wakePoll();
+     return Result::OK;
+ }
+ 
+-Return<void> Sensors::poll(int32_t, poll_cb _hidl_cb) {
+-    hidl_vec<Event> out;
++Return<void> Sensors::poll(int32_t maxCount, poll_cb _hidl_cb) {
++    std::vector<Event> events;
+     hidl_vec<SensorInfo> dynamicSensorsAdded;
++    if (maxCount <= 0) {
++        _hidl_cb(Result::BAD_VALUE, hidl_vec<Event>(), dynamicSensorsAdded);
++        return Void();
++    }
++
++    // If a new poll() arrives (e.g., SensorService reconnected), cancel any stale poll() cleanly
++    const uint64_t myGen = mPollGen.fetch_add(1) + 1;
++    wakePoll();
++
++    while (events.empty() && !mStopping.load() && mPollGen.load() == myGen) {
++        // 1. Drain any pending meta/queued events first
++        bool needHinge = false;
++        {
++            std::lock_guard<std::mutex> lock(mLock);
++            while (!mPendingEvents.empty() && static_cast<int32_t>(events.size()) < maxCount) {
++                events.push_back(mPendingEvents.front());
++                mPendingEvents.pop_front();
++            }
++            needHinge = mActive[kHandleHinge] && mHingeDirty;
++        }
++        if (!events.empty()) break;
++
++        // 2. Immediately deliver initial hinge angle when activated
++        if (needHinge) {
++            std::string resp = sendRpc("{\"id\":3,\"cmd\":\"sensors_get\"}\n");
++            double angle = 180.0;
++            if (jsonGetDouble(resp, "hingeAngle", &angle)) {
++                Event ev {};
++                ev.timestamp = elapsedRealtimeNs();
++                ev.sensorHandle = kHandleHinge;
++                ev.sensorType = kSensorTypeHingeAngle;
++                ev.u.scalar = static_cast<float>(angle);
++                events.push_back(ev);
++                std::lock_guard<std::mutex> lock(mLock);
++                mLastHingeAngle = static_cast<float>(angle);
++                mHingeDirty = false;
++                break;
++            }
++        }
++
++        // 3. Check buffered line or poll both mSubFd and mWakeFd without holding mSubLock on retry wait
++        std::string line;
++        bool connected = false;
++        {
++            std::lock_guard<std::mutex> slock(mSubLock);
++            if (mPollGen.load() != myGen || mStopping.load()) break;
++            connected = ensureSubSocketLocked();
++            if (connected) {
++                size_t nl = mSubBuf.find('\n');
++                if (nl == std::string::npos) {
++                    struct pollfd pfds[2] = {
++                        { .fd = mSubFd, .events = POLLIN, .revents = 0 },
++                        { .fd = mWakeFd, .events = POLLIN, .revents = 0 },
++                    };
++                    int nfds = (mWakeFd >= 0) ? 2 : 1;
++                    int pr = ::poll(pfds, nfds, 1000);
++                    if (pr < 0) {
++                        if (errno != EINTR) closeSubSocketLocked();
++                    } else if (pr > 0) {
++                        if (nfds == 2 && (pfds[1].revents & POLLIN)) {
++                            drainWakeFd();
++                        }
++                        if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
++                            char tmp[1024];
++                            ssize_t n = read(mSubFd, tmp, sizeof(tmp));
++                            if (n <= 0) {
++                                closeSubSocketLocked();
++                            } else {
++                                mSubBuf.append(tmp, static_cast<size_t>(n));
++                            }
++                        }
++                    }
++                    nl = mSubBuf.find('\n');
++                }
++                if (nl != std::string::npos) {
++                    line = mSubBuf.substr(0, nl);
++                    mSubBuf.erase(0, nl + 1);
++                }
++            }
++        }
++
++        if (!connected) {
++            // Wait interruptibly on mWakeFd without holding mSubLock
++            if (mWakeFd >= 0) {
++                struct pollfd wfd { .fd = mWakeFd, .events = POLLIN, .revents = 0 };
++                if (::poll(&wfd, 1, 500) > 0) {
++                    drainWakeFd();
++                }
++            } else {
++                usleep(500000);
++            }
++            continue;
++        }
++
++        if (line.empty()) continue;
++
++        int64_t ts = elapsedRealtimeNs();
++        std::lock_guard<std::mutex> lock(mLock);
++
++        if (line.find("\"event\":\"fold_changed\"") != std::string::npos ||
++            line.find("\"event\":\"sensor_sample\"") != std::string::npos) {
++            double angle = -1.0;
++            if (mActive[kHandleHinge] && jsonGetDouble(line, "hingeAngle", &angle)) {
++                float fangle = static_cast<float>(angle);
++                if (mHingeDirty || fangle != mLastHingeAngle) {
++                    Event ev {};
++                    ev.timestamp = ts;
++                    ev.sensorHandle = kHandleHinge;
++                    ev.sensorType = kSensorTypeHingeAngle;
++                    ev.u.scalar = fangle;
++                    events.push_back(ev);
++                    mLastHingeAngle = fangle;
++                    mHingeDirty = false;
++                }
++            }
++        }
++
++        if (line.find("\"event\":\"sensor_sample\"") != std::string::npos) {
++            float v[3];
++            if (mActive[kHandleAccel] && jsonGetVec3(line, "accel", v) &&
++                static_cast<int32_t>(events.size()) < maxCount) {
++                Event ev {};
++                ev.timestamp = ts;
++                ev.sensorHandle = kHandleAccel;
++                ev.sensorType = SensorType::ACCELEROMETER;
++                ev.u.vec3.x = v[0];
++                ev.u.vec3.y = v[1];
++                ev.u.vec3.z = v[2];
++                ev.u.vec3.status = SensorStatus::ACCURACY_HIGH;
++                events.push_back(ev);
++            }
++            if (mActive[kHandleGyro] && jsonGetVec3(line, "gyro", v) &&
++                static_cast<int32_t>(events.size()) < maxCount) {
++                Event ev {};
++                ev.timestamp = ts;
++                ev.sensorHandle = kHandleGyro;
++                ev.sensorType = SensorType::GYROSCOPE;
++                ev.u.vec3.x = v[0];
++                ev.u.vec3.y = v[1];
++                ev.u.vec3.z = v[2];
++                ev.u.vec3.status = SensorStatus::ACCURACY_HIGH;
++                events.push_back(ev);
++            }
++            double lux = 0.0;
++            if (mActive[kHandleLight] && jsonGetDouble(line, "lightLux", &lux) &&
++                static_cast<int32_t>(events.size()) < maxCount) {
++                Event ev {};
++                ev.timestamp = ts;
++                ev.sensorHandle = kHandleLight;
++                ev.sensorType = SensorType::LIGHT;
++                ev.u.scalar = static_cast<float>(lux);
++                events.push_back(ev);
++            }
++            bool near = false;
++            if (mActive[kHandleProx] && jsonGetBool(line, "proximityNear", &near) &&
++                static_cast<int32_t>(events.size()) < maxCount) {
++                Event ev {};
++                ev.timestamp = ts;
++                ev.sensorHandle = kHandleProx;
++                ev.sensorType = SensorType::PROXIMITY;
++                ev.u.scalar = near ? 0.0f : 5.0f;
++                events.push_back(ev);
++            }
++        }
++    }
+ 
++    hidl_vec<Event> out(events);
+     _hidl_cb(Result::OK, out, dynamicSensorsAdded);
+     return Void();
+ }
+ 
+-Return<Result> Sensors::batch(int32_t, int64_t, int64_t) {
++Return<Result> Sensors::batch(int32_t sensor_handle, int64_t sampling_period_ns, int64_t) {
++    int32_t ms = static_cast<int32_t>(sampling_period_ns / 1000000LL);
++    if (ms < 10) ms = 10;
++    if (ms > 1000) ms = 1000;
++    std::lock_guard<std::mutex> lock(mLock);
++    mPeriodMs[sensor_handle] = ms;
+     return Result::OK;
+ }
+ 
+-Return<Result> Sensors::flush(int32_t) {
++Return<Result> Sensors::flush(int32_t handle) {
++    if (!handleToName(handle)) return Result::BAD_VALUE;
++    Event ev {};
++    ev.timestamp = elapsedRealtimeNs();
++    ev.sensorHandle = handle;
++    ev.sensorType = SensorType::META_DATA;
++    ev.u.meta.what = MetaDataEventType::META_DATA_FLUSH_COMPLETE;
++    {
++        std::lock_guard<std::mutex> lock(mLock);
++        mPendingEvents.push_back(ev);
++    }
++    wakePoll();
+     return Result::OK;
+ }
+ 
+ Return<Result> Sensors::injectSensorData(const Event&) {
+-    // HAL does not support
+     return Result::INVALID_OPERATION;
+ }
+ 
+-Return<void> Sensors::registerDirectChannel(
+-        const SharedMemInfo&, registerDirectChannel_cb _hidl_cb) {
+-    // HAL does not support
++Return<void> Sensors::registerDirectChannel(const SharedMemInfo&, registerDirectChannel_cb _hidl_cb) {
+     _hidl_cb(Result::INVALID_OPERATION, -1);
+     return Void();
+ }
+ 
+ Return<Result> Sensors::unregisterDirectChannel(int32_t) {
+-    // HAL does not support
+     return Result::INVALID_OPERATION;
+ }
+ 
+-Return<void> Sensors::configDirectReport(
+-        int32_t, int32_t, RateLevel, configDirectReport_cb _hidl_cb) {
+-    // HAL does not support
++Return<void> Sensors::configDirectReport(int32_t, int32_t, RateLevel, configDirectReport_cb _hidl_cb) {
+     _hidl_cb(Result::INVALID_OPERATION, -1);
+     return Void();
+ }
+diff --git a/sensors/Sensors.h b/sensors/Sensors.h
+index fc7f16c..24ebdfa 100644
+--- a/sensors/Sensors.h
++++ b/sensors/Sensors.h
+@@ -18,10 +18,15 @@
+ #define ANDROID_HARDWARE_SENSORS_V1_0_SENSORS_H_
+ 
+ #define LOG_TAG "android.hardware.sensors@1.0-service.waydroid"
+-//#define LOG_NDEBUG 0
+ 
+ #include <android/hardware/sensors/1.0/ISensors.h>
+ #include <log/log.h>
++#include <atomic>
++#include <deque>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
+ 
+ namespace android {
+ namespace hardware {
+@@ -31,6 +36,7 @@ namespace implementation {
+ 
+ struct Sensors : public ::android::hardware::sensors::V1_0::ISensors {
+     Sensors();
++    ~Sensors() override;
+ 
+     Return<void> getSensorsList(getSensorsList_cb _hidl_cb) override;
+ 
+@@ -58,6 +64,27 @@ struct Sensors : public ::android::hardware::sensors::V1_0::ISensors {
+     Return<void> configDirectReport(
+             int32_t sensorHandle, int32_t channelHandle, RateLevel rate,
+             configDirectReport_cb _hidl_cb) override;
++
++  private:
++    int connectHalSocket(int timeoutMs);
++    bool ensureSubSocketLocked();
++    void closeSubSocketLocked();
++    void wakePoll();
++    void drainWakeFd();
++    std::string sendRpc(const std::string& req);
++
++    std::mutex mLock;
++    std::mutex mSubLock;
++    int mSubFd = -1;
++    int mWakeFd = -1;
++    std::atomic<bool> mStopping{false};
++    std::atomic<uint64_t> mPollGen{0};
++    std::string mSubBuf;
++    std::deque<Event> mPendingEvents;
++    std::unordered_map<int32_t, bool> mActive;
++    std::unordered_map<int32_t, int32_t> mPeriodMs;
++    float mLastHingeAngle = -1.0f;
++    bool mHingeDirty = true;
+ };
+ 
+ }  // namespace implementation
+diff --git a/sensors/android.hardware.sensors@1.0-service.waydroid.rc b/sensors/android.hardware.sensors@1.0-service.waydroid.rc
+index deb5e24..39669b6 100644
+--- a/sensors/android.hardware.sensors@1.0-service.waydroid.rc
++++ b/sensors/android.hardware.sensors@1.0-service.waydroid.rc
+@@ -1,5 +1,5 @@
+ service vendor.sensors-hal-1-0 /vendor/bin/hw/android.hardware.sensors@1.0-service.waydroid
++    interface android.hardware.sensors@1.0::ISensors default
+     class hal
+     user system
+     group system
+-    oneshot
+diff --git a/sensors/service.cpp b/sensors/service.cpp
+index 68fb6c7..7d6a11c 100644
+--- a/sensors/service.cpp
++++ b/sensors/service.cpp
+@@ -30,12 +30,13 @@ using android::OK;
+ using android::status_t;
+ 
+ int main() {
+-    if (!property_get_bool("waydroid.stub_sensors_hal", false))
++    if (!property_get_bool("waydroid.stub_sensors_hal", false) &&
++        !property_get_bool("ro.blanc.phone", false))
+         return 0;
+ 
+     android::sp<ISensors> service = new Sensors();
+ 
+-    configureRpcThreadpool(1, true);
++    configureRpcThreadpool(4, true);
+ 
+     status_t status = service->registerAsService();
+     if (status != OK) {

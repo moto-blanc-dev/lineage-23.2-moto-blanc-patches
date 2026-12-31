@@ -1,0 +1,223 @@
+From bcfd279e236c829a50f8245264df665109a7d9aa Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 02:28:14 +0800
+Subject: [PATCH 08/10] blanc: refresh BlancLinuxHost Desktop Windowing header
+ on live TaskDescription updates
+
+Change-Id: I36dcb46e370d64783a51d8e17a6c802006b2ecc7
+---
+ .../DesktopModeWindowDecoration.java          | 46 +++++++++++++++++++
+ .../caption/AppHeaderController.kt            | 29 ++++++++++++
+ .../WindowDecorTaskResourceLoaderImpl.kt      | 25 +++++++++-
+ 3 files changed, 99 insertions(+), 1 deletion(-)
+
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecoration.java b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecoration.java
+index c00d04e05..3a7f18cd1 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecoration.java
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecoration.java
+@@ -137,6 +137,7 @@ import kotlinx.coroutines.MainCoroutineDispatcher;
+ 
+ import java.util.ArrayList;
+ import java.util.List;
++import java.util.Objects;
+ import java.util.function.BiFunction;
+ import java.util.function.Consumer;
+ import java.util.function.Supplier;
+@@ -540,6 +541,8 @@ public class DesktopModeWindowDecoration extends WindowDecoration<WindowDecorLin
+ 
+         final WindowDecorLinearLayout oldRootView = mResult.mRootView;
+         final SurfaceControl oldDecorationSurface = mDecorationContainerSurface;
++        final ActivityManager.TaskDescription oldTaskDesc =
++                mTaskInfo != null ? mTaskInfo.taskDescription : null;
+         final WindowContainerTransaction wct = new WindowContainerTransaction();
+ 
+         relayout(mRelayoutParams, startT, finishT, wct, oldRootView, taskSurface, mResult);
+@@ -592,6 +595,19 @@ public class DesktopModeWindowDecoration extends WindowDecoration<WindowDecorLin
+                 }
+                 return Unit.INSTANCE;
+             });
++        } else if (shouldReloadCustomTaskHeader(oldTaskDesc, mTaskInfo)) {
++            loadTaskNameAndIconInBackground((name, icon) -> {
++                final AppHeaderViewHolder appHeader = asAppHeader(mWindowDecorViewHolder);
++                if (appHeader != null) {
++                    appHeader.setAppName(name);
++                    appHeader.setAppIcon(icon);
++                    if (mDesktopState.canEnterDesktopMode()
++                            && isEducationOrHandleReportingEnabled()) {
++                        notifyCaptionStateChanged();
++                    }
++                }
++                return Unit.INSTANCE;
++            });
+         }
+ 
+         if (mDesktopState.canEnterDesktopMode() && isEducationOrHandleReportingEnabled()) {
+@@ -632,6 +648,36 @@ public class DesktopModeWindowDecoration extends WindowDecoration<WindowDecorLin
+         return elements;
+     }
+ 
++    private boolean shouldReloadCustomTaskHeader(
++            @Nullable ActivityManager.TaskDescription oldDesc,
++            @Nullable ActivityManager.RunningTaskInfo newTaskInfo) {
++        if (newTaskInfo == null || asAppHeader(mWindowDecorViewHolder) == null) {
++            return false;
++        }
++        if (newTaskInfo.baseIntent == null || newTaskInfo.baseIntent.getComponent() == null
++                || !"org.blanc.linuxhost".equals(
++                        newTaskInfo.baseIntent.getComponent().getPackageName())) {
++            return false;
++        }
++        final ActivityManager.TaskDescription newDesc = newTaskInfo.taskDescription;
++        if (newDesc == null) {
++            return false;
++        }
++        final String oldLabel = oldDesc != null ? oldDesc.getLabel() : null;
++        final String newLabel = newDesc.getLabel();
++        if (!Objects.equals(oldLabel, newLabel)) {
++            return true;
++        }
++        final String oldIconFile = oldDesc != null ? oldDesc.getIconFilename() : null;
++        final String newIconFile = newDesc.getIconFilename();
++        if (!Objects.equals(oldIconFile, newIconFile)) {
++            return true;
++        }
++        final Bitmap oldIcon = oldDesc != null ? oldDesc.getInMemoryIcon() : null;
++        final Bitmap newIcon = newDesc.getInMemoryIcon();
++        return oldIcon != newIcon;
++    }
++
+     /**
+      * Loads the task's name and icon in a background thread (if they are not cached) and posts the
+      * results back in the main thread.
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/caption/AppHeaderController.kt b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/caption/AppHeaderController.kt
+index 71d7b8e45..13645978d 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/caption/AppHeaderController.kt
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/caption/AppHeaderController.kt
+@@ -16,6 +16,7 @@
+ 
+ package com.android.wm.shell.windowdecor.caption
+ 
++import android.app.ActivityManager
+ import android.app.ActivityManager.RunningTaskInfo
+ import android.content.Context
+ import android.content.Intent
+@@ -217,6 +218,7 @@ class AppHeaderController(
+ 
+             // Check for relevant configuration changes
+             val oldConfig = this.taskInfo.configuration
++            val oldTaskDesc = this.taskInfo.taskDescription
+             val newConfig = params.runningTaskInfo.configuration
+             val diff = newConfig.diff(oldConfig)
+             // Check for UI mode (dark/light), locale, or font scale changes
+@@ -233,6 +235,20 @@ class AppHeaderController(
+                     finishT,
+                     wct,
+                 )
++            if (shouldReloadCustomTaskHeader(oldTaskDesc, taskInfo)) {
++                loadAppInfoJob?.cancel()
++                loadAppInfoJob =
++                    mainScope.launch {
++                        val (name, icon) = taskResourceLoader.getNameAndHeaderIcon(taskInfo)
++                        viewHolder.setAppName(name)
++                        viewHolder.setAppIcon(icon)
++                        if (
++                            desktopState.canEnterDesktopMode && isEducationOrHandleReportingEnabled
++                        ) {
++                            notifyCaptionStateChanged()
++                        }
++                    }
++            }
+             handleMenu?.relayout(
+                 startT,
+                 taskInfo.configuration,
+@@ -769,8 +785,21 @@ class AppHeaderController(
+         return super.close(wct, t)
+     }
+ 
++    private fun shouldReloadCustomTaskHeader(
++        oldDesc: ActivityManager.TaskDescription?,
++        newTaskInfo: RunningTaskInfo,
++    ): Boolean {
++        if (!::viewHolder.isInitialized) return false
++        if (LINUX_HOST_PACKAGE != newTaskInfo.baseIntent.component?.packageName) return false
++        val newDesc = newTaskInfo.taskDescription ?: return false
++        return oldDesc?.label != newDesc.label ||
++            oldDesc?.iconFilename != newDesc.iconFilename ||
++            oldDesc?.inMemoryIcon !== newDesc.inMemoryIcon
++    }
++
+     private companion object {
+         private const val TAG = "AppHeaderController"
++        private const val LINUX_HOST_PACKAGE = "org.blanc.linuxhost"
+         const val CLOSE_MAXIMIZE_MENU_DELAY_MS = 150L
+     }
+ }
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt
+index e37bbb95c..955abbeaf 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/common/WindowDecorTaskResourceLoaderImpl.kt
+@@ -107,6 +107,8 @@ class WindowDecorTaskResourceLoaderImpl(
+      */
+     @VisibleForTesting val localeListOnCache = HashMap<Int, LocaleList>()
+ 
++    private val customIconKeyOnCache = HashMap<Int, String>()
++
+     init {
+         shellInit.addInitCallback(this::onInit, this)
+     }
+@@ -118,6 +120,7 @@ class WindowDecorTaskResourceLoaderImpl(
+                 override fun onUserChanged(newUserId: Int, userContext: Context) {
+                     // No need to hold on to resources for tasks of another profile.
+                     taskToResourceCache.clear()
++                    customIconKeyOnCache.clear()
+                 }
+             }
+         )
+@@ -149,12 +152,21 @@ class WindowDecorTaskResourceLoaderImpl(
+             } else {
+                 null
+             }
++        val currentCustomIconKey =
++            if (isCustomLabelHost) {
++                buildCustomIconKey(taskInfo.taskDescription)
++            } else {
++                ""
++            }
+         val customLabelMatches =
+             currentCustomLabel == null || currentCustomLabel == cachedResources?.appName?.toString()
++        val customIconMatches =
++            !isCustomLabelHost || currentCustomIconKey == customIconKeyOnCache[taskInfo.taskId]
+         if (
+             cachedResources != null &&
+                 taskInfo.getConfiguration().getLocales().equals(localeListActiveOnCacheTime) &&
+-                customLabelMatches
++                customLabelMatches &&
++                customIconMatches
+         ) {
+             callback(cachedResources.appName, cachedResources.appIcon)
+             return
+@@ -164,6 +176,9 @@ class WindowDecorTaskResourceLoaderImpl(
+             val resources = loadAppResources(taskInfo)
+             if (resources.shouldCacheResult) {
+                 taskToResourceCache[taskInfo.taskId] = resources
++                if (isCustomLabelHost) {
++                    customIconKeyOnCache[taskInfo.taskId] = currentCustomIconKey
++                }
+             }
+             localeListOnCache[taskInfo.taskId] = taskInfo.getConfiguration().getLocales()
+             callback(resources.appName, resources.appIcon)
+@@ -195,6 +210,14 @@ class WindowDecorTaskResourceLoaderImpl(
+         existingTasks.remove(taskInfo.taskId)
+         taskToResourceCache.remove(taskInfo.taskId)
+         localeListOnCache.remove(taskInfo.taskId)
++        customIconKeyOnCache.remove(taskInfo.taskId)
++    }
++
++    private fun buildCustomIconKey(desc: ActivityManager.TaskDescription?): String {
++        if (desc == null) return ""
++        val file = desc.iconFilename ?: ""
++        val memGen = desc.inMemoryIcon?.generationId ?: 0
++        return "$file#$memGen"
+     }
+ 
+     private fun checkWindowDecorExists(taskInfo: RunningTaskInfo) {

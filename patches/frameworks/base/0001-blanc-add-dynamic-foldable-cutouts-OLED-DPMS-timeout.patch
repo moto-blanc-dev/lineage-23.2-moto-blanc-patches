@@ -1,0 +1,708 @@
+From 4efd72a5905605c989a4a31452448696c308b857 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 12:11:45 +0800
+Subject: [PATCH 01/10] blanc: add dynamic foldable cutouts, OLED DPMS timeout,
+ PAM lockscreen, and Linux Settings sync
+
+Change-Id: Ida50a38a9bcea104e8501292a00b3e44fb695794
+---
+ core/java/android/view/DisplayCutout.java     |  35 ++
+ .../server/blanc/RobotBridgeSyncService.java  | 415 ++++++++++++++++++
+ .../locksettings/LockSettingsService.java     | 152 ++++++-
+ .../server/power/PowerManagerService.java     |   4 +
+ .../java/com/android/server/SystemServer.java |  11 +
+ 5 files changed, 614 insertions(+), 3 deletions(-)
+ create mode 100644 services/core/java/com/android/server/blanc/RobotBridgeSyncService.java
+
+diff --git a/core/java/android/view/DisplayCutout.java b/core/java/android/view/DisplayCutout.java
+index c34da2b99..d4f1659ce 100644
+--- a/core/java/android/view/DisplayCutout.java
++++ b/core/java/android/view/DisplayCutout.java
+@@ -1184,6 +1184,41 @@ public final class DisplayCutout {
+     public static DisplayCutout fromResourcesRectApproximation(Resources res,
+             String displayUniqueId, int physicalDisplayWidth, int physicalDisplayHeight,
+             int displayWidth, int displayHeight) {
++        if (android.os.SystemProperties.getBoolean("ro.blanc.phone", false)) {
++            int cx = -1, cy = 0, cw = 0, ch = 0;
++            final String prop = android.os.SystemProperties.get("waydroid.display_cutout", "");
++            if (!TextUtils.isEmpty(prop)) {
++                final String[] parts = prop.split(",");
++                if (parts.length == 4) {
++                    try {
++                        cx = Integer.parseInt(parts[0].trim());
++                        cy = Integer.parseInt(parts[1].trim());
++                        cw = Integer.parseInt(parts[2].trim());
++                        ch = Integer.parseInt(parts[3].trim());
++                    } catch (NumberFormatException ignored) {
++                        cx = -1;
++                    }
++                }
++            }
++            if (cx < 0 || cw <= 0 || ch <= 0) {
++                if (displayWidth == 1080 && displayHeight == 2520) {
++                    cx = 502; cy = 0; cw = 76; ch = 116;
++                } else if (displayWidth == 2232 && displayHeight == 2484) {
++                    cx = 2080; cy = 0; cw = 152; ch = 116;
++                }
++            }
++            if (cx >= 0 && cw > 0 && ch > 0) {
++                final String spec = "@left M " + cx + "," + cy
++                        + " L " + (cx + cw) + "," + cy
++                        + " L " + (cx + cw) + "," + (cy + ch)
++                        + " L " + cx + "," + (cy + ch) + " Z";
++                return pathAndDisplayCutoutFromSpec(spec, spec, physicalDisplayWidth,
++                        physicalDisplayHeight, displayWidth, displayHeight,
++                        DENSITY_DEVICE_STABLE / (float) DENSITY_DEFAULT,
++                        getWaterfallInsets(res, displayUniqueId),
++                        getDisplayCutoutSideOverrides(res, displayUniqueId)).second;
++            }
++        }
+         return pathAndDisplayCutoutFromSpec(getDisplayCutoutPath(res, displayUniqueId),
+                 getDisplayCutoutApproximationRect(res, displayUniqueId), physicalDisplayWidth,
+                 physicalDisplayHeight, displayWidth, displayHeight,
+diff --git a/services/core/java/com/android/server/blanc/RobotBridgeSyncService.java b/services/core/java/com/android/server/blanc/RobotBridgeSyncService.java
+new file mode 100644
+index 000000000..83012792d
+--- /dev/null
++++ b/services/core/java/com/android/server/blanc/RobotBridgeSyncService.java
+@@ -0,0 +1,415 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Minimal bidirectional bridge between LineageOS 23.2 system_server and mainline
++ * Linux host daemon robot-linux-bridge (/run/robot-bridge/sys.sock).
++ * Syncs Locale, Timezone/NTP, Hostname, Dark Theme, Hardware Keys, and System Power.
++ */
++
++package com.android.server.blanc;
++
++import android.app.ActivityManager;
++import android.app.AlarmManager;
++import android.app.UiModeManager;
++import android.content.BroadcastReceiver;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.res.Configuration;
++import android.database.ContentObserver;
++import android.hardware.input.InputManagerGlobal;
++import android.net.LocalSocket;
++import android.net.LocalSocketAddress;
++import android.net.Uri;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.LocaleList;
++import android.os.SystemClock;
++import android.os.SystemProperties;
++import android.provider.Settings;
++import android.text.TextUtils;
++import android.util.Slog;
++import android.view.InputDevice;
++import android.view.KeyCharacterMap;
++import android.view.KeyEvent;
++
++import com.android.server.SystemService;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.Locale;
++import java.util.TimeZone;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++public final class RobotBridgeSyncService extends SystemService {
++    private static final String TAG = "RobotBridgeSyncService";
++    private static final String SYS_SOCK = "/run/robot-bridge/sys.sock";
++
++    private final Context mContext;
++    private HandlerThread mWorkThread;
++    private Handler mWorkHandler;
++    private final AtomicBoolean mSuppressSync = new AtomicBoolean(false);
++    private volatile boolean mRunning = false;
++
++    public RobotBridgeSyncService(Context context) {
++        super(context);
++        mContext = context;
++    }
++
++    @Override
++    public void onStart() {
++        mWorkThread = new HandlerThread("RobotBridgeSync");
++        mWorkThread.start();
++        mWorkHandler = new Handler(mWorkThread.getLooper());
++    }
++
++    @Override
++    public void onBootPhase(int phase) {
++        if (phase == PHASE_BOOT_COMPLETED) {
++            mRunning = true;
++            registerObservers();
++            mWorkHandler.post(this::syncFromLinuxHost);
++            Thread subThread = new Thread(this::eventLoop, "RobotBridgeEvents");
++            subThread.setDaemon(true);
++            subThread.start();
++        }
++    }
++
++    private JSONObject sysRpc(JSONObject req) {
++        LocalSocket sock = new LocalSocket(LocalSocket.SOCKET_STREAM);
++        try {
++            sock.connect(new LocalSocketAddress(SYS_SOCK, LocalSocketAddress.Namespace.FILESYSTEM));
++            sock.setSoTimeout(2000);
++            OutputStream os = sock.getOutputStream();
++            os.write((req.toString() + "\n").getBytes(StandardCharsets.UTF_8));
++            os.flush();
++            BufferedReader br = new BufferedReader(
++                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
++            String line = br.readLine();
++            if (line != null && !line.isEmpty()) {
++                return new JSONObject(line);
++            }
++        } catch (Exception e) {
++            Slog.w(TAG, "sys.sock RPC failed: " + e.getMessage());
++        } finally {
++            try { sock.close(); } catch (Exception ignored) {}
++        }
++        return null;
++    }
++
++    private void syncFromLinuxHost() {
++        mSuppressSync.set(true);
++        try {
++            // Claim hardware power-key delegation from robot-wm
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 1);
++                req.put("cmd", "power_key_mode_set");
++                req.put("mode", "bridge");
++                sysRpc(req);
++            } catch (Exception ignored) {}
++
++            // 1. Locale
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 2);
++                req.put("cmd", "locale_get");
++                JSONObject resp = sysRpc(req);
++                if (resp != null && resp.optBoolean("ok", false)) {
++                    applyLinuxLocale(resp.optString("languageTag", ""));
++                }
++            } catch (Exception e) {
++                Slog.w(TAG, "Initial locale sync failed", e);
++            }
++
++            // 2. Timezone & NTP
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 3);
++                req.put("cmd", "time_get");
++                JSONObject resp = sysRpc(req);
++                if (resp != null && resp.optBoolean("ok", false)) {
++                    applyLinuxTime(resp);
++                }
++            } catch (Exception e) {
++                Slog.w(TAG, "Initial time sync failed", e);
++            }
++
++            // 3. Hostname -> DEVICE_NAME
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 4);
++                req.put("cmd", "hostname_get");
++                JSONObject resp = sysRpc(req);
++                if (resp != null && resp.optBoolean("ok", false)) {
++                    String host = resp.optString("hostname", "");
++                    if (!TextUtils.isEmpty(host)) {
++                        Settings.Global.putString(
++                                mContext.getContentResolver(), Settings.Global.DEVICE_NAME, host);
++                    }
++                }
++            } catch (Exception e) {
++                Slog.w(TAG, "Initial hostname sync failed", e);
++            }
++
++            // 4. Dark Theme
++            try {
++                JSONObject req = new JSONObject();
++                req.put("id", 5);
++                req.put("cmd", "theme_get");
++                JSONObject resp = sysRpc(req);
++                if (resp != null && resp.optBoolean("ok", false) && resp.has("dark")) {
++                    boolean dark = resp.optBoolean("dark", false);
++                    UiModeManager uim = mContext.getSystemService(UiModeManager.class);
++                    if (uim != null) {
++                        int target = dark ? UiModeManager.MODE_NIGHT_YES : UiModeManager.MODE_NIGHT_NO;
++                        if (uim.getNightMode() != target) {
++                            uim.setNightMode(target);
++                        }
++                    }
++                }
++            } catch (Exception e) {
++                Slog.w(TAG, "Initial theme sync failed", e);
++            }
++        } finally {
++            mWorkHandler.postDelayed(() -> mSuppressSync.set(false), 1500);
++        }
++    }
++
++    private void applyLinuxLocale(String tag) {
++        if (TextUtils.isEmpty(tag)) return;
++        Locale loc = Locale.forLanguageTag(tag.replace('_', '-'));
++        if (TextUtils.isEmpty(loc.getLanguage())) return;
++        Locale cur = Locale.getDefault();
++        if (cur.toLanguageTag().equalsIgnoreCase(loc.toLanguageTag())) return;
++        try {
++            Configuration config = ActivityManager.getService().getConfiguration();
++            config.setLocales(new LocaleList(loc));
++            config.userSetLocale = true;
++            ActivityManager.getService().updatePersistentConfiguration(config);
++        } catch (Exception e) {
++            Slog.w(TAG, "Failed to apply Linux locale " + tag, e);
++        }
++    }
++
++    private void applyLinuxTime(JSONObject data) {
++        String tz = data.optString("timezone", "");
++        if (!TextUtils.isEmpty(tz) && !tz.equals(TimeZone.getDefault().getID())) {
++            AlarmManager am = mContext.getSystemService(AlarmManager.class);
++            if (am != null) {
++                try {
++                    am.setTimeZone(tz);
++                } catch (Exception e) {
++                    Slog.w(TAG, "Failed to apply Linux timezone " + tz, e);
++                }
++            }
++        }
++        if (data.has("ntp")) {
++            int ntpVal = data.optBoolean("ntp", true) ? 1 : 0;
++            int cur = Settings.Global.getInt(
++                    mContext.getContentResolver(), Settings.Global.AUTO_TIME, 1);
++            if (cur != ntpVal) {
++                Settings.Global.putInt(
++                        mContext.getContentResolver(), Settings.Global.AUTO_TIME, ntpVal);
++            }
++        }
++    }
++
++    private void registerObservers() {
++        final ContentResolver cr = mContext.getContentResolver();
++
++        IntentFilter filter = new IntentFilter();
++        filter.addAction(Intent.ACTION_LOCALE_CHANGED);
++        filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
++        filter.addAction(Intent.ACTION_TIME_CHANGED);
++        filter.addAction(Intent.ACTION_SHUTDOWN);
++        mContext.registerReceiver(new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context ctx, Intent intent) {
++                String action = intent.getAction();
++                if (Intent.ACTION_SHUTDOWN.equals(action)) {
++                    String pctl = SystemProperties.get("sys.powerctl", "");
++                    final String cmd = pctl.startsWith("reboot") ? "power_reboot" : "power_off";
++                    mWorkHandler.post(() -> {
++                        try {
++                            JSONObject req = new JSONObject();
++                            req.put("id", 99);
++                            req.put("cmd", cmd);
++                            sysRpc(req);
++                        } catch (Exception ignored) {}
++                    });
++                    return;
++                }
++                if (mSuppressSync.get()) return;
++                if (Intent.ACTION_LOCALE_CHANGED.equals(action)) {
++                    final String tag = Locale.getDefault().toLanguageTag();
++                    mWorkHandler.post(() -> {
++                        try {
++                            JSONObject req = new JSONObject();
++                            req.put("id", 10);
++                            req.put("cmd", "locale_set");
++                            req.put("languageTag", tag);
++                            sysRpc(req);
++                        } catch (Exception ignored) {}
++                    });
++                } else if (Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
++                    final String tz = TimeZone.getDefault().getID();
++                    mWorkHandler.post(() -> {
++                        try {
++                            JSONObject req = new JSONObject();
++                            req.put("id", 11);
++                            req.put("cmd", "time_set_timezone");
++                            req.put("timezone", tz);
++                            sysRpc(req);
++                        } catch (Exception ignored) {}
++                    });
++                } else if (Intent.ACTION_TIME_CHANGED.equals(action)) {
++                    boolean autoTime = Settings.Global.getInt(cr, Settings.Global.AUTO_TIME, 1) != 0;
++                    if (!autoTime) {
++                        final long nowMs = System.currentTimeMillis();
++                        mWorkHandler.post(() -> {
++                            try {
++                                JSONObject req = new JSONObject();
++                                req.put("id", 12);
++                                req.put("cmd", "time_set_epoch_ms");
++                                req.put("epochMillis", nowMs);
++                                sysRpc(req);
++                            } catch (Exception ignored) {}
++                        });
++                    }
++                }
++            }
++        }, filter, null, mWorkHandler);
++
++        ContentObserver settingsObs = new ContentObserver(mWorkHandler) {
++            @Override
++            public void onChange(boolean selfChange, Uri uri) {
++                if (mSuppressSync.get() || uri == null) return;
++                String name = uri.getLastPathSegment();
++                if (Settings.Global.AUTO_TIME.equals(name)) {
++                    boolean enabled = Settings.Global.getInt(cr, Settings.Global.AUTO_TIME, 1) != 0;
++                    try {
++                        JSONObject req = new JSONObject();
++                        req.put("id", 13);
++                        req.put("cmd", "time_set_ntp");
++                        req.put("enabled", enabled);
++                        sysRpc(req);
++                    } catch (Exception ignored) {}
++                } else if (Settings.Global.DEVICE_NAME.equals(name)) {
++                    String devName = Settings.Global.getString(cr, Settings.Global.DEVICE_NAME);
++                    if (!TextUtils.isEmpty(devName)) {
++                        try {
++                            JSONObject req = new JSONObject();
++                            req.put("id", 14);
++                            req.put("cmd", "hostname_set");
++                            req.put("hostname", devName);
++                            sysRpc(req);
++                        } catch (Exception ignored) {}
++                    }
++                } else if (Settings.Secure.UI_NIGHT_MODE.equals(name)) {
++                    int mode = Settings.Secure.getInt(
++                            cr, Settings.Secure.UI_NIGHT_MODE, UiModeManager.MODE_NIGHT_NO);
++                    boolean dark = (mode == UiModeManager.MODE_NIGHT_YES);
++                    try {
++                        JSONObject req = new JSONObject();
++                        req.put("id", 15);
++                        req.put("cmd", "theme_set_dark");
++                        req.put("dark", dark);
++                        sysRpc(req);
++                    } catch (Exception ignored) {}
++                }
++            }
++        };
++        cr.registerContentObserver(
++                Settings.Global.getUriFor(Settings.Global.AUTO_TIME), false, settingsObs);
++        cr.registerContentObserver(
++                Settings.Global.getUriFor(Settings.Global.DEVICE_NAME), false, settingsObs);
++        cr.registerContentObserver(
++                Settings.Secure.getUriFor(Settings.Secure.UI_NIGHT_MODE), false, settingsObs);
++    }
++
++    private void eventLoop() {
++        while (mRunning) {
++            LocalSocket sock = new LocalSocket(LocalSocket.SOCKET_STREAM);
++            try {
++                sock.connect(new LocalSocketAddress(SYS_SOCK, LocalSocketAddress.Namespace.FILESYSTEM));
++                JSONObject sub = new JSONObject();
++                sub.put("id", 100);
++                sub.put("cmd", "subscribe");
++                JSONArray topics = new JSONArray();
++                topics.put("sys");
++                topics.put("hw_key");
++                sub.put("topics", topics);
++                OutputStream os = sock.getOutputStream();
++                os.write((sub.toString() + "\n").getBytes(StandardCharsets.UTF_8));
++                os.flush();
++
++                BufferedReader br = new BufferedReader(
++                        new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
++                String line;
++                while (mRunning && (line = br.readLine()) != null) {
++                    if (line.isEmpty()) continue;
++                    handleBridgeEvent(line);
++                }
++            } catch (Exception e) {
++                Slog.d(TAG, "Bridge event stream disconnected: " + e.getMessage());
++            } finally {
++                try { sock.close(); } catch (Exception ignored) {}
++            }
++            SystemClock.sleep(2000);
++        }
++    }
++
++    private void handleBridgeEvent(String line) {
++        try {
++            JSONObject ev = new JSONObject(line);
++            String type = ev.optString("event", "");
++            if ("sys_changed".equals(type)) {
++                String domain = ev.optString("domain", "");
++                JSONObject data = ev.optJSONObject("data");
++                if (data == null) return;
++                mWorkHandler.post(() -> {
++                    mSuppressSync.set(true);
++                    try {
++                        if ("locale".equals(domain)) {
++                            applyLinuxLocale(data.optString("languageTag", ""));
++                        } else if ("time".equals(domain)) {
++                            applyLinuxTime(data);
++                        } else if ("hostname".equals(domain)) {
++                            String host = data.optString("hostname", "");
++                            if (!TextUtils.isEmpty(host)) {
++                                Settings.Global.putString(
++                                        mContext.getContentResolver(),
++                                        Settings.Global.DEVICE_NAME, host);
++                            }
++                        }
++                    } finally {
++                        mWorkHandler.postDelayed(() -> mSuppressSync.set(false), 1000);
++                    }
++                });
++            } else if ("hw_key".equals(type)) {
++                String key = ev.optString("key", "");
++                String action = ev.optString("action", "");
++                if (!"power".equals(key)) return;
++                int keyAction = "press".equals(action) ? KeyEvent.ACTION_DOWN
++                        : ("release".equals(action) ? KeyEvent.ACTION_UP : -1);
++                if (keyAction < 0) return;
++                long now = SystemClock.uptimeMillis();
++                KeyEvent ke = new KeyEvent(now, now, keyAction, KeyEvent.KEYCODE_POWER,
++                        0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
++                        KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD);
++                InputManagerGlobal.getInstance().injectInputEvent(
++                        ke, android.hardware.input.InputManager.INJECT_INPUT_EVENT_MODE_ASYNC);
++            }
++        } catch (Exception e) {
++            Slog.w(TAG, "Failed to handle bridge event", e);
++        }
++    }
++}
+diff --git a/services/core/java/com/android/server/locksettings/LockSettingsService.java b/services/core/java/com/android/server/locksettings/LockSettingsService.java
+index 0f727fc02..e9398f6dc 100644
+--- a/services/core/java/com/android/server/locksettings/LockSettingsService.java
++++ b/services/core/java/com/android/server/locksettings/LockSettingsService.java
+@@ -1537,6 +1537,99 @@ public class LockSettingsService extends ILockSettings.Stub {
+      * {@link #CREDENTIAL_TYPE_PATTERN}, {@link #CREDENTIAL_TYPE_PIN} and
+      * {@link #CREDENTIAL_TYPE_PASSWORD}
+      */
++    private static final String BLANC_AUTH_SOCK = "/run/robot-bridge/auth.sock";
++    private volatile long mBlancPamCheckMs = 0L;
++    private volatile boolean mBlancPamHasPassword = false;
++
++    private static org.json.JSONObject blancAuthRpc(org.json.JSONObject req) {
++        android.net.LocalSocket sock = new android.net.LocalSocket(
++                android.net.LocalSocket.SOCKET_STREAM);
++        try {
++            sock.connect(new android.net.LocalSocketAddress(
++                    BLANC_AUTH_SOCK, android.net.LocalSocketAddress.Namespace.FILESYSTEM));
++            sock.setSoTimeout(3000);
++            java.io.OutputStream os = sock.getOutputStream();
++            os.write((req.toString() + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
++            os.flush();
++            java.io.BufferedReader br = new java.io.BufferedReader(
++                    new java.io.InputStreamReader(
++                            sock.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
++            String line = br.readLine();
++            if (line != null && !line.isEmpty()) {
++                return new org.json.JSONObject(line);
++            }
++        } catch (Exception e) {
++            Slog.w(TAG, "blanc auth.sock RPC failed: " + e.getMessage());
++        } finally {
++            try { sock.close(); } catch (Exception ignored) {}
++        }
++        return null;
++    }
++
++    private boolean blancPamHasPassword() {
++        if (!SystemProperties.getBoolean("ro.blanc.phone", false)) {
++            return false;
++        }
++        long now = android.os.SystemClock.elapsedRealtime();
++        if (now - mBlancPamCheckMs < 5000L) {
++            return mBlancPamHasPassword;
++        }
++        try {
++            org.json.JSONObject req = new org.json.JSONObject();
++            req.put("id", 1);
++            req.put("cmd", "pam_status");
++            org.json.JSONObject resp = blancAuthRpc(req);
++            if (resp != null && resp.optBoolean("ok", false)) {
++                mBlancPamHasPassword = resp.optBoolean("hasPassword", false);
++                mBlancPamCheckMs = now;
++            }
++        } catch (Exception ignored) {}
++        return mBlancPamHasPassword;
++    }
++
++    private Boolean blancPamAuthenticate(LockscreenCredential credential) {
++        if (!SystemProperties.getBoolean("ro.blanc.phone", false)
++                || credential == null || credential.isNone()) {
++            return null;
++        }
++        byte[] raw = credential.getCredential();
++        if (raw == null) return null;
++        try {
++            org.json.JSONObject req = new org.json.JSONObject();
++            req.put("id", 2);
++            req.put("cmd", "pam_authenticate");
++            req.put("password", new String(raw, java.nio.charset.StandardCharsets.UTF_8));
++            org.json.JSONObject resp = blancAuthRpc(req);
++            if (resp != null && resp.optBoolean("ok", false)) {
++                return resp.optBoolean("authenticated", false);
++            }
++        } catch (Exception e) {
++            Slog.w(TAG, "blanc PAM authenticate error", e);
++        }
++        return null;
++    }
++
++    private void blancPamSyncChange(LockscreenCredential oldCred, LockscreenCredential newCred) {
++        if (!SystemProperties.getBoolean("ro.blanc.phone", false)
++                || newCred == null || newCred.isNone()) {
++            return;
++        }
++        byte[] newRaw = newCred.getCredential();
++        byte[] oldRaw = (oldCred != null && !oldCred.isNone()) ? oldCred.getCredential() : new byte[0];
++        if (newRaw == null) return;
++        try {
++            org.json.JSONObject req = new org.json.JSONObject();
++            req.put("id", 3);
++            req.put("cmd", "pam_change_password");
++            req.put("oldPassword", new String(oldRaw, java.nio.charset.StandardCharsets.UTF_8));
++            req.put("newPassword", new String(newRaw, java.nio.charset.StandardCharsets.UTF_8));
++            blancAuthRpc(req);
++            mBlancPamCheckMs = 0L;
++        } catch (Exception e) {
++            Slog.w(TAG, "blanc PAM change password sync failed", e);
++        }
++    }
++
+     private int getCredentialTypeInternal(int userId) {
+         if (isSpecialUserId(userId)) {
+             return mSpManager.getSpecialUserCredentialType(userId);
+@@ -1544,10 +1637,17 @@ public class LockSettingsService extends ILockSettings.Stub {
+         synchronized (mSpManager) {
+             final long protectorId = getCurrentLskfBasedProtectorId(userId);
+             if (protectorId == SyntheticPasswordManager.NULL_PROTECTOR_ID) {
++                if (userId == UserHandle.USER_SYSTEM && blancPamHasPassword()) {
++                    return LockPatternUtils.CREDENTIAL_TYPE_PASSWORD;
++                }
+                 // Only possible for new users during early boot (before onThirdPartyAppsStarted())
+                 return CREDENTIAL_TYPE_NONE;
+             }
+             int rawType = mSpManager.getCredentialType(protectorId, userId);
++            if (rawType == CREDENTIAL_TYPE_NONE && userId == UserHandle.USER_SYSTEM
++                    && blancPamHasPassword()) {
++                return LockPatternUtils.CREDENTIAL_TYPE_PASSWORD;
++            }
+             if (rawType != CREDENTIAL_TYPE_PASSWORD_OR_PIN) {
+                 return rawType;
+             }
+@@ -2033,6 +2133,9 @@ public class LockSettingsService extends ILockSettings.Stub {
+                     mStrongAuth.reportUnlock(userId);
+                 }
+                 sendCredentialsOnChangeIfRequired(credential, userId, isLockTiedToParent);
++                if (userId == UserHandle.USER_SYSTEM && !credential.isNone()) {
++                    blancPamSyncChange(savedCredential, credential);
++                }
+                 return true;
+             }
+         } finally {
+@@ -2483,9 +2586,52 @@ public class LockSettingsService extends ILockSettings.Stub {
+                 }
+                 return reportResultToSoftwareRateLimiter(response, lskfId, credential);
+             }
+-            authResult = mSpManager.unlockLskfBasedProtector(
+-                    getGateKeeperService(), protectorId, credential, userId, progressCallback);
+-            response = reportResultToSoftwareRateLimiter(authResult.response, lskfId, credential);
++            if (userId == UserHandle.USER_SYSTEM && blancPamHasPassword()) {
++                Boolean pamOk = blancPamAuthenticate(credential);
++                if (Boolean.FALSE.equals(pamOk)) {
++                    response = reportResultToSoftwareRateLimiter(
++                            VerifyCredentialResponse.fromError(), lskfId, credential);
++                    notifyLockSettingsStateListeners(false, userId);
++                    return response;
++                }
++                if (Boolean.TRUE.equals(pamOk)) {
++                    int localRaw = (protectorId == SyntheticPasswordManager.NULL_PROTECTOR_ID)
++                            ? CREDENTIAL_TYPE_NONE
++                            : mSpManager.getCredentialType(protectorId, userId);
++                    if (localRaw == CREDENTIAL_TYPE_NONE) {
++                        AuthenticationResult noneRes = mSpManager.unlockLskfBasedProtector(
++                                getGateKeeperService(), protectorId,
++                                LockscreenCredential.createNone(), userId, null);
++                        if (noneRes.syntheticPassword != null) {
++                            setLockCredentialWithSpLocked(credential, noneRes.syntheticPassword, userId);
++                            authResult = new AuthenticationResult();
++                            authResult.syntheticPassword = noneRes.syntheticPassword;
++                            authResult.response = VerifyCredentialResponse.OK;
++                            response = reportResultToSoftwareRateLimiter(
++                                    VerifyCredentialResponse.OK, lskfId, credential);
++                        } else {
++                            authResult = mSpManager.unlockLskfBasedProtector(
++                                    getGateKeeperService(), protectorId, credential, userId, progressCallback);
++                            response = reportResultToSoftwareRateLimiter(
++                                    authResult.response, lskfId, credential);
++                        }
++                    } else {
++                        authResult = mSpManager.unlockLskfBasedProtector(
++                                getGateKeeperService(), protectorId, credential, userId, progressCallback);
++                        response = reportResultToSoftwareRateLimiter(
++                                authResult.response, lskfId, credential);
++                    }
++                } else {
++                    authResult = mSpManager.unlockLskfBasedProtector(
++                            getGateKeeperService(), protectorId, credential, userId, progressCallback);
++                    response = reportResultToSoftwareRateLimiter(
++                            authResult.response, lskfId, credential);
++                }
++            } else {
++                authResult = mSpManager.unlockLskfBasedProtector(
++                        getGateKeeperService(), protectorId, credential, userId, progressCallback);
++                response = reportResultToSoftwareRateLimiter(authResult.response, lskfId, credential);
++            }
+ 
+             if (response.isMatched()) {
+                 if ((flags & VERIFY_FLAG_WRITE_REPAIR_MODE_PW) != 0) {
+diff --git a/services/core/java/com/android/server/power/PowerManagerService.java b/services/core/java/com/android/server/power/PowerManagerService.java
+index cfe540727..6d3c18727 100644
+--- a/services/core/java/com/android/server/power/PowerManagerService.java
++++ b/services/core/java/com/android/server/power/PowerManagerService.java
+@@ -3742,6 +3742,10 @@ public final class PowerManagerService extends SystemService
+             } else if (shouldNapAtBedTimeLocked(powerGroup)) {
+                 changed = dreamPowerGroupLocked(powerGroup, time,
+                         Process.SYSTEM_UID, /* allowWake= */ false);
++            } else if (SystemProperties.getBoolean("ro.blanc.phone", false)) {
++                changed = dozePowerGroupLocked(powerGroup, time,
++                        PowerManager.GO_TO_SLEEP_REASON_TIMEOUT, Process.SYSTEM_UID,
++                        /* allowSleepToDozeTransition */ false);
+             } else {
+                 //changed = dozePowerGroupLocked(powerGroup, time,
+                 //        PowerManager.GO_TO_SLEEP_REASON_TIMEOUT, Process.SYSTEM_UID,
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index 8297f19aa..99492bc1d 100644
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -3628,6 +3628,17 @@ public final class SystemServer implements Dumpable {
+         }
+         t.traceEnd();
+ 
++        if (SystemProperties.getBoolean("ro.blanc.phone", false)) {
++            t.traceBegin("StartRobotBridgeSyncService");
++            try {
++                mSystemServiceManager.startService(
++                        com.android.server.blanc.RobotBridgeSyncService.class);
++            } catch (Throwable e) {
++                reportWtf("starting RobotBridgeSyncService", e);
++            }
++            t.traceEnd();
++        }
++
+         t.traceEnd(); // startOtherServices
+     }
+ 

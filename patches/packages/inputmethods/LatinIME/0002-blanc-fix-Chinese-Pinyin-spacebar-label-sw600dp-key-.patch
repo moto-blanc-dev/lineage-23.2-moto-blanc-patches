@@ -1,0 +1,1766 @@
+From 14371148d68c0293a39b4ff155c27cd1e9413e08 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 23:12:57 +0800
+Subject: [PATCH 2/2] blanc: fix Chinese Pinyin spacebar label, sw600dp key
+ style crash, tap latency, and re-wake recovery
+
+Change-Id: I4152b9cacad5b3349a408885c55c8e196f74d5bb
+---
+ java/res/values/donottranslate.xml            |   3 +
+ java/res/xml-sw600dp/key_styles_common.xml    |   9 +-
+ .../keyboard/KeyboardSwitcher.java            |  10 +
+ .../keyboard/MainKeyboardView.java            |  37 +-
+ .../android/inputmethod/latin/InputView.java  |   3 +
+ .../android/inputmethod/latin/LatinIME.java   | 142 +++++--
+ .../latin/chinese/FcitxBridgeClient.java      | 316 ++++++++++++---
+ .../latin/chinese/FcitxPinyinController.java  | 368 +++++++++++++++---
+ .../suggestions/SuggestionStripView.java      | 132 +++++--
+ 9 files changed, 870 insertions(+), 150 deletions(-)
+
+diff --git a/java/res/values/donottranslate.xml b/java/res/values/donottranslate.xml
+index 9077e8e..7d2b2a4 100644
+--- a/java/res/values/donottranslate.xml
++++ b/java/res/values/donottranslate.xml
+@@ -133,6 +133,9 @@
+         <item>sv:AsciiCapable,SupportTouchPositionCorrection,EmojiCapable</item>
+         <item>nordic</item>
+     </string-array>
++    <!-- Endonym labels displayed on the spacebar when switching Chinese/English mode -->
++    <string name="spacebar_label_chinese" translatable="false">中文</string>
++    <string name="spacebar_label_english" translatable="false">English</string>
+     <!-- Chinese Pinyin Shuangpin scheme entry values (matches robot-fcitx-ime config) -->
+     <string-array name="prefs_pinyin_shuangpin_values" translatable="false">
+         <item>none</item>
+diff --git a/java/res/xml-sw600dp/key_styles_common.xml b/java/res/xml-sw600dp/key_styles_common.xml
+index 3912470..29e6c1a 100644
+--- a/java/res/xml-sw600dp/key_styles_common.xml
++++ b/java/res/xml-sw600dp/key_styles_common.xml
+@@ -101,8 +101,13 @@
+     <key-style
+         latin:styleName="languageSwitchKeyStyle"
+         latin:keySpec="!icon/language_switch_key|!code/key_language_switch"
+-        latin:keyActionFlags="noKeyPreview|altCodeWhileTyping|enableLongPress"
+-        latin:altCode="!code/key_space" />
++        latin:keyActionFlags="noKeyPreview|enableLongPress" />
++    <key-style
++        latin:styleName="pinyinSwitchKeyStyle"
++        latin:keySpec="&#x4E2D;/&#x82F1;|!code/key_language_switch"
++        latin:keyLabelFlags="autoXScale|preserveCase|followFunctionalTextColor"
++        latin:keyActionFlags="noKeyPreview|enableLongPress"
++        latin:backgroundType="functional" />
+     <key-style
+         latin:styleName="emojiKeyStyle"
+         latin:keySpec="!icon/emoji_normal_key|!code/key_emoji"
+diff --git a/java/src/com/android/inputmethod/keyboard/KeyboardSwitcher.java b/java/src/com/android/inputmethod/keyboard/KeyboardSwitcher.java
+index 0e813ae..c992db5 100644
+--- a/java/src/com/android/inputmethod/keyboard/KeyboardSwitcher.java
++++ b/java/src/com/android/inputmethod/keyboard/KeyboardSwitcher.java
+@@ -184,10 +184,20 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
+                 .getLanguageOnSpacebarFormatType(newKeyboard.mId.mSubtype);
+         final boolean hasMultipleEnabledIMEsOrSubtypes = mRichImm
+                 .hasMultipleEnabledIMEsOrSubtypes(true /* shouldIncludeAuxiliarySubtypes */);
++        final String spacebarOverride = (mLatinIME != null)
++                ? mLatinIME.getSpacebarLanguageOverride() : null;
++        keyboardView.setSpacebarLanguageOverride(spacebarOverride, false /* animate */);
+         keyboardView.startDisplayLanguageOnSpacebar(subtypeChanged, languageOnSpacebarFormatType,
+                 hasMultipleEnabledIMEsOrSubtypes);
+     }
+ 
++    public void updateSpacebarLanguageLabel(final boolean animate) {
++        if (mKeyboardView != null && mLatinIME != null) {
++            mKeyboardView.setSpacebarLanguageOverride(
++                    mLatinIME.getSpacebarLanguageOverride(), animate);
++        }
++    }
++
+     public Keyboard getKeyboard() {
+         if (mKeyboardView != null) {
+             return mKeyboardView.getKeyboard();
+diff --git a/java/src/com/android/inputmethod/keyboard/MainKeyboardView.java b/java/src/com/android/inputmethod/keyboard/MainKeyboardView.java
+index b51756a..dbd6a29 100644
+--- a/java/src/com/android/inputmethod/keyboard/MainKeyboardView.java
++++ b/java/src/com/android/inputmethod/keyboard/MainKeyboardView.java
+@@ -123,6 +123,7 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
+     private ObjectAnimator mLanguageOnSpacebarFadeoutAnimator;
+     private int mLanguageOnSpacebarFormatType;
+     private boolean mHasMultipleEnabledIMEsOrSubtypes;
++    @Nullable private String mSpacebarLanguageOverride;
+     private int mLanguageOnSpacebarAnimAlpha = Constants.Color.ALPHA_OPAQUE;
+     private final float mLanguageOnSpacebarTextRatio;
+     private float mLanguageOnSpacebarTextSize;
+@@ -773,6 +774,26 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
+         invalidateKey(shortcutKey);
+     }
+ 
++    public void setSpacebarLanguageOverride(@Nullable final String languageOverride,
++            final boolean animate) {
++        final boolean changed = !TextUtils.equals(mSpacebarLanguageOverride, languageOverride);
++        mSpacebarLanguageOverride = languageOverride;
++        if (!changed) {
++            return;
++        }
++        final ObjectAnimator animator = mLanguageOnSpacebarFadeoutAnimator;
++        if (animator != null && animate && !TextUtils.isEmpty(languageOverride)) {
++            setLanguageOnSpacebarAnimAlpha(Constants.Color.ALPHA_OPAQUE);
++            if (animator.isStarted()) {
++                animator.cancel();
++            }
++            animator.start();
++        } else if (animator == null || !animator.isStarted()) {
++            mLanguageOnSpacebarAnimAlpha = mLanguageOnSpacebarFinalAlpha;
++        }
++        invalidateKey(mSpaceKey);
++    }
++
+     public void startDisplayLanguageOnSpacebar(final boolean subtypeChanged,
+             final int languageOnSpacebarFormatType,
+             final boolean hasMultipleEnabledIMEsOrSubtypes) {
+@@ -785,8 +806,10 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
+         if (animator == null) {
+             mLanguageOnSpacebarFormatType = LanguageOnSpacebarUtils.FORMAT_TYPE_NONE;
+         } else {
+-            if (subtypeChanged
+-                    && languageOnSpacebarFormatType != LanguageOnSpacebarUtils.FORMAT_TYPE_NONE) {
++            final boolean hasLanguageLabel =
++                    languageOnSpacebarFormatType != LanguageOnSpacebarUtils.FORMAT_TYPE_NONE
++                    || !TextUtils.isEmpty(mSpacebarLanguageOverride);
++            if (subtypeChanged && hasLanguageLabel) {
+                 setLanguageOnSpacebarAnimAlpha(Constants.Color.ALPHA_OPAQUE);
+                 if (animator.isStarted()) {
+                     animator.cancel();
+@@ -810,8 +833,9 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
+         super.onDrawKeyTopVisuals(key, canvas, paint, params);
+         final int code = key.getCode();
+         if (code == Constants.CODE_SPACE && key.isLongPressEnabled()) {
+-            // If input language are explicitly selected.
+-            if (mLanguageOnSpacebarFormatType != LanguageOnSpacebarUtils.FORMAT_TYPE_NONE) {
++            // If input language are explicitly selected or dynamically overridden (CN/EN mode).
++            if (mLanguageOnSpacebarFormatType != LanguageOnSpacebarUtils.FORMAT_TYPE_NONE
++                    || !TextUtils.isEmpty(mSpacebarLanguageOverride)) {
+                 drawLanguageOnSpacebar(key, canvas, paint);
+             }
+             // Whether space key needs to show the "..." popup hint for special purposes
+@@ -843,6 +867,11 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
+     // Layout language name on spacebar.
+     private String layoutLanguageOnSpacebar(final Paint paint,
+             final RichInputMethodSubtype subtype, final int width) {
++        if (!TextUtils.isEmpty(mSpacebarLanguageOverride)) {
++            if (fitsTextIntoWidth(width, mSpacebarLanguageOverride, paint)) {
++                return mSpacebarLanguageOverride;
++            }
++        }
+         // Choose appropriate language name to fit into the width.
+         if (mLanguageOnSpacebarFormatType == LanguageOnSpacebarUtils.FORMAT_TYPE_FULL_LOCALE) {
+             final String fullText = subtype.getFullDisplayName();
+diff --git a/java/src/com/android/inputmethod/latin/InputView.java b/java/src/com/android/inputmethod/latin/InputView.java
+index f3a8ca1..0037aef 100644
+--- a/java/src/com/android/inputmethod/latin/InputView.java
++++ b/java/src/com/android/inputmethod/latin/InputView.java
+@@ -205,6 +205,9 @@ public final class InputView extends FrameLayout {
+ 
+         @Override
+         protected boolean needsToForward(final int x, final int y) {
++            if (mReceiverView.isChineseGridExpanded()) {
++                return false;
++            }
+             // Forwarding an event only when {@link MainKeyboardView} is visible.
+             // Because the visibility of {@link MainKeyboardView} is controlled by its parent
+             // view in {@link KeyboardSwitcher#setMainKeyboardFrame()}, we should check the
+diff --git a/java/src/com/android/inputmethod/latin/LatinIME.java b/java/src/com/android/inputmethod/latin/LatinIME.java
+index 280f9d9..46a18e9 100644
+--- a/java/src/com/android/inputmethod/latin/LatinIME.java
++++ b/java/src/com/android/inputmethod/latin/LatinIME.java
+@@ -100,6 +100,7 @@ import com.android.inputmethod.latin.utils.ImportantNoticeUtils;
+ import com.android.inputmethod.latin.utils.IntentUtils;
+ import com.android.inputmethod.latin.utils.JniUtils;
+ import com.android.inputmethod.latin.utils.LeakGuardHandlerWrapper;
++import com.android.inputmethod.latin.utils.ResourceUtils;
+ import com.android.inputmethod.latin.utils.StatsUtils;
+ import com.android.inputmethod.latin.utils.StatsUtilsManager;
+ import com.android.inputmethod.latin.utils.SubtypeLocaleUtils;
+@@ -266,8 +267,10 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+             switch (msg.what) {
+             case MSG_UPDATE_SUGGESTION_STRIP:
+                 cancelUpdateSuggestionStrip();
+-                latinIme.mInputLogic.performUpdateSuggestionStripSync(
+-                        latinIme.mSettings.getCurrent(), msg.arg1 /* inputStyle */);
++                if (!latinIme.isChinesePinyinActive()) {
++                    latinIme.mInputLogic.performUpdateSuggestionStripSync(
++                            latinIme.mSettings.getCurrent(), msg.arg1 /* inputStyle */);
++                }
+                 break;
+             case MSG_UPDATE_SHIFT_STATE:
+                 switcher.requestUpdatingShiftState(latinIme.getCurrentAutoCapsState(),
+@@ -283,16 +286,27 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+                 }
+                 break;
+             case MSG_RESUME_SUGGESTIONS:
+-                latinIme.mInputLogic.restartSuggestionsOnWordTouchedByCursor(
+-                        latinIme.mSettings.getCurrent(), false /* forStartInput */,
+-                        latinIme.mKeyboardSwitcher.getCurrentKeyboardScriptId());
++                if (!latinIme.isChinesePinyinActive()) {
++                    latinIme.mInputLogic.restartSuggestionsOnWordTouchedByCursor(
++                            latinIme.mSettings.getCurrent(), false /* forStartInput */,
++                            latinIme.mKeyboardSwitcher.getCurrentKeyboardScriptId());
++                }
+                 break;
+             case MSG_RESUME_SUGGESTIONS_FOR_START_INPUT:
+-                latinIme.mInputLogic.restartSuggestionsOnWordTouchedByCursor(
+-                        latinIme.mSettings.getCurrent(), true /* forStartInput */,
+-                        latinIme.mKeyboardSwitcher.getCurrentKeyboardScriptId());
++                if (!latinIme.isChinesePinyinActive()) {
++                    latinIme.mInputLogic.restartSuggestionsOnWordTouchedByCursor(
++                            latinIme.mSettings.getCurrent(), true /* forStartInput */,
++                            latinIme.mKeyboardSwitcher.getCurrentKeyboardScriptId());
++                }
+                 break;
+             case MSG_REOPEN_DICTIONARIES:
++                // Chinese Pinyin is backed by host fcitx5/libime, not LatinIME binary dicts.
++                if (latinIme.isChinesePinyinSubtype()) {
++                    if (!latinIme.mDictionaryFacilitator.isActive()) {
++                        latinIme.resetDictionaryFacilitatorIfNecessary();
++                    }
++                    break;
++                }
+                 // We need to re-evaluate the currently composing word in case the script has
+                 // changed.
+                 postWaitForDictionaryLoad();
+@@ -655,6 +669,16 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         public void onChineseSingleSubtypeModeChanged(final boolean englishMode) {
+             mKeyboardSwitcher.requestUpdatingShiftState(getCurrentAutoCapsState(),
+                     getCurrentRecapitalizeState());
++            mKeyboardSwitcher.updateSpacebarLanguageLabel(true /* animate */);
++            final MainKeyboardView mainKeyboardView = mKeyboardSwitcher.getMainKeyboardView();
++            if (mainKeyboardView != null) {
++                final SettingsValues sv = mSettings.getCurrent();
++                final boolean allowGesture = sv.mGestureInputEnabled && !isChinesePinyinActive();
++                mainKeyboardView.setGestureHandlingEnabledByUser(
++                        allowGesture,
++                        sv.mGestureTrailEnabled,
++                        sv.mGestureFloatingPreviewTextEnabled);
++            }
+         }
+ 
+         @Override
+@@ -665,6 +689,24 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         }
+     };
+ 
++    boolean isChinesePinyinSubtype() {
++        return mFcitxPinyinController != null && mFcitxPinyinController.isChineseSubtype();
++    }
++
++    boolean isChinesePinyinActive() {
++        return mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive();
++    }
++
++    @Nullable
++    public String getSpacebarLanguageOverride() {
++        if (mFcitxPinyinController == null || !mFcitxPinyinController.isChineseSubtype()) {
++            return null;
++        }
++        return getString(mFcitxPinyinController.isChineseActive()
++                ? R.string.spacebar_label_chinese
++                : R.string.spacebar_label_english);
++    }
++
+     @Override
+     public void onCreate() {
+         Settings.init(this);
+@@ -746,11 +788,15 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         // This method is called on startup and language switch, before the new layout has
+         // been displayed. Opening dictionaries never affects responsivity as dictionaries are
+         // asynchronously loaded.
+-        if (!mHandler.hasPendingReopenDictionaries()) {
+-            resetDictionaryFacilitator(locale);
++        if (!isChinesePinyinSubtype()) {
++            if (!mHandler.hasPendingReopenDictionaries()) {
++                resetDictionaryFacilitator(locale);
++            }
++            refreshPersonalizationDictionarySession(currentSettingsValues);
++            resetDictionaryFacilitatorIfNecessary();
++        } else if (!mDictionaryFacilitator.isActive()) {
++            resetDictionaryFacilitator(Locale.US);
+         }
+-        refreshPersonalizationDictionarySession(currentSettingsValues);
+-        resetDictionaryFacilitatorIfNecessary();
+         mStatsUtilsManager.onLoadSettings(this /* context */, currentSettingsValues);
+     }
+ 
+@@ -789,6 +835,14 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         } else {
+             subtypeLocale = subtypeSwitcherLocale;
+         }
++        if ("zh".equalsIgnoreCase(subtypeLocale.getLanguage())) {
++            // Keep existing LatinIME dictionary warm (or initialize Locale.US once so getLocale()
++            // is never null); Chinese Pinyin uses host robot-fcitx-ime, not a LatinIME .dict.
++            if (!mDictionaryFacilitator.isActive()) {
++                resetDictionaryFacilitator(Locale.US);
++            }
++            return;
++        }
+         if (mDictionaryFacilitator.isForLocale(subtypeLocale)
+                 && mDictionaryFacilitator.isForAccount(mSettings.getCurrent().mAccount)) {
+             return;
+@@ -953,11 +1007,24 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         mSuggestionStripView = (SuggestionStripView)view.findViewById(R.id.suggestion_strip_view);
+         if (hasSuggestionStripView()) {
+             mSuggestionStripView.setListener(this, view);
+-            mSuggestionStripView.setChineseCandidateListener((index, text, isRawFallback) -> {
+-                if (mFcitxPinyinController != null) {
+-                    mFcitxPinyinController.onCandidateSelected(index, text, isRawFallback);
+-                }
+-            });
++            mSuggestionStripView.setChineseCandidateListener(
++                    new SuggestionStripView.ChineseCandidateListener() {
++                        @Override
++                        public void onChineseCandidatePicked(final int index,
++                                @Nonnull final String text, final boolean isRawFallback) {
++                            if (mFcitxPinyinController != null) {
++                                mFcitxPinyinController.onCandidateSelected(
++                                        index, text, isRawFallback);
++                            }
++                        }
++
++                        @Override
++                        public void onChineseCandidatesExpandRequested() {
++                            if (mFcitxPinyinController != null) {
++                                mFcitxPinyinController.onCandidatesExpandRequested();
++                            }
++                        }
++                    });
+         }
+     }
+ 
+@@ -1007,6 +1074,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+ 
+     void onStartInputInternal(final EditorInfo editorInfo, final boolean restarting) {
+         super.onStartInput(editorInfo, restarting);
++        if (mFcitxPinyinController != null) {
++            mFcitxPinyinController.onStartInput();
++        }
+ 
+         // If the primary hint language does not match the current subtype language, then try
+         // to switch to the primary hint language.
+@@ -1105,6 +1175,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         // can go into the correct mode, so we need to do some housekeeping here.
+         final boolean needToCallLoadKeyboardLater;
+         final Suggest suggest = mInputLogic.mSuggest;
++        if (mFcitxPinyinController != null) {
++            mFcitxPinyinController.onStartInput();
++        }
+         if (!isImeSuppressedByHardwareKeyboard()) {
+             // The app calling setText() has the effect of clearing the composing
+             // span, so we should reset our state unconditionally, even if restarting is true.
+@@ -1112,9 +1185,6 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+             // it can adjust its combiners if needed.
+             mInputLogic.startInput(mRichImm.getCombiningRulesExtraValueOfCurrentSubtype(),
+                     currentSettingsValues);
+-            if (mFcitxPinyinController != null) {
+-                mFcitxPinyinController.onStartInput();
+-            }
+ 
+             resetDictionaryFacilitatorIfNecessary();
+ 
+@@ -1135,7 +1205,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+                 // initialSelStart and initialSelEnd sometimes are lying. Make a best effort to
+                 // work around this bug.
+                 mInputLogic.mConnection.tryFixLyingCursorPosition();
+-                mHandler.postResumeSuggestionsForStartInput(true /* shouldDelay */);
++                if (!isChinesePinyinActive()) {
++                    mHandler.postResumeSuggestionsForStartInput(true /* shouldDelay */);
++                }
+                 needToCallLoadKeyboardLater = false;
+             }
+         } else {
+@@ -1143,11 +1215,19 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+             needToCallLoadKeyboardLater = false;
+         }
+ 
+-        if (isDifferentTextField ||
++        final Keyboard existingKeyboard = switcher.getKeyboard();
++        final RichInputMethodSubtype currentSubtype = mRichImm.getCurrentSubtype();
++        final boolean keyboardMissingOrResized = existingKeyboard == null
++                || existingKeyboard.mId.mWidth != ResourceUtils.getDefaultKeyboardWidth(this)
++                || (!existingKeyboard.mId.mSubtype.equals(currentSubtype)
++                        && !existingKeyboard.mId.mSubtype.isNoLanguage());
++        final boolean needsReloadKeyboard = isDifferentTextField || keyboardMissingOrResized;
++
++        if (needsReloadKeyboard ||
+                 !currentSettingsValues.hasSameOrientation(getResources().getConfiguration())) {
+             loadSettings();
+         }
+-        if (isDifferentTextField) {
++        if (needsReloadKeyboard) {
+             mainKeyboardView.closing();
+             currentSettingsValues = mSettings.getCurrent();
+ 
+@@ -1175,6 +1255,7 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+             // Space state must be updated before calling updateShiftState
+             switcher.requestUpdatingShiftState(getCurrentAutoCapsState(),
+                     getCurrentRecapitalizeState());
++            switcher.updateSpacebarLanguageLabel(false /* animate */);
+         }
+         // This will set the punctuation suggestions if next word suggestion is off;
+         // otherwise it will clear the suggestion strip.
+@@ -1202,11 +1283,18 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     public void onWindowShown() {
+         super.onWindowShown();
+         updateNavigationBarColor();
++        if (mFcitxPinyinController != null) {
++            mFcitxPinyinController.onWindowShown();
++        }
++        mKeyboardSwitcher.updateSpacebarLanguageLabel(false /* animate */);
+     }
+ 
+     @Override
+     public void onWindowHidden() {
+         super.onWindowHidden();
++        if (mFcitxPinyinController != null) {
++            mFcitxPinyinController.onWindowHidden();
++        }
+         final MainKeyboardView mainKeyboardView = mKeyboardSwitcher.getMainKeyboardView();
+         if (mainKeyboardView != null) {
+             mainKeyboardView.closing();
+@@ -1216,6 +1304,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     void onFinishInputInternal() {
+         super.onFinishInput();
+ 
++        if (mFcitxPinyinController != null) {
++            mFcitxPinyinController.onFinishInput();
++        }
+         mDictionaryFacilitator.onFinishInput(this);
+         final MainKeyboardView mainKeyboardView = mKeyboardSwitcher.getMainKeyboardView();
+         if (mainKeyboardView != null) {
+@@ -1259,8 +1350,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+         // view is not displayed we have no means of showing suggestions anyway, and if it is then
+         // we want to show suggestions anyway.
+         if (mFcitxPinyinController != null && mFcitxPinyinController.isChineseActive()) {
+-            if (!mInputLogic.mConnection.isBelatedExpectedUpdate(
+-                    oldSelStart, newSelStart, oldSelEnd, newSelEnd)) {
++            if (!mFcitxPinyinController.shouldIgnoreSelectionUpdate(
++                    oldSelStart, oldSelEnd, newSelStart, newSelEnd,
++                    composingSpanStart, composingSpanEnd, mInputLogic.mConnection)) {
+                 mFcitxPinyinController.onCursorMovedAway();
+                 mInputLogic.mConnection.resetCachesUponCursorMoveAndReturnSuccess(
+                         newSelStart, newSelEnd, false /* shouldFinishComposition */);
+diff --git a/java/src/com/android/inputmethod/latin/chinese/FcitxBridgeClient.java b/java/src/com/android/inputmethod/latin/chinese/FcitxBridgeClient.java
+index d4f4d7f..f8215c2 100644
+--- a/java/src/com/android/inputmethod/latin/chinese/FcitxBridgeClient.java
++++ b/java/src/com/android/inputmethod/latin/chinese/FcitxBridgeClient.java
+@@ -10,6 +10,7 @@ import android.net.LocalSocketAddress;
+ import android.os.Handler;
+ import android.os.HandlerThread;
+ import android.os.Looper;
++import android.os.SystemClock;
+ import android.util.Log;
+ 
+ import org.json.JSONArray;
+@@ -35,14 +36,15 @@ import javax.annotation.Nullable;
+  * backed by upstream fcitx5 / libime and system/user Pinyin dictionaries.
+  *
+  * All socket I/O runs strictly in order on a dedicated HandlerThread so the IME
+- * UI thread is never blocked and rapid keystrokes + space/punctuation commits stay
+- * strictly ordered.
++ * UI thread is never blocked. Superseded keystroke decodes are coalesced via
++ * monotonic sequence numbers, and broken pipes / daemon restarts transparently
++ * reconnect and resync full Pinyin input state without wedging the IME.
+  */
+ public final class FcitxBridgeClient {
+     private static final String TAG = "FcitxBridgeClient";
+     private static final String SOCKET_PATH = "/run/robot-bridge/ime.sock";
+-    private static final int SOCKET_TIMEOUT_MS = 1500;
+-    private static final long RECONNECT_BACKOFF_MS = 400;
++    private static final int SOCKET_TIMEOUT_MS = 350;
++    private static final long RECONNECT_BACKOFF_MS = 150;
+ 
+     public static final class DecodeResult {
+         public final boolean ok;
+@@ -90,15 +92,28 @@ public final class FcitxBridgeClient {
+     private final Handler mMainHandler;
+     private final AtomicInteger mReqId = new AtomicInteger(1);
+     private final AtomicLong mLastConnectFailMs = new AtomicLong(0);
++    private final AtomicLong mLatestSyncSeq = new AtomicLong(0);
+ 
++    // Accessed exclusively on mWorkerThread
+     @Nullable private LocalSocket mSocket;
+     @Nullable private BufferedReader mReader;
+     @Nullable private BufferedWriter mWriter;
+-
+-    // Cached config to re-apply automatically upon reconnect
++    /**
++     * Authoritative raw Pinyin string currently stored in the connected daemon's
++     * PinyinContext when no partial candidate selection is active; null when a
++     * partial selection is active in the daemon.
++     */
++    @Nullable private String mRemoteRaw = "";
++    private long mLastHealthyIoMs = 0;
++
++    // Cached config to re-apply automatically upon connect / change
+     private volatile boolean mCfgFuzzy = false;
+     private volatile boolean mCfgCorrection = true;
+     @Nonnull private volatile String mCfgShuangpin = "none";
++    private boolean mAppliedCfgValid = false;
++    private boolean mAppliedCfgFuzzy = false;
++    private boolean mAppliedCfgCorrection = true;
++    @Nonnull private String mAppliedCfgShuangpin = "none";
+     private volatile boolean mDestroyed = false;
+ 
+     public FcitxBridgeClient() {
+@@ -116,12 +131,34 @@ public final class FcitxBridgeClient {
+         });
+     }
+ 
++    /**
++     * Proactively clear reconnect backoff and verify or establish the persistent
++     * connection (e.g. on keyboard wake / window shown) so the first keystroke
++     * incurs zero reconnect latency.
++     */
+     public void warmup() {
+         if (mDestroyed) return;
++        mLastConnectFailMs.set(0);
+         mWorkerHandler.post(() -> {
+-            if (ensureConnectedLocked(true)) {
+-                sendConfigLocked();
++            if (mDestroyed) return;
++            if (isConnectedLocked()) {
++                if (SystemClock.uptimeMillis() - mLastHealthyIoMs < 200) {
++                    return;
++                }
++                try {
++                    final JSONObject ping = new JSONObject();
++                    ping.put("id", mReqId.getAndIncrement());
++                    ping.put("cmd", "ping");
++                    final JSONObject resp = rpcLocked(ping);
++                    if (resp != null && resp.optBoolean("ok", false)) {
++                        return;
++                    }
++                    closeSocketLocked();
++                } catch (Exception e) {
++                    closeSocketLocked();
++                }
+             }
++            ensureConnectedLocked(true);
+         });
+     }
+ 
+@@ -132,16 +169,22 @@ public final class FcitxBridgeClient {
+         mCfgShuangpin = shuangpin;
+         if (mDestroyed) return;
+         mWorkerHandler.post(() -> {
+-            if (ensureConnectedLocked(false)) {
+-                sendConfigLocked();
++            if (mDestroyed) return;
++            if (isConnectedLocked()) {
++                sendConfigIfNeededLocked();
+             }
+         });
+     }
+ 
+-    public void reset(final boolean clearContext) {
++    public void reset(final boolean clearContext, final long latestSeq) {
++        updateLatestSyncSeq(latestSeq);
+         if (mDestroyed) return;
+         mWorkerHandler.post(() -> {
+-            if (!isConnectedLocked()) return;
++            if (mDestroyed) return;
++            if (!isConnectedLocked()) {
++                mRemoteRaw = "";
++                return;
++            }
+             try {
+                 final JSONObject req = new JSONObject();
+                 req.put("id", mReqId.getAndIncrement());
+@@ -150,16 +193,67 @@ public final class FcitxBridgeClient {
+                     req.put("clearContext", true);
+                 }
+                 rpcLocked(req);
++                mRemoteRaw = "";
+             } catch (Exception e) {
+                 closeSocketLocked();
+             }
+         });
+     }
+ 
+-    public void type(@Nonnull final String text, final int limit,
++    /**
++     * Synchronize the daemon's PinyinContext to {@code desiredRaw} (for sessions
++     * without partial selection). Superseded calls with {@code seq < mLatestSyncSeq}
++     * are dropped before any socket I/O. Automatically sends the minimal delta
++     * ({@code type} / {@code backspace} / {@code set}) and transparently retries
++     * once on a fresh connection if the daemon restarted.
++     */
++    public void syncInput(@Nonnull final String desiredRaw, final long seq, final int limit,
+             @Nonnull final Callback<DecodeResult> callback) {
++        updateLatestSyncSeq(seq);
+         if (mDestroyed) return;
+         mWorkerHandler.post(() -> {
++            if (mDestroyed || seq < mLatestSyncSeq.get()) {
++                return;
++            }
++            DecodeResult res = DecodeResult.failed();
++            for (int attempt = 0; attempt < 2; attempt++) {
++                if (seq < mLatestSyncSeq.get()) {
++                    return;
++                }
++                if (!ensureConnectedLocked(attempt > 0)) {
++                    break;
++                }
++                try {
++                    res = syncRemoteRawLocked(desiredRaw, limit);
++                    if (res.ok) {
++                        break;
++                    }
++                    // Logical rejection (not I/O error): do not loop
++                    break;
++                } catch (IOException e) {
++                    Log.w(TAG, "syncInput attempt " + attempt + " failed: " + e.getMessage());
++                    closeSocketLocked();
++                } catch (Exception e) {
++                    Log.w(TAG, "syncInput error: " + e.getMessage());
++                    closeSocketLocked();
++                    break;
++                }
++            }
++            if (!mDestroyed && seq >= mLatestSyncSeq.get()) {
++                postResult(callback, res);
++            }
++        });
++    }
++
++    /**
++     * Append text while a partial candidate selection is active in libime.
++     */
++    public void typePartial(@Nonnull final String text, final long seq, final int limit,
++            @Nonnull final Callback<DecodeResult> callback) {
++        updateLatestSyncSeq(seq);
++        if (mDestroyed) return;
++        mWorkerHandler.post(() -> {
++            if (mDestroyed) return;
+             DecodeResult res = DecodeResult.failed();
+             try {
+                 if (ensureConnectedLocked(false)) {
+@@ -169,64 +263,101 @@ public final class FcitxBridgeClient {
+                     req.put("text", text);
+                     req.put("limit", limit);
+                     res = parseDecodeResult(rpcLocked(req));
++                    if (res.ok) {
++                        mRemoteRaw = res.selected.isEmpty() ? res.raw : null;
++                    }
+                 }
+             } catch (Exception e) {
+-                Log.w(TAG, "type failed: " + e.getMessage());
++                Log.w(TAG, "typePartial failed: " + e.getMessage());
+                 closeSocketLocked();
+             }
+             postResult(callback, res);
+         });
+     }
+ 
+-    public void setInput(@Nonnull final String text, final int limit,
++    /**
++     * Backspace while a partial candidate selection is active in libime.
++     */
++    public void backspacePartial(final long seq, final int limit,
+             @Nonnull final Callback<DecodeResult> callback) {
++        updateLatestSyncSeq(seq);
+         if (mDestroyed) return;
+         mWorkerHandler.post(() -> {
++            if (mDestroyed) return;
+             DecodeResult res = DecodeResult.failed();
+             try {
+                 if (ensureConnectedLocked(false)) {
+                     final JSONObject req = new JSONObject();
+                     req.put("id", mReqId.getAndIncrement());
+-                    req.put("cmd", "set");
+-                    req.put("text", text);
++                    req.put("cmd", "backspace");
+                     req.put("limit", limit);
+                     res = parseDecodeResult(rpcLocked(req));
++                    if (res.ok) {
++                        mRemoteRaw = res.selected.isEmpty() ? res.raw : null;
++                    }
+                 }
+             } catch (Exception e) {
+-                Log.w(TAG, "set failed: " + e.getMessage());
++                Log.w(TAG, "backspacePartial failed: " + e.getMessage());
+                 closeSocketLocked();
+             }
+             postResult(callback, res);
+         });
+     }
+ 
+-    public void backspace(final int limit, @Nonnull final Callback<DecodeResult> callback) {
++    /**
++     * Fetch a larger candidate page for the current context (e.g. when expanding the grid).
++     */
++    public void fetchCandidates(final int limit, final int offset,
++            @Nonnull final Callback<DecodeResult> callback) {
+         if (mDestroyed) return;
+         mWorkerHandler.post(() -> {
++            if (mDestroyed) return;
+             DecodeResult res = DecodeResult.failed();
+             try {
+-                if (ensureConnectedLocked(false)) {
++                if (isConnectedLocked()) {
+                     final JSONObject req = new JSONObject();
+                     req.put("id", mReqId.getAndIncrement());
+-                    req.put("cmd", "backspace");
++                    req.put("cmd", "candidates");
+                     req.put("limit", limit);
++                    req.put("offset", offset);
+                     res = parseDecodeResult(rpcLocked(req));
+                 }
+             } catch (Exception e) {
+-                Log.w(TAG, "backspace failed: " + e.getMessage());
++                Log.w(TAG, "fetchCandidates failed: " + e.getMessage());
+                 closeSocketLocked();
+             }
+             postResult(callback, res);
+         });
+     }
+ 
+-    public void select(final int index, final int limit, final int predictLimit,
++    /**
++     * Select candidate {@code index}. When {@code expectedRawIfNoPartial} is non-null,
++     * ensures the daemon's PinyinContext matches that exact string first (coalescing
++     * any skipped keystrokes or recovering cleanly after a daemon restart) and retries
++     * once on broken pipe / EOF. Always invokes {@code callback} unless destroyed.
++     */
++    public void select(final int index, @Nullable final String expectedRawIfNoPartial,
++            final long seq, final int limit, final int predictLimit,
+             @Nonnull final Callback<DecodeResult> callback) {
++        updateLatestSyncSeq(seq);
+         if (mDestroyed) return;
+         mWorkerHandler.post(() -> {
++            if (mDestroyed) return;
+             DecodeResult res = DecodeResult.failed();
+-            try {
+-                if (ensureConnectedLocked(false)) {
++            final int maxAttempts = (expectedRawIfNoPartial != null) ? 2 : 1;
++            for (int attempt = 0; attempt < maxAttempts; attempt++) {
++                if (!ensureConnectedLocked(attempt > 0)) {
++                    break;
++                }
++                try {
++                    if (expectedRawIfNoPartial != null
++                            && !expectedRawIfNoPartial.equals(mRemoteRaw)) {
++                        final DecodeResult synced = syncRemoteRawLocked(
++                                expectedRawIfNoPartial, Math.max(limit, index + 1));
++                        if (!synced.ok) {
++                            break;
++                        }
++                    }
+                     final JSONObject req = new JSONObject();
+                     req.put("id", mReqId.getAndIncrement());
+                     req.put("cmd", "select");
+@@ -234,10 +365,22 @@ public final class FcitxBridgeClient {
+                     req.put("limit", limit);
+                     req.put("predictLimit", predictLimit);
+                     res = parseDecodeResult(rpcLocked(req));
++                    if (res.ok) {
++                        if (res.done) {
++                            mRemoteRaw = "";
++                        } else {
++                            mRemoteRaw = res.selected.isEmpty() ? res.raw : null;
++                        }
++                    }
++                    break;
++                } catch (IOException e) {
++                    Log.w(TAG, "select attempt " + attempt + " failed: " + e.getMessage());
++                    closeSocketLocked();
++                } catch (Exception e) {
++                    Log.w(TAG, "select error: " + e.getMessage());
++                    closeSocketLocked();
++                    break;
+                 }
+-            } catch (Exception e) {
+-                Log.w(TAG, "select failed: " + e.getMessage());
+-                closeSocketLocked();
+             }
+             postResult(callback, res);
+         });
+@@ -247,9 +390,13 @@ public final class FcitxBridgeClient {
+             @Nonnull final Callback<List<String>> callback) {
+         if (mDestroyed) return;
+         mWorkerHandler.post(() -> {
++            if (mDestroyed) return;
+             List<String> preds = Collections.emptyList();
+-            try {
+-                if (ensureConnectedLocked(false)) {
++            for (int attempt = 0; attempt < 2; attempt++) {
++                if (!ensureConnectedLocked(attempt > 0)) {
++                    break;
++                }
++                try {
+                     final JSONObject req = new JSONObject();
+                     req.put("id", mReqId.getAndIncrement());
+                     req.put("cmd", "predict");
+@@ -263,10 +410,15 @@ public final class FcitxBridgeClient {
+                     if (resp != null && resp.optBoolean("ok", false)) {
+                         preds = readStringArray(resp.optJSONArray("predictions"));
+                     }
++                    break;
++                } catch (IOException e) {
++                    Log.w(TAG, "predict attempt " + attempt + " failed: " + e.getMessage());
++                    closeSocketLocked();
++                } catch (Exception e) {
++                    Log.w(TAG, "predict error: " + e.getMessage());
++                    closeSocketLocked();
++                    break;
+                 }
+-            } catch (Exception e) {
+-                Log.w(TAG, "predict failed: " + e.getMessage());
+-                closeSocketLocked();
+             }
+             postResult(callback, preds);
+         });
+@@ -276,9 +428,13 @@ public final class FcitxBridgeClient {
+             @Nonnull final Callback<String> callback) {
+         if (mDestroyed) return;
+         mWorkerHandler.post(() -> {
++            if (mDestroyed) return;
+             String mapped = key;
+-            try {
+-                if (ensureConnectedLocked(false)) {
++            for (int attempt = 0; attempt < 2; attempt++) {
++                if (!ensureConnectedLocked(attempt > 0)) {
++                    break;
++                }
++                try {
+                     final JSONObject req = new JSONObject();
+                     req.put("id", mReqId.getAndIncrement());
+                     req.put("cmd", "punct");
+@@ -288,14 +444,28 @@ public final class FcitxBridgeClient {
+                     if (resp != null && resp.optBoolean("ok", false)) {
+                         mapped = resp.optString("text", key);
+                     }
++                    break;
++                } catch (IOException e) {
++                    closeSocketLocked();
++                } catch (Exception e) {
++                    closeSocketLocked();
++                    break;
+                 }
+-            } catch (Exception e) {
+-                closeSocketLocked();
+             }
+             postResult(callback, mapped);
+         });
+     }
+ 
++    private void updateLatestSyncSeq(final long seq) {
++        long prev;
++        do {
++            prev = mLatestSyncSeq.get();
++            if (seq <= prev) {
++                return;
++            }
++        } while (!mLatestSyncSeq.compareAndSet(prev, seq));
++    }
++
+     private <T> void postResult(@Nonnull final Callback<T> cb, @Nonnull final T value) {
+         if (mDestroyed) return;
+         mMainHandler.post(() -> {
+@@ -309,9 +479,33 @@ public final class FcitxBridgeClient {
+         return mSocket != null && mReader != null && mWriter != null;
+     }
+ 
++    @Nonnull
++    private DecodeResult syncRemoteRawLocked(@Nonnull final String desiredRaw, final int limit)
++            throws Exception {
++        final JSONObject req = new JSONObject();
++        req.put("id", mReqId.getAndIncrement());
++        if (mRemoteRaw != null && desiredRaw.startsWith(mRemoteRaw)
++                && desiredRaw.length() > mRemoteRaw.length()) {
++            req.put("cmd", "type");
++            req.put("text", desiredRaw.substring(mRemoteRaw.length()));
++        } else if (mRemoteRaw != null && mRemoteRaw.startsWith(desiredRaw)
++                && mRemoteRaw.length() - desiredRaw.length() == 1) {
++            req.put("cmd", "backspace");
++        } else {
++            req.put("cmd", "set");
++            req.put("text", desiredRaw);
++        }
++        req.put("limit", limit);
++        final DecodeResult res = parseDecodeResult(rpcLocked(req));
++        if (res.ok) {
++            mRemoteRaw = res.selected.isEmpty() ? res.raw : null;
++        }
++        return res;
++    }
++
+     private boolean ensureConnectedLocked(final boolean forceRetry) {
+         if (isConnectedLocked()) return true;
+-        final long now = android.os.SystemClock.uptimeMillis();
++        final long now = SystemClock.uptimeMillis();
+         if (!forceRetry && now - mLastConnectFailMs.get() < RECONNECT_BACKOFF_MS) {
+             return false;
+         }
+@@ -326,7 +520,13 @@ public final class FcitxBridgeClient {
+                     new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+             mWriter = new BufferedWriter(
+                     new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8));
+-            sendConfigLocked();
++            mRemoteRaw = "";
++            mAppliedCfgValid = false;
++            if (!sendConfigIfNeededLocked()) {
++                mLastConnectFailMs.set(now);
++                return false;
++            }
++            mLastConnectFailMs.set(0);
+             return true;
+         } catch (IOException e) {
+             mLastConnectFailMs.set(now);
+@@ -341,24 +541,44 @@ public final class FcitxBridgeClient {
+         }
+     }
+ 
+-    private void sendConfigLocked() {
+-        if (!isConnectedLocked()) return;
++    private boolean sendConfigIfNeededLocked() {
++        if (!isConnectedLocked()) return false;
++        final boolean fuzzy = mCfgFuzzy;
++        final boolean correction = mCfgCorrection;
++        final String shuangpin = mCfgShuangpin;
++        if (mAppliedCfgValid && mAppliedCfgFuzzy == fuzzy
++                && mAppliedCfgCorrection == correction
++                && mAppliedCfgShuangpin.equals(shuangpin)) {
++            return true;
++        }
+         try {
+             final JSONObject req = new JSONObject();
+             req.put("id", mReqId.getAndIncrement());
+             req.put("cmd", "config");
+-            req.put("fuzzy", mCfgFuzzy);
+-            req.put("correction", mCfgCorrection);
+-            req.put("shuangpin", mCfgShuangpin);
+-            rpcLocked(req);
++            req.put("fuzzy", fuzzy);
++            req.put("correction", correction);
++            req.put("shuangpin", shuangpin);
++            final JSONObject resp = rpcLocked(req);
++            if (resp != null && resp.optBoolean("ok", false)) {
++                mAppliedCfgValid = true;
++                mAppliedCfgFuzzy = fuzzy;
++                mAppliedCfgCorrection = correction;
++                mAppliedCfgShuangpin = shuangpin;
++                return true;
++            }
++            closeSocketLocked();
++            return false;
+         } catch (Exception e) {
+             closeSocketLocked();
++            return false;
+         }
+     }
+ 
+     @Nullable
+     private JSONObject rpcLocked(@Nonnull final JSONObject req) throws Exception {
+-        if (mWriter == null || mReader == null) return null;
++        if (mWriter == null || mReader == null) {
++            throw new IOException("socket not connected");
++        }
+         mWriter.write(req.toString());
+         mWriter.write('\n');
+         mWriter.flush();
+@@ -366,6 +586,7 @@ public final class FcitxBridgeClient {
+         if (line == null) {
+             throw new IOException("EOF from robot-fcitx-ime");
+         }
++        mLastHealthyIoMs = SystemClock.uptimeMillis();
+         return new JSONObject(line);
+     }
+ 
+@@ -385,6 +606,9 @@ public final class FcitxBridgeClient {
+         mWriter = null;
+         mReader = null;
+         mSocket = null;
++        mRemoteRaw = "";
++        mLastHealthyIoMs = 0;
++        mAppliedCfgValid = false;
+     }
+ 
+     @Nonnull
+diff --git a/java/src/com/android/inputmethod/latin/chinese/FcitxPinyinController.java b/java/src/com/android/inputmethod/latin/chinese/FcitxPinyinController.java
+index e460ffc..a0414b2 100644
+--- a/java/src/com/android/inputmethod/latin/chinese/FcitxPinyinController.java
++++ b/java/src/com/android/inputmethod/latin/chinese/FcitxPinyinController.java
+@@ -7,6 +7,7 @@ package com.android.inputmethod.latin.chinese;
+ 
+ import android.content.Context;
+ import android.content.SharedPreferences;
++import android.os.SystemClock;
+ import android.preference.PreferenceManager;
+ import android.text.InputType;
+ import android.text.SpannableString;
+@@ -40,9 +41,12 @@ import javax.annotation.Nullable;
+  * instant Chinese/English switching and native LatinIME English input.
+  */
+ public final class FcitxPinyinController {
+-    private static final int CANDIDATE_LIMIT = 60;
++    private static final int STRIP_CANDIDATE_LIMIT = 30;
++    private static final int EXPANDED_CANDIDATE_LIMIT = 60;
+     private static final int PREDICTION_LIMIT = 18;
+     private static final int MAX_RAW_PINYIN_LEN = 64;
++    private static final int MAX_INSTANT_COMMIT_RAW_LEN = 30;
++    private static final long OWN_EDIT_GRACE_MS = 250L;
+ 
+     public interface Host {
+         @Nullable RichInputConnection getRichInputConnection();
+@@ -88,8 +92,14 @@ public final class FcitxPinyinController {
+     private boolean mComposing = false;
+     private boolean mShowingPredictions = false;
+     private boolean mSingleSubtypeEnglishMode = false;
++    private boolean mHasPartialSelection = false;
++    private boolean mSelectingPartialInFlight = false;
+ 
+     private String mLastPreedit = "";
++    private String mSelectedPrefix = "";
++    private String mLastSentence = "";
++    private int mTotalCandidates = 0;
++    @Nullable private String mLastEditorComposingText = null;
+     private List<String> mCurrentCandidates = Collections.emptyList();
+     private List<String> mCurrentPredictions = Collections.emptyList();
+ 
+@@ -103,6 +113,12 @@ public final class FcitxPinyinController {
+     private boolean mAwaitingAsyncCommit = false;
+     private final StringBuilder mDeferredPinyinChars = new StringBuilder();
+ 
++    // Track our own recent editor edits to avoid false cursor-moved-away resets on async
++    // onUpdateSelection callbacks when preedit length shrinks (e.g. "ni'hao" -> "你好")
++    private long mLastImeEditUptimeMs = 0;
++    private int mLastCommitPreCursor = -1;
++    private int mLastCommitPostCursor = -1;
++
+     // Preferences
+     private boolean mFuzzyEnabled = false;
+     private boolean mCorrectionEnabled = true;
+@@ -196,6 +212,22 @@ public final class FcitxPinyinController {
+     public void onStartInput() {
+         resetInternal(true /* clearContext */, false /* finishComposingInEditor */);
+         reloadPreferences();
++        if (isChineseSubtype()) {
++            mBridge.warmup();
++        }
++    }
++
++    public void onWindowShown() {
++        if (isChineseSubtype()) {
++            mBridge.warmup();
++        }
++    }
++
++    public void onWindowHidden() {
++        mHost.collapseChineseCandidatesGrid();
++        if (mComposing || mShowingPredictions || mAwaitingAsyncCommit || mSelectingPartialInFlight) {
++            resetInternal(false /* clearContext */, true /* finishComposingInEditor */);
++        }
+     }
+ 
+     public void onFinishInput() {
+@@ -210,17 +242,89 @@ public final class FcitxPinyinController {
+         }
+         if (!isChineseSubtype()) {
+             mSingleSubtypeEnglishMode = false;
++        } else {
++            mBridge.warmup();
+         }
+     }
+ 
+     public void onCursorMovedAway() {
+-        if (mComposing) {
++        if (mComposing || mAwaitingAsyncCommit || mSelectingPartialInFlight) {
+             resetInternal(true /* clearContext */, true /* finishComposingInEditor */);
+         } else if (mShowingPredictions) {
+             clearPredictions();
+         }
+     }
+ 
++    /**
++     * Decide whether an asynchronous {@code onUpdateSelection} callback from the editor
++     * corresponds to our own Pinyin composing/commit edits rather than an explicit user
++     * cursor move. Prevents mid-word composition resets and unnecessary synchronous IPC.
++     */
++    public boolean shouldIgnoreSelectionUpdate(final int oldSelStart, final int oldSelEnd,
++            final int newSelStart, final int newSelEnd,
++            final int composingSpanStart, final int composingSpanEnd,
++            @Nonnull final RichInputConnection connection) {
++        if (mComposing) {
++            if (composingSpanStart >= 0 && composingSpanEnd >= composingSpanStart
++                    && newSelStart == newSelEnd && newSelStart == composingSpanEnd) {
++                return true;
++            }
++            if (connection.isBelatedExpectedUpdate(
++                    oldSelStart, newSelStart, oldSelEnd, newSelEnd)) {
++                return true;
++            }
++            final long now = SystemClock.uptimeMillis();
++            if (now - mLastImeEditUptimeMs <= OWN_EDIT_GRACE_MS
++                    && newSelStart == newSelEnd
++                    && composingSpanStart >= 0
++                    && newSelStart >= composingSpanStart
++                    && newSelStart <= composingSpanEnd) {
++                return true;
++            }
++            return false;
++        }
++
++        if (connection.isBelatedExpectedUpdate(
++                oldSelStart, newSelStart, oldSelEnd, newSelEnd)) {
++            return true;
++        }
++        final long now = SystemClock.uptimeMillis();
++        if (now - mLastImeEditUptimeMs <= OWN_EDIT_GRACE_MS
++                && newSelStart == newSelEnd
++                && mLastCommitPreCursor >= 0 && mLastCommitPostCursor >= 0) {
++            final int lo = Math.min(mLastCommitPreCursor, mLastCommitPostCursor);
++            final int hi = Math.max(mLastCommitPreCursor, mLastCommitPostCursor);
++            if (newSelStart >= lo && newSelStart <= hi) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /**
++     * Called when the user expands the candidate grid; fetches additional candidates
++     * beyond the initial horizontal strip limit if the engine has more.
++     */
++    public void onCandidatesExpandRequested() {
++        if (!mComposing || mTotalCandidates <= mCurrentCandidates.size()
++                || mCurrentCandidates.size() >= EXPANDED_CANDIDATE_LIMIT) {
++            return;
++        }
++        final long gen = mSessionGen;
++        final long seq = mMutationSeq;
++        mBridge.fetchCandidates(EXPANDED_CANDIDATE_LIMIT, 0, result -> {
++            if (gen != mSessionGen || seq != mMutationSeq || !mComposing || !result.ok) {
++                return;
++            }
++            if (result.candidates.size() > mCurrentCandidates.size()) {
++                mCurrentCandidates = result.candidates;
++                mTotalCandidates = result.total;
++                mHost.onChineseCandidatesUpdated(
++                        mCurrentCandidates, false, getRawFallbackIfUseful());
++            }
++        });
++    }
++
+     /**
+      * Handle a software/decoded Event when the current subtype is Chinese.
+      *
+@@ -446,7 +550,6 @@ public final class FcitxPinyinController {
+             final boolean afterDigit = isCharBeforeCursorAsciiDigit();
+             final long gen = mSessionGen;
+             if (mComposing) {
+-                // First select candidate 0, then append mapped punctuation
+                 final boolean wasComposing = true;
+                 mBridge.mapPunctuation(keyStr, afterDigit, mapped -> {
+                     if (gen != mSessionGen) return;
+@@ -493,11 +596,63 @@ public final class FcitxPinyinController {
+             return;
+         }
+ 
++        final int predLimit = mPredictionEnabled ? PREDICTION_LIMIT : 0;
++
++        // Zero-latency instant commit path when selecting the full-sentence top candidate
++        // and the decoded candidates are already up to date with the latest keystroke.
++        final boolean canInstantCommit = !mHasPartialSelection
++                && mLastDecodedSeq == mMutationSeq
++                && mLocalRaw.length() <= MAX_INSTANT_COMMIT_RAW_LEN
++                && index == 0
++                && !text.isEmpty()
++                && (mLastSentence.isEmpty() || text.equals(mLastSentence));
++
++        if (canInstantCommit) {
++            final String rawSnapshot = mLocalRaw.toString();
++            final long gen = mSessionGen;
++            final long seq = ++mMutationSeq;
++            mLastDecodedSeq = seq;
++            mComposing = false;
++            mHasPartialSelection = false;
++            mSelectingPartialInFlight = false;
++            mLocalRaw.setLength(0);
++            mLastPreedit = "";
++            mSelectedPrefix = "";
++            mLastSentence = "";
++            mTotalCandidates = 0;
++            mCurrentCandidates = Collections.emptyList();
++            mHost.collapseChineseCandidatesGrid();
++
++            commitTextDirect(text);
++            if (!mPredictionEnabled) {
++                mHost.onChineseCandidatesCleared();
++            }
++            mBridge.select(0, rawSnapshot, seq, STRIP_CANDIDATE_LIMIT, predLimit, result -> {
++                if (gen != mSessionGen || mComposing) return;
++                if (mPredictionEnabled && result.ok && !result.predictions.isEmpty()) {
++                    showPredictions(result.predictions);
++                } else if (!mShowingPredictions) {
++                    mHost.onChineseCandidatesCleared();
++                }
++            });
++            return;
++        }
++
++        if (mSelectingPartialInFlight) {
++            return;
++        }
++        mSelectingPartialInFlight = true;
++
+         final long gen = mSessionGen;
+-        final String fallbackWord = text;
+-        mBridge.select(index, CANDIDATE_LIMIT, mPredictionEnabled ? PREDICTION_LIMIT : 0,
++        final long seq = ++mMutationSeq;
++        final String fallbackWord = mHasPartialSelection ? (mSelectedPrefix + text) : text;
++        final String expectedRaw = mHasPartialSelection ? null : mLocalRaw.toString();
++
++        mBridge.select(index, expectedRaw, seq, STRIP_CANDIDATE_LIMIT, predLimit,
+                 result -> {
+                     if (gen != mSessionGen) return;
++                    mSelectingPartialInFlight = false;
++                    mLastDecodedSeq = seq;
+                     if (!result.ok) {
+                         commitTextDirect(fallbackWord);
+                         resetLocalStateOnly(false);
+@@ -514,9 +669,13 @@ public final class FcitxPinyinController {
+                     } else {
+                         // Partial selection (e.g. picked "我想" from "woxiangqubeijing")
+                         mComposing = true;
++                        mHasPartialSelection = !result.selected.isEmpty();
++                        mSelectedPrefix = result.selected;
+                         mLocalRaw.setLength(0);
+                         mLocalRaw.append(result.raw);
+                         mLastPreedit = !result.preedit.isEmpty() ? result.preedit : result.raw;
++                        mLastSentence = result.sentence;
++                        mTotalCandidates = result.total;
+                         mCurrentCandidates = result.candidates;
+                         setComposingInEditor(mLastPreedit);
+                         mHost.collapseChineseCandidatesGrid();
+@@ -565,25 +724,60 @@ public final class FcitxPinyinController {
+         final long seq = ++mMutationSeq;
+         final String rawSnapshot = mLocalRaw.toString();
+ 
+-        mBridge.type(String.valueOf(ch), CANDIDATE_LIMIT, result -> {
+-            if (gen != mSessionGen || seq != mMutationSeq) {
+-                return;
+-            }
+-            mLastDecodedSeq = seq;
+-            if (!result.ok) {
+-                // Engine temporarily unavailable: show raw ASCII so typing is never blocked
+-                mCurrentCandidates = Collections.emptyList();
+-                mLastPreedit = rawSnapshot;
+-                setComposingInEditor(rawSnapshot);
+-                mHost.onChineseCandidatesUpdated(Collections.emptyList(), false, rawSnapshot);
+-                return;
+-            }
+-            mLastPreedit = !result.preedit.isEmpty() ? result.preedit : rawSnapshot;
+-            mCurrentCandidates = result.candidates;
+-            setComposingInEditor(mLastPreedit);
+-            mHost.onChineseCandidatesUpdated(
+-                    mCurrentCandidates, false, getRawFallbackIfUseful());
+-        });
++        if (!mHasPartialSelection) {
++            mBridge.syncInput(rawSnapshot, seq, STRIP_CANDIDATE_LIMIT, result -> {
++                if (gen != mSessionGen || seq != mMutationSeq || !mComposing) {
++                    return;
++                }
++                mLastDecodedSeq = seq;
++                if (!result.ok) {
++                    mCurrentCandidates = Collections.emptyList();
++                    mLastSentence = "";
++                    mTotalCandidates = 0;
++                    mLastPreedit = rawSnapshot;
++                    setComposingInEditor(rawSnapshot);
++                    mHost.onChineseCandidatesUpdated(Collections.emptyList(), false, rawSnapshot);
++                    return;
++                }
++                mHasPartialSelection = !result.selected.isEmpty();
++                mSelectedPrefix = result.selected;
++                mLastPreedit = !result.preedit.isEmpty() ? result.preedit : rawSnapshot;
++                mLastSentence = result.sentence;
++                mTotalCandidates = result.total;
++                mCurrentCandidates = result.candidates;
++                setComposingInEditor(mLastPreedit);
++                mHost.onChineseCandidatesUpdated(
++                        mCurrentCandidates, false, getRawFallbackIfUseful());
++            });
++        } else {
++            mBridge.typePartial(String.valueOf(ch), seq, STRIP_CANDIDATE_LIMIT, result -> {
++                if (gen != mSessionGen || seq != mMutationSeq || !mComposing) {
++                    return;
++                }
++                mLastDecodedSeq = seq;
++                if (!result.ok) {
++                    // Daemon restarted mid-partial-selection: recover cleanly using full raw
++                    mHasPartialSelection = false;
++                    mSelectedPrefix = "";
++                    mLastSentence = "";
++                    mTotalCandidates = 0;
++                    mCurrentCandidates = Collections.emptyList();
++                    mLastPreedit = rawSnapshot;
++                    setComposingInEditor(rawSnapshot);
++                    mHost.onChineseCandidatesUpdated(Collections.emptyList(), false, rawSnapshot);
++                    return;
++                }
++                mHasPartialSelection = !result.selected.isEmpty();
++                mSelectedPrefix = result.selected;
++                mLastPreedit = !result.preedit.isEmpty() ? result.preedit : rawSnapshot;
++                mLastSentence = result.sentence;
++                mTotalCandidates = result.total;
++                mCurrentCandidates = result.candidates;
++                setComposingInEditor(mLastPreedit);
++                mHost.onChineseCandidatesUpdated(
++                        mCurrentCandidates, false, getRawFallbackIfUseful());
++            });
++        }
+     }
+ 
+     private void handleBackspace() {
+@@ -591,25 +785,63 @@ public final class FcitxPinyinController {
+ 
+         final long gen = mSessionGen;
+         final long seq = ++mMutationSeq;
+-        final boolean hadSingleChar = mLocalRaw.length() <= 1 && mLastPreedit.equals(mLocalRaw.toString());
+ 
+-        if (hadSingleChar) {
+-            mLocalRaw.setLength(0);
+-            mComposing = false;
+-            mLastPreedit = "";
+-            mCurrentCandidates = Collections.emptyList();
+-            commitTextDirect("");
+-            mHost.onChineseCandidatesCleared();
+-            mBridge.reset(false);
++        if (!mHasPartialSelection) {
++            if (mLocalRaw.length() <= 1) {
++                mLocalRaw.setLength(0);
++                mLastDecodedSeq = seq;
++                commitTextDirect("");
++                resetLocalStateOnly(false);
++                mBridge.reset(false, seq);
++                return;
++            }
++            mLocalRaw.setLength(mLocalRaw.length() - 1);
++            final String rawSnapshot = mLocalRaw.toString();
++            mLastPreedit = rawSnapshot;
++            setComposingInEditor(rawSnapshot);
++            mBridge.syncInput(rawSnapshot, seq, STRIP_CANDIDATE_LIMIT, result -> {
++                if (gen != mSessionGen || seq != mMutationSeq || !mComposing) {
++                    return;
++                }
++                mLastDecodedSeq = seq;
++                if (!result.ok) {
++                    mCurrentCandidates = Collections.emptyList();
++                    mLastSentence = "";
++                    mTotalCandidates = 0;
++                    mLastPreedit = rawSnapshot;
++                    setComposingInEditor(rawSnapshot);
++                    mHost.onChineseCandidatesUpdated(Collections.emptyList(), false, rawSnapshot);
++                    return;
++                }
++                mLocalRaw.setLength(0);
++                mLocalRaw.append(result.raw);
++                if (result.raw.isEmpty() && result.preedit.isEmpty()) {
++                    commitTextDirect("");
++                    resetLocalStateOnly(false);
++                    return;
++                }
++                mHasPartialSelection = !result.selected.isEmpty();
++                mSelectedPrefix = result.selected;
++                mLastPreedit = !result.preedit.isEmpty() ? result.preedit : result.raw;
++                mLastSentence = result.sentence;
++                mTotalCandidates = result.total;
++                mCurrentCandidates = result.candidates;
++                setComposingInEditor(mLastPreedit);
++                mHost.onChineseCandidatesUpdated(
++                        mCurrentCandidates, false, getRawFallbackIfUseful());
++            });
+             return;
+         }
+ 
+-        mBridge.backspace(CANDIDATE_LIMIT, result -> {
+-            if (gen != mSessionGen || seq != mMutationSeq) {
++        // Partial selection active: delegate backspace to libime so it cancels selection cleanly
++        mBridge.backspacePartial(seq, STRIP_CANDIDATE_LIMIT, result -> {
++            if (gen != mSessionGen || seq != mMutationSeq || !mComposing) {
+                 return;
+             }
+             mLastDecodedSeq = seq;
+             if (!result.ok) {
++                mHasPartialSelection = false;
++                mSelectedPrefix = "";
+                 if (mLocalRaw.length() > 0) {
+                     mLocalRaw.setLength(mLocalRaw.length() - 1);
+                 }
+@@ -618,6 +850,9 @@ public final class FcitxPinyinController {
+                     resetLocalStateOnly(false);
+                 } else {
+                     mLastPreedit = mLocalRaw.toString();
++                    mLastSentence = "";
++                    mTotalCandidates = 0;
++                    mCurrentCandidates = Collections.emptyList();
+                     setComposingInEditor(mLastPreedit);
+                     mHost.onChineseCandidatesUpdated(
+                             Collections.emptyList(), false, mLastPreedit);
+@@ -631,7 +866,11 @@ public final class FcitxPinyinController {
+                 resetLocalStateOnly(false);
+                 return;
+             }
++            mHasPartialSelection = !result.selected.isEmpty();
++            mSelectedPrefix = result.selected;
+             mLastPreedit = !result.preedit.isEmpty() ? result.preedit : result.raw;
++            mLastSentence = result.sentence;
++            mTotalCandidates = result.total;
+             mCurrentCandidates = result.candidates;
+             setComposingInEditor(mLastPreedit);
+             mHost.onChineseCandidatesUpdated(
+@@ -648,29 +887,46 @@ public final class FcitxPinyinController {
+         }
+ 
+         final String rawSnapshot = mLocalRaw.toString();
++        final boolean hadPartial = mHasPartialSelection;
+         final boolean candidatesUpToDate = (mLastDecodedSeq == mMutationSeq)
+-                && !mCurrentCandidates.isEmpty();
+-        final String localBest = !mCurrentCandidates.isEmpty()
+-                ? mCurrentCandidates.get(0) : rawSnapshot;
++                && (!mCurrentCandidates.isEmpty() || !mLastSentence.isEmpty());
++        final String localBest;
++        if (!mLastSentence.isEmpty()) {
++            localBest = mLastSentence;
++        } else if (!mCurrentCandidates.isEmpty()) {
++            localBest = hadPartial
++                    ? (mSelectedPrefix + mCurrentCandidates.get(0))
++                    : mCurrentCandidates.get(0);
++        } else {
++            localBest = rawSnapshot;
++        }
++
+         final long gen = mSessionGen;
+-        ++mMutationSeq;
++        final long seq = ++mMutationSeq;
+         mComposing = false;
++        mHasPartialSelection = false;
++        mSelectingPartialInFlight = false;
+         mLocalRaw.setLength(0);
+         mLastPreedit = "";
++        mSelectedPrefix = "";
++        mLastSentence = "";
++        mTotalCandidates = 0;
+         mCurrentCandidates = Collections.emptyList();
+         mHost.collapseChineseCandidatesGrid();
+ 
+         final int predLimit = (trailingText == null && mPredictionEnabled) ? PREDICTION_LIMIT : 0;
++        final String expectedRaw = hadPartial ? null : rawSnapshot;
+ 
+         if (candidatesUpToDate) {
+             // Fast zero-latency path: candidates already match the latest keystroke!
++            mLastDecodedSeq = seq;
+             final String finalText = (trailingText != null) ? (localBest + trailingText) : localBest;
+             commitTextDirect(finalText);
+             if (trailingText != null || !mPredictionEnabled) {
+                 mHost.onChineseCandidatesCleared();
+             }
+             // Still commit in libime asynchronously for learning & next-word predictions
+-            mBridge.select(0, CANDIDATE_LIMIT, predLimit, result -> {
++            mBridge.select(0, expectedRaw, seq, STRIP_CANDIDATE_LIMIT, predLimit, result -> {
+                 if (gen != mSessionGen || mComposing) return;
+                 if (trailingText == null && mPredictionEnabled && result.ok
+                         && !result.predictions.isEmpty()) {
+@@ -682,11 +938,12 @@ public final class FcitxPinyinController {
+             return;
+         }
+ 
+-        // In-flight keystroke path: wait for FIFO select(0) so the very last letter is decoded
++        // In-flight keystroke path: wait for coalesced select(0) so the last letter is decoded
+         mAwaitingAsyncCommit = true;
+-        mBridge.select(0, CANDIDATE_LIMIT, predLimit, result -> {
++        mBridge.select(0, expectedRaw, seq, STRIP_CANDIDATE_LIMIT, predLimit, result -> {
+             if (gen != mSessionGen) return;
+             mAwaitingAsyncCommit = false;
++            mLastDecodedSeq = seq;
+             final String hanzi;
+             if (result.ok && !result.committed.isEmpty()) {
+                 hanzi = result.committed;
+@@ -754,8 +1011,14 @@ public final class FcitxPinyinController {
+ 
+     private void resetLocalStateOnly(final boolean clearPredictionsToo) {
+         mComposing = false;
++        mHasPartialSelection = false;
++        mSelectingPartialInFlight = false;
+         mLocalRaw.setLength(0);
+         mLastPreedit = "";
++        mSelectedPrefix = "";
++        mLastSentence = "";
++        mTotalCandidates = 0;
++        mLastEditorComposingText = null;
+         mCurrentCandidates = Collections.emptyList();
+         if (clearPredictionsToo) {
+             mShowingPredictions = false;
+@@ -769,15 +1032,21 @@ public final class FcitxPinyinController {
+ 
+     private void resetInternal(final boolean clearContext, final boolean finishComposingInEditor) {
+         mSessionGen++;
+-        mMutationSeq++;
+-        mLastDecodedSeq = mMutationSeq;
++        final long seq = ++mMutationSeq;
++        mLastDecodedSeq = seq;
+         mAwaitingAsyncCommit = false;
++        mSelectingPartialInFlight = false;
+         mDeferredPinyinChars.setLength(0);
+         final boolean wasComposing = mComposing;
+         mComposing = false;
++        mHasPartialSelection = false;
+         mShowingPredictions = false;
+         mLocalRaw.setLength(0);
+         mLastPreedit = "";
++        mSelectedPrefix = "";
++        mLastSentence = "";
++        mTotalCandidates = 0;
++        mLastEditorComposingText = null;
+         mCurrentCandidates = Collections.emptyList();
+         mCurrentPredictions = Collections.emptyList();
+         if (wasComposing && finishComposingInEditor) {
+@@ -788,7 +1057,7 @@ public final class FcitxPinyinController {
+                 ic.endBatchEdit();
+             }
+         }
+-        mBridge.reset(clearContext);
++        mBridge.reset(clearContext, seq);
+         mHost.collapseChineseCandidatesGrid();
+         mHost.onChineseCandidatesCleared();
+     }
+@@ -806,8 +1075,13 @@ public final class FcitxPinyinController {
+     }
+ 
+     private void setComposingInEditor(@Nonnull final String text) {
++        if (text.equals(mLastEditorComposingText)) {
++            return;
++        }
+         final RichInputConnection ic = mHost.getRichInputConnection();
+         if (ic == null) return;
++        mLastEditorComposingText = text;
++        mLastImeEditUptimeMs = SystemClock.uptimeMillis();
+         final SpannableString span = new SpannableString(text);
+         span.setSpan(new UnderlineSpan(), 0, text.length(),
+                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE | Spanned.SPAN_COMPOSING);
+@@ -819,9 +1093,13 @@ public final class FcitxPinyinController {
+     private void commitTextDirect(@Nonnull final String text) {
+         final RichInputConnection ic = mHost.getRichInputConnection();
+         if (ic == null) return;
++        mLastEditorComposingText = null;
++        mLastCommitPreCursor = ic.getExpectedSelectionStart();
++        mLastImeEditUptimeMs = SystemClock.uptimeMillis();
+         ic.beginBatchEdit();
+         ic.commitText(text, 1);
+         ic.endBatchEdit();
++        mLastCommitPostCursor = ic.getExpectedSelectionStart();
+     }
+ 
+     private boolean isCharBeforeCursorAsciiDigit() {
+diff --git a/java/src/com/android/inputmethod/latin/suggestions/SuggestionStripView.java b/java/src/com/android/inputmethod/latin/suggestions/SuggestionStripView.java
+index fc4ccac..4da0459 100644
+--- a/java/src/com/android/inputmethod/latin/suggestions/SuggestionStripView.java
++++ b/java/src/com/android/inputmethod/latin/suggestions/SuggestionStripView.java
+@@ -75,8 +75,17 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+ 
+     public interface ChineseCandidateListener {
+         void onChineseCandidatePicked(int index, @Nonnull String text, boolean isRawFallback);
++        default void onChineseCandidatesExpandRequested() {}
+     }
+ 
++    private static final class ChineseCandidateHolder {
++        int index;
++        String text;
++        boolean isRawFallback;
++    }
++
++    private static final int MAX_CHINESE_STRIP_ITEMS = 32;
++
+     static final boolean DBG = DebugFlags.DEBUG_ENABLED;
+     private static final float DEBUG_INFO_TEXT_SIZE_IN_DIP = 6.0f;
+ 
+@@ -93,6 +102,24 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+     private List<String> mChineseCandidates = Collections.emptyList();
+     private boolean mChineseIsPrediction = false;
+     @Nullable private String mChineseRawFallback = null;
++    private final ArrayList<TextView> mChineseStripViews = new ArrayList<>();
++    private final ArrayList<View> mChineseStripDividers = new ArrayList<>();
++    private final OnClickListener mChineseStripClickListener = new OnClickListener() {
++        @Override
++        public void onClick(final View v) {
++            final Object tag = v.getTag();
++            if (!(tag instanceof ChineseCandidateHolder)) {
++                return;
++            }
++            final ChineseCandidateHolder holder = (ChineseCandidateHolder) tag;
++            AudioAndHapticFeedbackManager.getInstance().performHapticAndAudioFeedback(
++                    Constants.CODE_UNSPECIFIED, SuggestionStripView.this);
++            if (mChineseListener != null && holder.text != null) {
++                mChineseListener.onChineseCandidatePicked(
++                        holder.index, holder.text, holder.isRawFallback);
++            }
++        }
++    };
+     private final int mChinesePrimaryColor;
+     private final int mChineseSecondaryColor;
+     private final float mChineseTextSizePx;
+@@ -255,35 +282,64 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+         mChineseCandidatesBar.setVisibility(VISIBLE);
+         setVisibility(VISIBLE);
+ 
++        final boolean listChanged = (mChineseIsPrediction != isPrediction)
++                || !TextUtils.equals(mChineseRawFallback, rawFallback)
++                || !mChineseCandidates.equals(candidates);
++
+         mChineseCandidates = new ArrayList<>(candidates);
+         mChineseIsPrediction = isPrediction;
+         mChineseRawFallback = rawFallback;
+ 
+-        mChineseCandidatesContainer.removeAllViews();
+-        final LayoutInflater inflater = LayoutInflater.from(getContext());
+         final int count = mChineseCandidates.size();
+         final boolean hasRaw = !TextUtils.isEmpty(rawFallback);
+         final int totalItems = count + (hasRaw ? 1 : 0);
++        final int stripCount = Math.min(count, MAX_CHINESE_STRIP_ITEMS - (hasRaw ? 1 : 0));
++        final int stripItems = stripCount + (hasRaw ? 1 : 0);
++
++        ensureChineseStripPoolSize(stripItems);
++
++        for (int i = 0; i < stripItems; i++) {
++            final boolean isRaw = hasRaw && (i == stripItems - 1);
++            final String word = isRaw ? rawFallback : mChineseCandidates.get(i);
++            final int candIdx = isRaw ? count : i;
++            final boolean isPrimary = isRaw ? (count == 0) : (!isPrediction && i == 0);
+ 
+-        for (int i = 0; i < count; i++) {
+             if (i > 0) {
+-                mChineseCandidatesContainer.addView(
+-                        inflater.inflate(R.layout.suggestion_divider, mChineseCandidatesContainer, false));
++                final View divider = mChineseStripDividers.get(i - 1);
++                if (divider.getVisibility() != VISIBLE) {
++                    divider.setVisibility(VISIBLE);
++                }
++            }
++            final TextView tv = mChineseStripViews.get(i);
++            final ChineseCandidateHolder holder = (ChineseCandidateHolder) tv.getTag();
++            holder.index = candIdx;
++            holder.text = word;
++            holder.isRawFallback = isRaw;
++            if (!TextUtils.equals(tv.getText(), word)) {
++                tv.setText(word);
++            }
++            tv.setTextColor(isPrimary ? mChinesePrimaryColor : mChineseSecondaryColor);
++            tv.setTypeface(isPrimary ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
++            if (tv.getVisibility() != VISIBLE) {
++                tv.setVisibility(VISIBLE);
+             }
+-            mChineseCandidatesContainer.addView(
+-                    createChineseCandidateView(mChineseCandidates.get(i), i, false,
+-                            !isPrediction && i == 0));
+         }
+-        if (hasRaw) {
+-            if (count > 0) {
+-                mChineseCandidatesContainer.addView(
+-                        inflater.inflate(R.layout.suggestion_divider, mChineseCandidatesContainer, false));
++        for (int i = stripItems; i < mChineseStripViews.size(); i++) {
++            if (i > 0 && (i - 1) < mChineseStripDividers.size()) {
++                final View divider = mChineseStripDividers.get(i - 1);
++                if (divider.getVisibility() != GONE) {
++                    divider.setVisibility(GONE);
++                }
++            }
++            final TextView tv = mChineseStripViews.get(i);
++            if (tv.getVisibility() != GONE) {
++                tv.setVisibility(GONE);
+             }
+-            mChineseCandidatesContainer.addView(
+-                    createChineseCandidateView(rawFallback, count, true, count == 0));
+         }
+ 
+-        mChineseCandidatesScroll.scrollTo(0, 0);
++        if (listChanged) {
++            mChineseCandidatesScroll.scrollTo(0, 0);
++        }
+ 
+         final boolean canExpand = totalItems > 4;
+         mChineseExpandButton.setVisibility(canExpand ? VISIBLE : GONE);
+@@ -298,11 +354,37 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+         }
+     }
+ 
++    private void ensureChineseStripPoolSize(final int needed) {
++        if (mChineseStripViews.size() >= needed) {
++            return;
++        }
++        final LayoutInflater inflater = LayoutInflater.from(getContext());
++        while (mChineseStripViews.size() < needed) {
++            final int slot = mChineseStripViews.size();
++            if (slot > 0) {
++                final View divider = inflater.inflate(
++                        R.layout.suggestion_divider, mChineseCandidatesContainer, false);
++                divider.setVisibility(GONE);
++                mChineseCandidatesContainer.addView(divider);
++                mChineseStripDividers.add(divider);
++            }
++            final TextView tv = createPooledChineseCandidateView();
++            tv.setVisibility(GONE);
++            mChineseCandidatesContainer.addView(tv);
++            mChineseStripViews.add(tv);
++        }
++    }
++
+     public void clearChineseCandidates() {
+         mChineseCandidates = Collections.emptyList();
+         mChineseRawFallback = null;
+         mChineseIsPrediction = false;
+-        mChineseCandidatesContainer.removeAllViews();
++        for (int i = 0; i < mChineseStripViews.size(); i++) {
++            mChineseStripViews.get(i).setVisibility(GONE);
++        }
++        for (int i = 0; i < mChineseStripDividers.size(); i++) {
++            mChineseStripDividers.get(i).setVisibility(GONE);
++        }
+         mChineseCandidatesBar.setVisibility(GONE);
+         mChineseExpandButton.setVisibility(GONE);
+         collapseChineseGrid();
+@@ -336,6 +418,9 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+             mChineseGridScroll.scrollTo(0, 0);
+             mChineseGridScroll.setVisibility(VISIBLE);
+             updateExpandButtonGlyph(true);
++            if (mChineseListener != null) {
++                mChineseListener.onChineseCandidatesExpandRequested();
++            }
+         }
+     }
+ 
+@@ -355,26 +440,17 @@ public final class SuggestionStripView extends RelativeLayout implements OnClick
+                         : R.string.spoken_description_expand_candidates));
+     }
+ 
+-    private TextView createChineseCandidateView(@Nonnull final String text, final int index,
+-            final boolean isRawFallback, final boolean isPrimary) {
++    private TextView createPooledChineseCandidateView() {
+         final TextView tv = new TextView(getContext(), null, R.attr.suggestionWordStyle);
+-        tv.setText(text);
+         tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, mChineseTextSizePx);
+-        tv.setTextColor(isPrimary ? mChinesePrimaryColor : mChineseSecondaryColor);
+-        tv.setTypeface(isPrimary ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+         tv.setGravity(Gravity.CENTER);
+         tv.setSingleLine(true);
+         tv.setMinWidth(mChineseMinWidthPx);
+         tv.setPadding(mChineseHorizPaddingPx, 0, mChineseHorizPaddingPx, 0);
+         tv.setLayoutParams(new LinearLayout.LayoutParams(
+                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+-        tv.setOnClickListener(v -> {
+-            AudioAndHapticFeedbackManager.getInstance().performHapticAndAudioFeedback(
+-                    Constants.CODE_UNSPECIFIED, this);
+-            if (mChineseListener != null) {
+-                mChineseListener.onChineseCandidatePicked(index, text, isRawFallback);
+-            }
+-        });
++        tv.setTag(new ChineseCandidateHolder());
++        tv.setOnClickListener(mChineseStripClickListener);
+         return tv;
+     }
+ 

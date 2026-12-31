@@ -1,0 +1,640 @@
+From dd5d11a75670c8cde035a2b1433658e4cc228a48 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 19:16:07 +0800
+Subject: [PATCH 07/20] blanc: add unified AIDL IUsb V3 + IUsbGadget V1 HAL
+ bridged to robot-usb-mgr
+
+---
+ usb/Android.bp          |  23 ++
+ usb/BlancUsbService.cpp | 558 ++++++++++++++++++++++++++++++++++++++++
+ usb/usb-blanc.rc        |   6 +
+ usb/usb-blanc.xml       |  12 +
+ 4 files changed, 599 insertions(+)
+ create mode 100644 usb/Android.bp
+ create mode 100644 usb/BlancUsbService.cpp
+ create mode 100644 usb/usb-blanc.rc
+ create mode 100644 usb/usb-blanc.xml
+
+diff --git a/usb/Android.bp b/usb/Android.bp
+new file mode 100644
+index 0000000..034edc5
+--- /dev/null
++++ b/usb/Android.bp
+@@ -0,0 +1,23 @@
++cc_binary {
++    name: "android.hardware.usb-service.blanc",
++    relative_install_path: "hw",
++    init_rc: ["usb-blanc.rc"],
++    vintf_fragments: ["usb-blanc.xml"],
++    vendor: true,
++    cflags: [
++        "-Wall",
++        "-Wextra",
++        "-Werror",
++    ],
++    srcs: [
++        "BlancUsbService.cpp",
++    ],
++    shared_libs: [
++        "android.hardware.usb-V3-ndk",
++        "android.hardware.usb.gadget-V1-ndk",
++        "libbase",
++        "libbinder_ndk",
++        "liblog",
++        "libutils",
++    ],
++}
+diff --git a/usb/BlancUsbService.cpp b/usb/BlancUsbService.cpp
+new file mode 100644
+index 0000000..f90547a
+--- /dev/null
++++ b/usb/BlancUsbService.cpp
+@@ -0,0 +1,558 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Mainline Port
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Unified AIDL USB Port (IUsb V3) + USB Gadget (IUsbGadget V1) HAL for blanc.
++ * Delegates composite ConfigFS gadget reconfiguration (preserving Linux rndis.usb0 SSH
++ * while adding/removing Android ADB, MTP, PTP, and host USB tethering NAT) and Type-C
++ * port role inspection/switching to host daemon robot-usb-mgr (/run/robot-bridge/usb.sock).
++ */
++
++#define LOG_TAG "android.hardware.usb-service.blanc"
++
++#include <aidl/android/hardware/usb/BnUsb.h>
++#include <aidl/android/hardware/usb/ContaminantDetectionStatus.h>
++#include <aidl/android/hardware/usb/ContaminantProtectionMode.h>
++#include <aidl/android/hardware/usb/ContaminantProtectionStatus.h>
++#include <aidl/android/hardware/usb/IUsbCallback.h>
++#include <aidl/android/hardware/usb/PlugOrientation.h>
++#include <aidl/android/hardware/usb/PortDataRole.h>
++#include <aidl/android/hardware/usb/PortMode.h>
++#include <aidl/android/hardware/usb/PortPowerRole.h>
++#include <aidl/android/hardware/usb/PortRole.h>
++#include <aidl/android/hardware/usb/PortStatus.h>
++#include <aidl/android/hardware/usb/PowerBrickStatus.h>
++#include <aidl/android/hardware/usb/Status.h>
++#include <aidl/android/hardware/usb/UsbDataStatus.h>
++#include <aidl/android/hardware/usb/gadget/BnUsbGadget.h>
++#include <aidl/android/hardware/usb/gadget/GadgetFunction.h>
++#include <aidl/android/hardware/usb/gadget/IUsbGadgetCallback.h>
++#include <aidl/android/hardware/usb/gadget/Status.h>
++#include <aidl/android/hardware/usb/gadget/UsbSpeed.h>
++
++#include <android-base/logging.h>
++#include <android-base/stringprintf.h>
++#include <android/binder_manager.h>
++#include <android/binder_process.h>
++
++#include <atomic>
++#include <cctype>
++#include <cerrno>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++constexpr const char* kUsbMgrSock = "/run/robot-bridge/usb.sock";
++
++/* Minimal JSON field extractors for flat NDJSON responses from robot-usb-mgr */
++const char* findJsonKey(const std::string& json, const char* key) {
++    std::string pat = std::string("\"") + key + "\"";
++    size_t pos = 0;
++    while ((pos = json.find(pat, pos)) != std::string::npos) {
++        size_t p = pos + pat.size();
++        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
++        if (p < json.size() && json[p] == ':') {
++            ++p;
++            while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
++            return json.c_str() + p;
++        }
++        pos = p;
++    }
++    return nullptr;
++}
++
++bool jsonGetBool(const std::string& json, const char* key, bool defVal = false) {
++    const char* p = findJsonKey(json, key);
++    if (!p) return defVal;
++    if (std::strncmp(p, "true", 4) == 0) return true;
++    if (std::strncmp(p, "false", 5) == 0) return false;
++    return defVal;
++}
++
++int64_t jsonGetInt64(const std::string& json, const char* key, int64_t defVal = 0) {
++    const char* p = findJsonKey(json, key);
++    if (!p) return defVal;
++    char* end = nullptr;
++    long long v = std::strtoll(p, &end, 10);
++    if (end == p) return defVal;
++    return static_cast<int64_t>(v);
++}
++
++std::string jsonGetString(const std::string& json, const char* key,
++                          const std::string& defVal = "") {
++    const char* p = findJsonKey(json, key);
++    if (!p || *p != '"') return defVal;
++    ++p;
++    std::string out;
++    while (*p && *p != '"') {
++        if (*p == '\\' && p[1]) {
++            ++p;
++        }
++        out.push_back(*p++);
++    }
++    return out;
++}
++
++int connectUsbMgr(int timeoutMs) {
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) return -1;
++
++    struct timeval tv;
++    tv.tv_sec = timeoutMs / 1000;
++    tv.tv_usec = (timeoutMs % 1000) * 1000;
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++
++    struct sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", kUsbMgrSock);
++
++    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++bool sendLine(int fd, const std::string& line) {
++    std::string payload = line;
++    if (payload.empty() || payload.back() != '\n') payload.push_back('\n');
++    size_t off = 0;
++    while (off < payload.size()) {
++        ssize_t w = send(fd, payload.data() + off, payload.size() - off, MSG_NOSIGNAL);
++        if (w < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (w == 0) return false;
++        off += static_cast<size_t>(w);
++    }
++    return true;
++}
++
++bool readLine(int fd, std::string* out) {
++    out->clear();
++    char ch = 0;
++    while (out->size() < 32768) {
++        ssize_t r = recv(fd, &ch, 1, 0);
++        if (r < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (r == 0) return !out->empty();
++        if (ch == '\n') return true;
++        if (ch != '\r') out->push_back(ch);
++    }
++    return true;
++}
++
++bool usbMgrRpc(const std::string& reqJson, std::string* respOut, int timeoutMs = 4500) {
++    int fd = connectUsbMgr(timeoutMs);
++    if (fd < 0) return false;
++    bool ok = sendLine(fd, reqJson) && readLine(fd, respOut);
++    close(fd);
++    return ok;
++}
++
++}  // namespace
++
++namespace aidl::android::hardware::usb {
++
++using ::aidl::android::hardware::usb::gadget::BnUsbGadget;
++using ::aidl::android::hardware::usb::gadget::GadgetFunction;
++using ::aidl::android::hardware::usb::gadget::IUsbGadgetCallback;
++using ::aidl::android::hardware::usb::gadget::UsbSpeed;
++using GadgetStatus = ::aidl::android::hardware::usb::gadget::Status;
++using ::ndk::ScopedAStatus;
++
++static PortStatus buildPortStatusFromJson(const std::string& json) {
++    PortStatus ps;
++    ps.portName = jsonGetString(json, "portName", "port0");
++    if (ps.portName.empty()) ps.portName = "port0";
++
++    bool connected = jsonGetBool(json, "connected", false);
++    std::string dataRole = jsonGetString(json, "dataRole", "none");
++    std::string powerRole = jsonGetString(json, "powerRole", "none");
++    std::string mode = jsonGetString(json, "mode", "none");
++
++    ps.supportedModes = {PortMode::DRP};
++    ps.supportedContaminantProtectionModes = {ContaminantProtectionMode::NONE};
++    ps.supportsEnableContaminantPresenceProtection = false;
++    ps.contaminantProtectionStatus = ContaminantProtectionStatus::NONE;
++    ps.supportsEnableContaminantPresenceDetection = false;
++    ps.contaminantDetectionStatus = ContaminantDetectionStatus::NOT_SUPPORTED;
++    ps.usbDataStatus = {UsbDataStatus::ENABLED};
++    ps.powerTransferLimited = false;
++    ps.powerBrickStatus = PowerBrickStatus::UNKNOWN;
++    ps.supportsComplianceWarnings = false;
++    ps.plugOrientation = PlugOrientation::UNKNOWN;
++
++    ps.canChangeMode = jsonGetBool(json, "canChangeMode", false);
++    ps.canChangeDataRole = jsonGetBool(json, "canChangeDataRole", false);
++    ps.canChangePowerRole = jsonGetBool(json, "canChangePowerRole", false);
++
++    if (!connected) {
++        ps.currentMode = PortMode::NONE;
++        ps.currentDataRole = PortDataRole::NONE;
++        ps.currentPowerRole = PortPowerRole::NONE;
++        return ps;
++    }
++
++    if (dataRole == "host") {
++        ps.currentDataRole = PortDataRole::HOST;
++    } else if (dataRole == "device") {
++        ps.currentDataRole = PortDataRole::DEVICE;
++    } else {
++        ps.currentDataRole = PortDataRole::NONE;
++    }
++
++    if (powerRole == "source") {
++        ps.currentPowerRole = PortPowerRole::SOURCE;
++    } else if (powerRole == "sink") {
++        ps.currentPowerRole = PortPowerRole::SINK;
++    } else {
++        ps.currentPowerRole = PortPowerRole::NONE;
++    }
++
++    if (mode == "dfp") {
++        ps.currentMode = PortMode::DFP;
++    } else if (mode == "ufp") {
++        ps.currentMode = PortMode::UFP;
++    } else if (ps.currentDataRole == PortDataRole::HOST) {
++        ps.currentMode = PortMode::DFP;
++    } else if (ps.currentDataRole == PortDataRole::DEVICE) {
++        ps.currentMode = PortMode::UFP;
++    } else {
++        ps.currentMode = PortMode::NONE;
++    }
++    return ps;
++}
++
++class BlancUsb final : public BnUsb {
++  public:
++    BlancUsb() : mRunning(true) {
++        mSubThread = std::thread(&BlancUsb::eventLoop, this);
++    }
++
++    ~BlancUsb() override {
++        mRunning = false;
++        if (mSubThread.joinable()) mSubThread.join();
++    }
++
++    ScopedAStatus enableContaminantPresenceDetection(const std::string& in_portName,
++                                                     bool in_enable,
++                                                     int64_t in_transactionId) override {
++        auto cb = getCallback();
++        if (cb) {
++            cb->notifyContaminantEnabledStatus(in_portName, in_enable, Status::NOT_SUPPORTED,
++                                               in_transactionId);
++        }
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus enableUsbData(const std::string& in_portName, bool in_enable,
++                                int64_t in_transactionId) override {
++        auto cb = getCallback();
++        if (cb) {
++            cb->notifyEnableUsbDataStatus(in_portName, in_enable, Status::SUCCESS,
++                                          in_transactionId);
++        }
++        notifyCurrentPortStatus();
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus enableUsbDataWhileDocked(const std::string& in_portName,
++                                           int64_t in_transactionId) override {
++        auto cb = getCallback();
++        if (cb) {
++            cb->notifyEnableUsbDataWhileDockedStatus(in_portName, Status::NOT_SUPPORTED,
++                                                     in_transactionId);
++        }
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus limitPowerTransfer(const std::string& in_portName, bool in_limit,
++                                     int64_t in_transactionId) override {
++        auto cb = getCallback();
++        if (cb) {
++            cb->notifyLimitPowerTransferStatus(in_portName, in_limit, Status::NOT_SUPPORTED,
++                                               in_transactionId);
++        }
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus resetUsbPort(const std::string& in_portName,
++                               int64_t in_transactionId) override {
++        std::string resp;
++        bool ok = usbMgrRpc("{\"id\":1,\"cmd\":\"usb_gadget_reset\"}", &resp, 4000) &&
++                  jsonGetBool(resp, "ok", false);
++        auto cb = getCallback();
++        if (cb) {
++            cb->notifyResetUsbPortStatus(in_portName, ok ? Status::SUCCESS : Status::ERROR,
++                                         in_transactionId);
++        }
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus queryPortStatus(int64_t in_transactionId) override {
++        bool ok = notifyCurrentPortStatus();
++        auto cb = getCallback();
++        if (cb) {
++            cb->notifyQueryPortStatus("port0", ok ? Status::SUCCESS : Status::ERROR,
++                                      in_transactionId);
++        }
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus setCallback(const std::shared_ptr<IUsbCallback>& in_callback) override {
++        {
++            std::lock_guard<std::mutex> lk(mCbMutex);
++            mCallback = in_callback;
++        }
++        if (in_callback) {
++            notifyCurrentPortStatus();
++        }
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus switchRole(const std::string& in_portName, const PortRole& in_role,
++                             int64_t in_transactionId) override {
++        const char* roleType = nullptr;
++        const char* roleVal = nullptr;
++
++        if (in_role.getTag() == PortRole::dataRole) {
++            roleType = "data";
++            roleVal = (in_role.get<PortRole::dataRole>() == PortDataRole::HOST) ? "host" : "device";
++        } else if (in_role.getTag() == PortRole::powerRole) {
++            roleType = "power";
++            roleVal =
++                    (in_role.get<PortRole::powerRole>() == PortPowerRole::SOURCE) ? "source"
++                                                                                  : "sink";
++        } else if (in_role.getTag() == PortRole::mode) {
++            roleType = "mode";
++            auto m = in_role.get<PortRole::mode>();
++            roleVal = (m == PortMode::DFP) ? "source" : ((m == PortMode::UFP) ? "sink" : "dual");
++        }
++
++        Status st = Status::UNRECOGNIZED_ROLE;
++        if (roleType && roleVal) {
++            std::string req = ::android::base::StringPrintf(
++                    "{\"id\":1,\"cmd\":\"usb_port_switch_role\",\"portName\":\"%s\","
++                    "\"roleType\":\"%s\",\"role\":\"%s\"}",
++                    in_portName.c_str(), roleType, roleVal);
++            std::string resp;
++            if (usbMgrRpc(req, &resp, 5000) && jsonGetBool(resp, "ok", false)) {
++                st = Status::SUCCESS;
++            } else {
++                st = Status::ERROR;
++            }
++        }
++
++        auto cb = getCallback();
++        if (cb) {
++            cb->notifyRoleSwitchStatus(in_portName, in_role, st, in_transactionId);
++        }
++        notifyCurrentPortStatus();
++        return ScopedAStatus::ok();
++    }
++
++  private:
++    std::shared_ptr<IUsbCallback> getCallback() {
++        std::lock_guard<std::mutex> lk(mCbMutex);
++        return mCallback;
++    }
++
++    bool notifyCurrentPortStatus() {
++        std::string resp;
++        if (!usbMgrRpc("{\"id\":1,\"cmd\":\"usb_port_get\"}", &resp, 2500) ||
++            !jsonGetBool(resp, "ok", false)) {
++            return false;
++        }
++        auto cb = getCallback();
++        if (cb) {
++            std::vector<PortStatus> list;
++            list.push_back(buildPortStatusFromJson(resp));
++            cb->notifyPortStatusChange(list, Status::SUCCESS);
++        }
++        return true;
++    }
++
++    void eventLoop() {
++        while (mRunning) {
++            int fd = connectUsbMgr(2000);
++            if (fd < 0) {
++                std::this_thread::sleep_for(std::chrono::seconds(2));
++                continue;
++            }
++            struct timeval tv;
++            tv.tv_sec = 30;
++            tv.tv_usec = 0;
++            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++            if (!sendLine(fd, "{\"id\":1,\"cmd\":\"subscribe\",\"topics\":[\"port\"]}")) {
++                close(fd);
++                std::this_thread::sleep_for(std::chrono::seconds(2));
++                continue;
++            }
++
++            std::string line;
++            while (mRunning) {
++                if (!readLine(fd, &line)) {
++                    if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
++                    break;
++                }
++                if (line.empty()) continue;
++                if (jsonGetString(line, "event") == "usb_port_changed") {
++                    auto cb = getCallback();
++                    if (cb) {
++                        std::vector<PortStatus> list;
++                        list.push_back(buildPortStatusFromJson(line));
++                        cb->notifyPortStatusChange(list, Status::SUCCESS);
++                    }
++                }
++            }
++            close(fd);
++            std::this_thread::sleep_for(std::chrono::seconds(1));
++        }
++    }
++
++    std::mutex mCbMutex;
++    std::shared_ptr<IUsbCallback> mCallback;
++    std::atomic<bool> mRunning;
++    std::thread mSubThread;
++};
++
++class BlancUsbGadget final : public BnUsbGadget {
++  public:
++    BlancUsbGadget() = default;
++
++    ScopedAStatus setCurrentUsbFunctions(int64_t in_functions,
++                                         const std::shared_ptr<IUsbGadgetCallback>& in_callback,
++                                         int64_t in_timeoutMs, int64_t in_transactionId) override {
++        std::lock_guard<std::mutex> lk(mLock);
++        int64_t waitMs = in_timeoutMs;
++        if (waitMs <= 0) waitMs = 2000;
++        if (waitMs > 3500) waitMs = 3500;
++
++        std::string req = ::android::base::StringPrintf(
++                "{\"id\":1,\"cmd\":\"usb_gadget_set\",\"functions\":%lld,\"timeoutMs\":%lld}",
++                static_cast<long long>(in_functions), static_cast<long long>(waitMs));
++        std::string resp;
++        bool ok = usbMgrRpc(req, &resp, static_cast<int>(waitMs) + 2000) &&
++                  jsonGetBool(resp, "ok", false);
++
++        if (ok) {
++            mCurrentFunctions = in_functions;
++            mApplied = true;
++            LOG(INFO) << "Applied USB gadget functions=0x" << std::hex << in_functions << std::dec;
++        } else {
++            mApplied = false;
++            LOG(WARNING) << "Failed to apply USB gadget functions=0x" << std::hex << in_functions
++                         << std::dec << " resp=" << resp;
++        }
++
++        if (in_callback) {
++            in_callback->setCurrentUsbFunctionsCb(
++                    in_functions, ok ? GadgetStatus::SUCCESS : GadgetStatus::ERROR,
++                    in_transactionId);
++        }
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus getCurrentUsbFunctions(const std::shared_ptr<IUsbGadgetCallback>& in_callback,
++                                         int64_t in_transactionId) override {
++        std::lock_guard<std::mutex> lk(mLock);
++        std::string resp;
++        if (usbMgrRpc("{\"id\":1,\"cmd\":\"usb_gadget_get\"}", &resp, 2500) &&
++            jsonGetBool(resp, "ok", false)) {
++            mCurrentFunctions = jsonGetInt64(resp, "functions", mCurrentFunctions);
++            mApplied = jsonGetBool(resp, "applied", true);
++        }
++        if (in_callback) {
++            in_callback->getCurrentUsbFunctionsCb(
++                    mCurrentFunctions,
++                    mApplied ? GadgetStatus::FUNCTIONS_APPLIED
++                             : GadgetStatus::FUNCTIONS_NOT_APPLIED,
++                    in_transactionId);
++        }
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus getUsbSpeed(const std::shared_ptr<IUsbGadgetCallback>& in_callback,
++                              int64_t in_transactionId) override {
++        UsbSpeed speed = UsbSpeed::UNKNOWN;
++        std::string resp;
++        if (usbMgrRpc("{\"id\":1,\"cmd\":\"usb_gadget_get\"}", &resp, 2000) &&
++            jsonGetBool(resp, "ok", false)) {
++            std::string s = jsonGetString(resp, "speed", "UNKNOWN");
++            if (s == "low-speed") speed = UsbSpeed::LOWSPEED;
++            else if (s == "full-speed") speed = UsbSpeed::FULLSPEED;
++            else if (s == "high-speed") speed = UsbSpeed::HIGHSPEED;
++            else if (s == "super-speed") speed = UsbSpeed::SUPERSPEED;
++            else if (s == "super-speed-plus") speed = UsbSpeed::SUPERSPEED_10Gb;
++        }
++        if (in_callback) {
++            in_callback->getUsbSpeedCb(speed, in_transactionId);
++        }
++        return ScopedAStatus::ok();
++    }
++
++    ScopedAStatus reset(const std::shared_ptr<IUsbGadgetCallback>& in_callback,
++                        int64_t in_transactionId) override {
++        std::lock_guard<std::mutex> lk(mLock);
++        std::string resp;
++        bool ok = usbMgrRpc("{\"id\":1,\"cmd\":\"usb_gadget_reset\"}", &resp, 4500) &&
++                  jsonGetBool(resp, "ok", false);
++        if (in_callback) {
++            in_callback->resetCb(ok ? GadgetStatus::SUCCESS : GadgetStatus::ERROR,
++                                 in_transactionId);
++        }
++        return ScopedAStatus::ok();
++    }
++
++  private:
++    std::mutex mLock;
++    int64_t mCurrentFunctions = GadgetFunction::NONE;
++    bool mApplied = true;
++};
++
++}  // namespace aidl::android::hardware::usb
++
++int main() {
++    ::android::base::InitLogging(nullptr, ::android::base::LogdLogger(::android::base::SYSTEM));
++    ::android::base::SetDefaultTag("blanc-usb-hal");
++    LOG(INFO) << "Blanc unified USB Port + Gadget AIDL HAL starting...";
++
++    ABinderProcess_setThreadPoolMaxThreadCount(4);
++
++    auto usbPort = ndk::SharedRefBase::make<aidl::android::hardware::usb::BlancUsb>();
++    const std::string portInstance =
++            std::string(aidl::android::hardware::usb::BlancUsb::descriptor) + "/default";
++    binder_status_t st1 = AServiceManager_addService(usbPort->asBinder().get(),
++                                                     portInstance.c_str());
++    CHECK_EQ(st1, STATUS_OK) << "Failed to register " << portInstance;
++
++    auto usbGadget = ndk::SharedRefBase::make<aidl::android::hardware::usb::BlancUsbGadget>();
++    const std::string gadgetInstance =
++            std::string(aidl::android::hardware::usb::BlancUsbGadget::descriptor) + "/default";
++    binder_status_t st2 = AServiceManager_addService(usbGadget->asBinder().get(),
++                                                     gadgetInstance.c_str());
++    CHECK_EQ(st2, STATUS_OK) << "Failed to register " << gadgetInstance;
++
++    LOG(INFO) << "Registered " << portInstance << " and " << gadgetInstance;
++    ABinderProcess_joinThreadPool();
++    return EXIT_FAILURE;
++}
+diff --git a/usb/usb-blanc.rc b/usb/usb-blanc.rc
+new file mode 100644
+index 0000000..a341904
+--- /dev/null
++++ b/usb/usb-blanc.rc
+@@ -0,0 +1,6 @@
++service vendor.usb-blanc /vendor/bin/hw/android.hardware.usb-service.blanc
++    class hal
++    user system
++    group system
++    interface aidl android.hardware.usb.IUsb/default
++    interface aidl android.hardware.usb.gadget.IUsbGadget/default
+diff --git a/usb/usb-blanc.xml b/usb/usb-blanc.xml
+new file mode 100644
+index 0000000..95b5f8b
+--- /dev/null
++++ b/usb/usb-blanc.xml
+@@ -0,0 +1,12 @@
++<manifest version="1.0" type="device">
++    <hal format="aidl">
++        <name>android.hardware.usb</name>
++        <version>3</version>
++        <fqname>IUsb/default</fqname>
++    </hal>
++    <hal format="aidl">
++        <name>android.hardware.usb.gadget</name>
++        <version>1</version>
++        <fqname>IUsbGadget/default</fqname>
++    </hal>
++</manifest>

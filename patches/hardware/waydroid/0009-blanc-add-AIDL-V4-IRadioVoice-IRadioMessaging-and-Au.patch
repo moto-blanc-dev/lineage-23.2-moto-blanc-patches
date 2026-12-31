@@ -1,0 +1,3684 @@
+From e2f14c4cecac662815ec1e14dbbb8650e4dcb9b6 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Wed, 30 Dec 2026 20:21:28 +0800
+Subject: [PATCH 09/20] blanc: add AIDL V4 IRadioVoice/IRadioMessaging and
+ Audio 7.0 Earpiece/callaudiod HAL
+
+---
+ audio/audio_hw.c                     | 318 +++++++++++-
+ audio/audio_policy_configuration.xml |  13 +-
+ radio/Android.bp                     |   5 +
+ radio/BlancRadioHals.cpp             |  52 ++
+ radio/BlancRadioHals.h               |   7 +
+ radio/BlancRadioMessaging.cpp        | 392 ++++++++++++++
+ radio/BlancRadioMessaging.h          | 132 +++++
+ radio/BlancRadioVoice.cpp            | 743 +++++++++++++++++++++++++++
+ radio/BlancRadioVoice.h              | 128 +++++
+ radio/ModemBridge.cpp                | 500 +++++++++++++++---
+ radio/ModemBridge.h                  |  42 ++
+ radio/SmsPdu.cpp                     | 741 ++++++++++++++++++++++++++
+ radio/SmsPdu.h                       |  55 ++
+ radio/radio-blanc.rc                 |   2 +
+ radio/radio-blanc.xml                |  10 +
+ radio/service.cpp                    |  13 +-
+ 16 files changed, 3056 insertions(+), 97 deletions(-)
+ create mode 100644 radio/BlancRadioMessaging.cpp
+ create mode 100644 radio/BlancRadioMessaging.h
+ create mode 100644 radio/BlancRadioVoice.cpp
+ create mode 100644 radio/BlancRadioVoice.h
+ create mode 100644 radio/SmsPdu.cpp
+ create mode 100644 radio/SmsPdu.h
+
+diff --git a/audio/audio_hw.c b/audio/audio_hw.c
+index 35f2070..1af4ebd 100644
+--- a/audio/audio_hw.c
++++ b/audio/audio_hw.c
+@@ -18,10 +18,15 @@
+ //#define LOG_NDEBUG 0
+ 
+ #include <errno.h>
++#include <fcntl.h>
+ #include <malloc.h>
++#include <poll.h>
+ #include <pthread.h>
+ #include <stdint.h>
++#include <stdio.h>
++#include <sys/socket.h>
+ #include <sys/time.h>
++#include <sys/un.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+@@ -70,6 +75,15 @@
+ #define PLAYBACK_CODEC_SAMPLING_RATE 48000
+ #define MIN_WRITE_SLEEP_US      2000
+ 
++#define HAL_BRIDGE_SOCK_PATH          "/run/robot-bridge/hal.sock"
++#define HAL_BRIDGE_CONNECT_TIMEOUT_MS 300
++#define HAL_BRIDGE_IO_TIMEOUT_MS      500
++
++#define CA_DIRTY_MODE      (1u << 0)
++#define CA_DIRTY_SPEAKER   (1u << 1)
++#define CA_DIRTY_MUTE      (1u << 2)
++#define CA_DIRTY_VOICE_VOL (1u << 3)
++
+ struct alsa_audio_device {
+     struct audio_hw_device hw_device;
+ 
+@@ -79,6 +93,19 @@ struct alsa_audio_device {
+     struct alsa_stream_in *active_input;
+     struct alsa_stream_out *active_output;
+     bool mic_mute;
++    audio_mode_t mode;
++
++    /* Async host callaudiod bridge (never locked while holding adev->lock) */
++    pthread_mutex_t ca_lock;
++    pthread_cond_t ca_cond;
++    pthread_t ca_thread;
++    bool ca_thread_started;
++    bool ca_stop;
++    unsigned int ca_dirty_mask;
++    int ca_desired_mode;
++    bool ca_desired_speaker;
++    bool ca_desired_mute;
++    int ca_desired_voice_vol;
+ };
+ 
+ /* Configuration for a stream */
+@@ -139,18 +166,203 @@ struct alsa_stream_out {
+ 
+ static size_t out_get_buffer_size(const struct audio_stream *stream);
+ 
++static bool hal_bridge_send_rpc(const char *json_line)
++{
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++    if (fd < 0) {
++        ALOGW("hal_bridge: socket() failed: %s", strerror(errno));
++        return false;
++    }
++
++    struct sockaddr_un addr;
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    strncpy(addr.sun_path, HAL_BRIDGE_SOCK_PATH, sizeof(addr.sun_path) - 1);
++
++    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
++    if (rc < 0) {
++        if (errno != EINPROGRESS) {
++            ALOGW("hal_bridge: connect(%s) failed: %s", HAL_BRIDGE_SOCK_PATH, strerror(errno));
++            close(fd);
++            return false;
++        }
++        struct pollfd pfd;
++        pfd.fd = fd;
++        pfd.events = POLLOUT;
++        pfd.revents = 0;
++        int pr;
++        do {
++            pr = poll(&pfd, 1, HAL_BRIDGE_CONNECT_TIMEOUT_MS);
++        } while (pr < 0 && errno == EINTR);
++        if (pr <= 0) {
++            ALOGW("hal_bridge: connect timeout/error");
++            close(fd);
++            return false;
++        }
++        int so_err = 0;
++        socklen_t so_len = sizeof(so_err);
++        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) < 0 || so_err != 0) {
++            ALOGW("hal_bridge: async connect error: %s", strerror(so_err ? so_err : errno));
++            close(fd);
++            return false;
++        }
++    }
++
++    int flags = fcntl(fd, F_GETFL, 0);
++    if (flags >= 0) {
++        (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
++    }
++
++    struct timeval tv;
++    tv.tv_sec = HAL_BRIDGE_IO_TIMEOUT_MS / 1000;
++    tv.tv_usec = (HAL_BRIDGE_IO_TIMEOUT_MS % 1000) * 1000;
++    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++    size_t len = strlen(json_line);
++    size_t off = 0;
++    while (off < len) {
++        ssize_t n = send(fd, json_line + off, len - off, MSG_NOSIGNAL);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            ALOGW("hal_bridge: send() failed: %s", strerror(errno));
++            close(fd);
++            return false;
++        }
++        if (n == 0) {
++            close(fd);
++            return false;
++        }
++        off += (size_t)n;
++    }
++
++    /* Drain one NDJSON response line cleanly with SO_RCVTIMEO guard. */
++    char resp[512];
++    size_t rpos = 0;
++    while (rpos + 1 < sizeof(resp)) {
++        char ch = 0;
++        ssize_t n = recv(fd, &ch, 1, 0);
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            break;
++        }
++        if (n == 0 || ch == '\n') break;
++        resp[rpos++] = ch;
++    }
++    resp[rpos] = '\0';
++    close(fd);
++    ALOGV("hal_bridge: %s -> %s", json_line, resp);
++    return true;
++}
++
++static void *callaudio_worker_thread(void *arg)
++{
++    struct alsa_audio_device *adev = (struct alsa_audio_device *)arg;
++
++    for (;;) {
++        unsigned int mask = 0;
++        int mode = 0;
++        bool speaker = false;
++        bool mute = false;
++        int voice_vol = -1;
++
++        pthread_mutex_lock(&adev->ca_lock);
++        while (!adev->ca_stop && adev->ca_dirty_mask == 0) {
++            pthread_cond_wait(&adev->ca_cond, &adev->ca_lock);
++        }
++        if (adev->ca_stop && adev->ca_dirty_mask == 0) {
++            pthread_mutex_unlock(&adev->ca_lock);
++            break;
++        }
++        mask = adev->ca_dirty_mask;
++        mode = adev->ca_desired_mode;
++        speaker = adev->ca_desired_speaker;
++        mute = adev->ca_desired_mute;
++        voice_vol = adev->ca_desired_voice_vol;
++        adev->ca_dirty_mask = 0;
++        pthread_mutex_unlock(&adev->ca_lock);
++
++        char buf[160];
++
++        /* When entering call mode, switch UCM profile first before speaker/mute updates. */
++        if ((mask & CA_DIRTY_MODE) && mode != 0) {
++            snprintf(buf, sizeof(buf), "{\"id\":1,\"cmd\":\"call_audio_mode\",\"mode\":1}\n");
++            ALOGI("callaudio: SelectMode(1)");
++            (void)hal_bridge_send_rpc(buf);
++        }
++
++        if (mask & CA_DIRTY_SPEAKER) {
++            snprintf(buf, sizeof(buf), "{\"id\":2,\"cmd\":\"call_audio_speaker\",\"enabled\":%s}\n",
++                     speaker ? "true" : "false");
++            ALOGI("callaudio: EnableSpeaker(%s)", speaker ? "true" : "false");
++            (void)hal_bridge_send_rpc(buf);
++        }
++
++        if (mask & CA_DIRTY_MUTE) {
++            snprintf(buf, sizeof(buf), "{\"id\":3,\"cmd\":\"call_audio_mute\",\"muted\":%s}\n",
++                     mute ? "true" : "false");
++            ALOGI("callaudio: MuteMic(%s)", mute ? "true" : "false");
++            (void)hal_bridge_send_rpc(buf);
++        }
++
++        if ((mask & CA_DIRTY_VOICE_VOL) && voice_vol >= 0) {
++            snprintf(buf, sizeof(buf),
++                     "{\"id\":4,\"cmd\":\"audio_set_volume\",\"stream\":2,\"volume\":%d}\n",
++                     voice_vol);
++            (void)hal_bridge_send_rpc(buf);
++        }
++
++        /* When leaving call mode, restore default HiFi profile last. */
++        if ((mask & CA_DIRTY_MODE) && mode == 0) {
++            snprintf(buf, sizeof(buf), "{\"id\":1,\"cmd\":\"call_audio_mode\",\"mode\":0}\n");
++            ALOGI("callaudio: SelectMode(0)");
++            (void)hal_bridge_send_rpc(buf);
++        }
++    }
++
++    return NULL;
++}
++
++static void callaudio_schedule(struct alsa_audio_device *adev, unsigned int mask,
++                               int mode, bool speaker, bool mute, int voice_vol)
++{
++    if (!adev->ca_thread_started || mask == 0) {
++        return;
++    }
++    pthread_mutex_lock(&adev->ca_lock);
++    if (mask & CA_DIRTY_MODE) {
++        adev->ca_desired_mode = mode;
++    }
++    if (mask & CA_DIRTY_SPEAKER) {
++        adev->ca_desired_speaker = speaker;
++    }
++    if (mask & CA_DIRTY_MUTE) {
++        adev->ca_desired_mute = mute;
++    }
++    if (mask & CA_DIRTY_VOICE_VOL) {
++        adev->ca_desired_voice_vol = voice_vol;
++    }
++    adev->ca_dirty_mask |= mask;
++    pthread_cond_signal(&adev->ca_cond);
++    pthread_mutex_unlock(&adev->ca_lock);
++}
++
+ static void select_devices(struct alsa_audio_device *adev)
+ {
++    int earpiece_on;
+     int headphones_on;
+     int speaker_on;
+     int headset_mic_on;
+ 
++    earpiece_on = adev->out_devices & AUDIO_DEVICE_OUT_EARPIECE;
+     headphones_on = adev->out_devices & (AUDIO_DEVICE_OUT_WIRED_HEADSET |
+                                     AUDIO_DEVICE_OUT_WIRED_HEADPHONE);
+     speaker_on = adev->out_devices & AUDIO_DEVICE_OUT_SPEAKER;
+     headset_mic_on = adev->in_devices & AUDIO_DEVICE_IN_WIRED_HEADSET;
+ 
+-    ALOGV("hp=%c speaker=%c headset-mic=%c", headphones_on ? 'y' : 'n', speaker_on ? 'y' : 'n', headset_mic_on ? 'y' : 'n');
++    ALOGV("earpiece=%c hp=%c speaker=%c headset-mic=%c",
++          earpiece_on ? 'y' : 'n', headphones_on ? 'y' : 'n',
++          speaker_on ? 'y' : 'n', headset_mic_on ? 'y' : 'n');
+ }
+ 
+ /* must be called with hw device and output stream mutexes locked */
+@@ -403,7 +615,7 @@ static int out_dump(const struct audio_stream *stream, int fd)
+ 
+ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
+ {
+-    ALOGV("out_set_parameters");
++    ALOGV("out_set_parameters: %s", kvpairs ? kvpairs : "");
+     struct alsa_stream_out *out = (struct alsa_stream_out *)stream;
+     struct alsa_audio_device *adev = out->dev;
+     struct str_parms *parms;
+@@ -411,23 +623,40 @@ static int out_set_parameters(struct audio_stream *stream, const char *kvpairs)
+     int ret, val = 0;
+ 
+     parms = str_parms_create_str(kvpairs);
++    if (!parms)
++        return -ENOMEM;
+ 
+     ret = str_parms_get_str(parms, AUDIO_PARAMETER_STREAM_ROUTING, value, sizeof(value));
+     if (ret >= 0) {
+         val = atoi(value);
++        bool in_call = false;
+         pthread_mutex_lock(&adev->lock);
+         pthread_mutex_lock(&out->lock);
+         if (((adev->out_devices & AUDIO_DEVICE_OUT_ALL) != val) && (val != 0)) {
+              adev->out_devices &= ~AUDIO_DEVICE_OUT_ALL;
+              adev->out_devices |= val;
+         }
++        in_call = (adev->mode == AUDIO_MODE_IN_CALL);
+         select_devices(adev);
+         pthread_mutex_unlock(&out->lock);
+         pthread_mutex_unlock(&adev->lock);
++
++        if (in_call && val != 0) {
++            if ((val & AUDIO_DEVICE_OUT_SPEAKER) && !(val & AUDIO_DEVICE_OUT_EARPIECE)) {
++                callaudio_schedule(adev, CA_DIRTY_SPEAKER, 1, true, false, -1);
++            } else if (val & (AUDIO_DEVICE_OUT_EARPIECE |
++                              AUDIO_DEVICE_OUT_WIRED_HEADSET |
++                              AUDIO_DEVICE_OUT_WIRED_HEADPHONE |
++                              AUDIO_DEVICE_OUT_BLUETOOTH_SCO |
++                              AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET |
++                              AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT)) {
++                callaudio_schedule(adev, CA_DIRTY_SPEAKER, 1, false, false, -1);
++            }
++        }
+     }
+ 
+     str_parms_destroy(parms);
+-    return ret;
++    return 0;
+ }
+ 
+ static char * out_get_parameters(const struct audio_stream *stream, const char *keys)
+@@ -876,8 +1105,22 @@ static int adev_init_check(const struct audio_hw_device *dev)
+ 
+ static int adev_set_voice_volume(struct audio_hw_device *dev, float volume)
+ {
++    struct alsa_audio_device *adev = (struct alsa_audio_device *)dev;
++    bool in_call = false;
++
+     ALOGV("adev_set_voice_volume: %f", volume);
+-    return -ENOSYS;
++    if (volume < 0.0f) volume = 0.0f;
++    if (volume > 1.0f) volume = 1.0f;
++    int pct = (int)(volume * 100.0f + 0.5f);
++
++    pthread_mutex_lock(&adev->lock);
++    in_call = (adev->mode == AUDIO_MODE_IN_CALL);
++    pthread_mutex_unlock(&adev->lock);
++
++    if (in_call) {
++        callaudio_schedule(adev, CA_DIRTY_VOICE_VOL, 1, false, false, pct);
++    }
++    return 0;
+ }
+ 
+ static int adev_set_master_volume(struct audio_hw_device *dev, float volume)
+@@ -906,29 +1149,54 @@ static int adev_get_master_mute(struct audio_hw_device *dev, bool *muted)
+ 
+ static int adev_set_mode(struct audio_hw_device *dev, audio_mode_t mode)
+ {
+-    ALOGV("adev_set_mode: %d", mode);
++    struct alsa_audio_device *adev = (struct alsa_audio_device *)dev;
++    audio_mode_t prev_mode;
++    bool mic_mute;
++
++    ALOGI("adev_set_mode: %d", mode);
++    pthread_mutex_lock(&adev->lock);
++    prev_mode = adev->mode;
++    adev->mode = mode;
++    mic_mute = adev->mic_mute;
++    pthread_mutex_unlock(&adev->lock);
++
++    if (mode != prev_mode) {
++        bool now_in_call = (mode == AUDIO_MODE_IN_CALL);
++        bool was_in_call = (prev_mode == AUDIO_MODE_IN_CALL);
++        if (now_in_call) {
++            /* Enter host voice call UCM mode; default to earpiece unless speaker is routed. */
++            callaudio_schedule(adev, CA_DIRTY_MODE | CA_DIRTY_SPEAKER | CA_DIRTY_MUTE,
++                               1, false, mic_mute, -1);
++        } else if (was_in_call) {
++            /* Exit host voice call UCM mode and reset speaker state cleanly. */
++            callaudio_schedule(adev, CA_DIRTY_SPEAKER | CA_DIRTY_MODE,
++                               0, false, false, -1);
++        }
++    }
+     return 0;
+ }
+ 
+ static int adev_set_mic_mute(struct audio_hw_device *dev, bool state)
+ {
+-    ALOGV("adev_set_mic_mute: %d",state);
+-    
+     struct alsa_audio_device *adev = (struct alsa_audio_device *)dev;
+-    
++
++    ALOGI("adev_set_mic_mute: %d", state);
++    pthread_mutex_lock(&adev->lock);
+     adev->mic_mute = state;
++    pthread_mutex_unlock(&adev->lock);
+ 
++    callaudio_schedule(adev, CA_DIRTY_MUTE, 0, false, state, -1);
+     return 0;
+ }
+ 
+ static int adev_get_mic_mute(const struct audio_hw_device *dev, bool *state)
+ {
+-    ALOGV("adev_get_mic_mute");
+-
+     struct alsa_audio_device *adev = (struct alsa_audio_device *)dev;
+ 
++    ALOGV("adev_get_mic_mute");
++    pthread_mutex_lock(&adev->lock);
+     *state = adev->mic_mute;
+-
++    pthread_mutex_unlock(&adev->lock);
+     return 0;
+ }
+ 
+@@ -1025,8 +1293,22 @@ static int adev_dump(const audio_hw_device_t *device, int fd)
+ 
+ static int adev_close(hw_device_t *device)
+ {
++    struct alsa_audio_device *adev = (struct alsa_audio_device *)device;
+     ALOGV("adev_close");
+-    free(device);
++    if (adev) {
++        if (adev->ca_thread_started) {
++            pthread_mutex_lock(&adev->ca_lock);
++            adev->ca_stop = true;
++            pthread_cond_broadcast(&adev->ca_cond);
++            pthread_mutex_unlock(&adev->ca_lock);
++            pthread_join(adev->ca_thread, NULL);
++            adev->ca_thread_started = false;
++        }
++        pthread_cond_destroy(&adev->ca_cond);
++        pthread_mutex_destroy(&adev->ca_lock);
++        pthread_mutex_destroy(&adev->lock);
++        free(adev);
++    }
+     return 0;
+ }
+ 
+@@ -1071,8 +1353,20 @@ static int adev_open(const hw_module_t* module, const char* name,
+     adev->hw_device.close_input_stream = adev_close_input_stream;
+     adev->hw_device.dump = adev_dump;
+ 
++    pthread_mutex_init(&adev->lock, NULL);
++    pthread_mutex_init(&adev->ca_lock, NULL);
++    pthread_cond_init(&adev->ca_cond, NULL);
++
+     adev->out_devices = AUDIO_DEVICE_OUT_SPEAKER;
+     adev->in_devices = AUDIO_DEVICE_IN_BUILTIN_MIC & ~AUDIO_DEVICE_BIT_IN;
++    adev->mode = AUDIO_MODE_NORMAL;
++    adev->ca_desired_voice_vol = -1;
++
++    if (pthread_create(&adev->ca_thread, NULL, callaudio_worker_thread, adev) == 0) {
++        adev->ca_thread_started = true;
++    } else {
++        ALOGW("Failed to start callaudio worker thread");
++    }
+ 
+     *device = &adev->hw_device.common;
+ 
+diff --git a/audio/audio_policy_configuration.xml b/audio/audio_policy_configuration.xml
+index 7bbcb34..0ef2f0e 100644
+--- a/audio/audio_policy_configuration.xml
++++ b/audio/audio_policy_configuration.xml
+@@ -14,7 +14,7 @@
+      limitations under the License.
+ -->
+ 
+-<audioPolicyConfiguration version="1.0" xmlns:xi="http://www.w3.org/2001/XInclude">
++<audioPolicyConfiguration version="7.0" xmlns:xi="http://www.w3.org/2001/XInclude">
+ 
+     <globalConfiguration speaker_drc_enabled="false"/>
+ 
+@@ -22,6 +22,7 @@
+         <!-- Primary Audio HAL -->
+         <module name="primary" halVersion="2.0">
+             <attachedDevices>
++                <item>Earpiece</item>
+                 <item>Speaker</item>
+                 <item>Built-In Mic</item>
+             </attachedDevices>
+@@ -33,12 +34,14 @@
+                 </mixPort>
+                 <mixPort name="primary input" role="sink">
+                     <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+-                             samplingRates="8000,11025,12000,16000,22050,24000,32000,44100,48000"
++                             samplingRates="8000 11025 12000 16000 22050 24000 32000 44100 48000"
+                              channelMasks="AUDIO_CHANNEL_IN_MONO"/>
+                 </mixPort>
+             </mixPorts>
+             <devicePorts>
+                 <!-- Output devices declaration, i.e. Sink DEVICE PORT -->
++                <devicePort tagName="Earpiece" role="sink" type="AUDIO_DEVICE_OUT_EARPIECE">
++                </devicePort>
+                 <devicePort tagName="Speaker" role="sink" type="AUDIO_DEVICE_OUT_SPEAKER">
+                 </devicePort>
+                 <devicePort tagName="Wired Headset" type="AUDIO_DEVICE_OUT_WIRED_HEADSET" role="sink">
+@@ -63,6 +66,8 @@
+             </devicePorts>
+             <!-- route declaration, i.e. list all available sources for a given sink -->
+             <routes>
++                <route type="mix" sink="Earpiece"
++                       sources="primary output"/>
+                 <route type="mix" sink="Speaker"
+                        sources="primary output"/>
+                 <route type="mix" sink="Wired Headset"
+@@ -83,8 +88,8 @@
+ 
+         </module>
+ 
+-        <!-- A2dp Audio HAL -->
+-        <xi:include href="a2dp_audio_policy_configuration.xml"/>
++        <!-- Bluetooth Audio HAL -->
++        <xi:include href="bluetooth_audio_policy_configuration_7_0.xml"/>
+ 
+         <!-- Usb Audio HAL -->
+         <xi:include href="usb_audio_policy_configuration.xml"/>
+diff --git a/radio/Android.bp b/radio/Android.bp
+index 5e37d43..10cd64b 100644
+--- a/radio/Android.bp
++++ b/radio/Android.bp
+@@ -19,17 +19,22 @@ cc_binary {
+     shared_libs: [
+         "android.hardware.radio.config-V4-ndk",
+         "android.hardware.radio.data-V4-ndk",
++        "android.hardware.radio.messaging-V4-ndk",
+         "android.hardware.radio.modem-V4-ndk",
+         "android.hardware.radio.network-V4-ndk",
+         "android.hardware.radio.sim-V4-ndk",
++        "android.hardware.radio.voice-V4-ndk",
+         "libbase",
+         "libbinder_ndk",
+         "liblog",
+         "libutils",
+     ],
+     srcs: [
++        "SmsPdu.cpp",
+         "ModemBridge.cpp",
+         "BlancRadioHals.cpp",
++        "BlancRadioVoice.cpp",
++        "BlancRadioMessaging.cpp",
+         "service.cpp",
+     ],
+ }
+diff --git a/radio/BlancRadioHals.cpp b/radio/BlancRadioHals.cpp
+index 388b577..a00c3ed 100644
+--- a/radio/BlancRadioHals.cpp
++++ b/radio/BlancRadioHals.cpp
+@@ -143,6 +143,44 @@ ScopedAStatus BlancRadioModem::getBasebandVersion(int32_t serial) {
+     return ok();
+ }
+ 
++ScopedAStatus BlancRadioModem::getHardwareConfig(int32_t serial) {
++    LOG_CALL;
++    constexpr int32_t kRatBitmap =
++            (1 << static_cast<int32_t>(RadioTechnology::NR)) |
++            (1 << static_cast<int32_t>(RadioTechnology::LTE)) |
++            (1 << static_cast<int32_t>(RadioTechnology::HSPAP)) |
++            (1 << static_cast<int32_t>(RadioTechnology::HSPA)) |
++            (1 << static_cast<int32_t>(RadioTechnology::UMTS)) |
++            (1 << static_cast<int32_t>(RadioTechnology::EDGE)) |
++            (1 << static_cast<int32_t>(RadioTechnology::GSM));
++    const std::string slotIdxStr = std::to_string(mContext->getSlotIndex());
++    const std::string modemUuid = "com.android.minradio.modem" + slotIdxStr;
++    const std::string simUuid = "com.android.minradio.sim" + slotIdxStr;
++
++    aidlModem::HardwareConfig modem1Config{};
++    modem1Config.type = aidlModem::HardwareConfig::TYPE_MODEM;
++    modem1Config.uuid = modemUuid;
++    modem1Config.state = aidlModem::HardwareConfig::STATE_ENABLED;
++    aidlModem::HardwareConfigModem modemCfg{};
++    modemCfg.rilModel = 0;
++    modemCfg.rat = static_cast<RadioTechnology>(kRatBitmap);
++    modemCfg.maxVoiceCalls = 2;
++    modemCfg.maxDataCalls = 1;
++    modemCfg.maxStandby = 1;
++    modem1Config.modem = {modemCfg};
++
++    aidlModem::HardwareConfig sim1Config{};
++    sim1Config.type = aidlModem::HardwareConfig::TYPE_SIM;
++    sim1Config.uuid = simUuid;
++    sim1Config.state = aidlModem::HardwareConfig::STATE_ENABLED;
++    aidlModem::HardwareConfigSim simCfg{};
++    simCfg.modemUuid = modemUuid;
++    sim1Config.sim = {simCfg};
++
++    respond()->getHardwareConfigResponse(noError(serial), {modem1Config, sim1Config});
++    return ok();
++}
++
+ ScopedAStatus BlancRadioModem::getImei(int32_t serial) {
+     LOG_CALL;
+     ModemSnapshot snap = mBridge->getSnapshot();
+@@ -453,6 +491,20 @@ ScopedAStatus BlancRadioNetwork::getSignalStrength(int32_t serial) {
+     return ok();
+ }
+ 
++ScopedAStatus BlancRadioNetwork::getUsageSetting(int32_t serial) {
++    LOG_CALL;
++    respond()->getUsageSettingResponse(noError(serial), mUsageSetting);
++    return ok();
++}
++
++ScopedAStatus BlancRadioNetwork::setUsageSetting(int32_t serial,
++                                                 aidlNet::UsageSetting usageSetting) {
++    LOG_CALL << usageSetting;
++    mUsageSetting = usageSetting;
++    respond()->setUsageSettingResponse(noError(serial));
++    return ok();
++}
++
+ // --- BlancRadioData ---
+ 
+ namespace {
+diff --git a/radio/BlancRadioHals.h b/radio/BlancRadioHals.h
+index 8c774ee..8a2aa48 100644
+--- a/radio/BlancRadioHals.h
++++ b/radio/BlancRadioHals.h
+@@ -41,6 +41,7 @@ class BlancRadioModem : public minimal::RadioModem {
+ 
+   protected:
+     ::ndk::ScopedAStatus getBasebandVersion(int32_t serial) override;
++    ::ndk::ScopedAStatus getHardwareConfig(int32_t serial) override;
+     ::ndk::ScopedAStatus getImei(int32_t serial) override;
+     ::ndk::ScopedAStatus setRadioPower(int32_t serial, bool powerOn, bool forEmergencyCall,
+                                        bool preferredForEmergencyCall) override;
+@@ -81,6 +82,10 @@ class BlancRadioNetwork : public minimal::RadioNetwork {
+     ::ndk::ScopedAStatus getVoiceRegistrationState(int32_t serial) override;
+     ::ndk::ScopedAStatus getVoiceRadioTechnology(int32_t serial) override;
+     ::ndk::ScopedAStatus getSignalStrength(int32_t serial) override;
++    ::ndk::ScopedAStatus getUsageSetting(int32_t serial) override;
++    ::ndk::ScopedAStatus setUsageSetting(
++            int32_t serial,
++            ::aidl::android::hardware::radio::network::UsageSetting usageSetting) override;
+ 
+   private:
+     static ::aidl::android::hardware::radio::RadioTechnology mapRat(const ModemSnapshot& snap);
+@@ -90,6 +95,8 @@ class BlancRadioNetwork : public minimal::RadioNetwork {
+             const ModemSnapshot& snap);
+ 
+     std::shared_ptr<ModemBridge> mBridge;
++    ::aidl::android::hardware::radio::network::UsageSetting mUsageSetting =
++            ::aidl::android::hardware::radio::network::UsageSetting::VOICE_CENTRIC;
+ };
+ 
+ class BlancRadioData : public minimal::RadioData {
+diff --git a/radio/BlancRadioMessaging.cpp b/radio/BlancRadioMessaging.cpp
+new file mode 100644
+index 0000000..4cde128
+--- /dev/null
++++ b/radio/BlancRadioMessaging.cpp
+@@ -0,0 +1,392 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#include "BlancRadioMessaging.h"
++#include "SmsPdu.h"
++
++#include <aidl/android/hardware/radio/RadioError.h>
++#include <aidl/android/hardware/radio/RadioIndicationType.h>
++#include <aidl/android/hardware/radio/messaging/SendSmsResult.h>
++#include <libminradio/debug.h>
++#include <libminradio/response.h>
++
++#include <algorithm>
++
++#define RADIO_MODULE "BlancMessaging"
++
++namespace android::hardware::radio::blanc {
++
++using namespace ::android::hardware::radio::minimal::binder_printing;
++using ::aidl::android::hardware::radio::RadioError;
++using ::aidl::android::hardware::radio::RadioIndicationType;
++using ::android::hardware::radio::minimal::errorResponse;
++using ::android::hardware::radio::minimal::noError;
++using ::android::hardware::radio::minimal::notSupported;
++using ::ndk::ScopedAStatus;
++
++namespace aidlMsg = ::aidl::android::hardware::radio::messaging;
++
++namespace {
++
++constexpr auto ok = &ScopedAStatus::ok;
++constexpr size_t kMaxRecentPaths = 64;
++constexpr size_t kMaxPendingIncomingPdus = 32;
++// Host bridge_hal.c reads sms_send text into a 1024-byte buffer; keep chunks safely under that.
++constexpr size_t kMaxBridgeSmsChunkBytes = 900;
++
++aidlMsg::SendSmsResult makeSendSmsResult(int32_t messageRef, const std::string& ackPdu,
++                                         int32_t errorCode) {
++    aidlMsg::SendSmsResult res{};
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    res.messageRef = messageRef;
++    res.ackPDU = ackPdu;
++    res.errorCode = errorCode;
++#pragma clang diagnostic pop
++    return res;
++}
++
++// Finds a UTF-8 codepoint boundary <= maxBytes from text[start..].
++size_t utf8ChunkEnd(const std::string& text, size_t start, size_t maxBytes) {
++    if (start + maxBytes >= text.size()) {
++        return text.size();
++    }
++    size_t end = start + maxBytes;
++    while (end > start && (static_cast<uint8_t>(text[end]) & 0xC0u) == 0x80u) {
++        --end;
++    }
++    return (end > start) ? end : (start + maxBytes);
++}
++
++}  // namespace
++
++BlancRadioMessaging::BlancRadioMessaging(std::shared_ptr<minimal::SlotContext> context,
++                                         std::shared_ptr<ModemBridge> bridge)
++    : minimal::RadioSlotBase(std::move(context)), mBridge(std::move(bridge)) {}
++
++void BlancRadioMessaging::onUpdatedResponseFunctions() {
++    std::deque<std::vector<uint8_t>> toDeliver;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        toDeliver.swap(mPendingIncomingPdus);
++    }
++    for (const auto& pdu : toDeliver) {
++        indicate()->newSms(RadioIndicationType::UNSOLICITED, pdu);
++    }
++}
++
++void BlancRadioMessaging::onSmsReceived(const SmsInfo& sms) {
++    // Only deliver incoming messages; ignore outbound submit records.
++    if (sms.pduType == "submit" || sms.state == "sent" || sms.state == "sending") {
++        return;
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (!sms.path.empty()) {
++            if (std::find(mRecentDeliveredPaths.begin(), mRecentDeliveredPaths.end(), sms.path) !=
++                mRecentDeliveredPaths.end()) {
++                return;
++            }
++            mRecentDeliveredPaths.push_back(sms.path);
++            while (mRecentDeliveredPaths.size() > kMaxRecentPaths) {
++                mRecentDeliveredPaths.pop_front();
++            }
++        }
++    }
++
++    uint8_t ref = mIncomingConcatRef.fetch_add(1);
++    auto pdus = encodeSmsDeliverPdus(sms.number, sms.text, sms.timestamp, ref);
++    if (pdus.empty()) {
++        LOG(WARNING) << "Failed to encode SMS-DELIVER PDU for sender=" << sms.number;
++        return;
++    }
++
++    if (!mCallbacksSet.load()) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        for (auto& pdu : pdus) {
++            if (mPendingIncomingPdus.size() >= kMaxPendingIncomingPdus) {
++                mPendingIncomingPdus.pop_front();
++            }
++            mPendingIncomingPdus.push_back(std::move(pdu));
++        }
++        return;
++    }
++
++    for (const auto& pdu : pdus) {
++        indicate()->newSms(RadioIndicationType::UNSOLICITED, pdu);
++    }
++}
++
++bool BlancRadioMessaging::sendChunkedUtf8Sms(const std::string& destination,
++                                             const std::string& utf8Text) {
++    if (utf8Text.size() <= kMaxBridgeSmsChunkBytes) {
++        return mBridge->sendSms(destination, utf8Text);
++    }
++    size_t pos = 0;
++    while (pos < utf8Text.size()) {
++        size_t next = utf8ChunkEnd(utf8Text, pos, kMaxBridgeSmsChunkBytes);
++        if (!mBridge->sendSms(destination, utf8Text.substr(pos, next - pos))) {
++            return false;
++        }
++        pos = next;
++    }
++    return true;
++}
++
++void BlancRadioMessaging::handleSendSmsInternal(int32_t serial,
++                                                const aidlMsg::GsmSmsMessage& message,
++                                                bool expectMore) {
++    auto reply = [&](const ::aidl::android::hardware::radio::RadioResponseInfo& info,
++                     const aidlMsg::SendSmsResult& res) {
++        if (expectMore) {
++            respond()->sendSmsExpectMoreResponse(info, res);
++        } else {
++            respond()->sendSmsResponse(info, res);
++        }
++    };
++
++    DecodedSubmitSms decoded;
++    if (!decodeSmsSubmitPdu(message.pdu, decoded)) {
++        LOG(WARNING) << "Failed to decode SMS-SUBMIT TPDU (len=" << message.pdu.size() << ")";
++        reply(errorResponse(serial, RadioError::INVALID_SMS_FORMAT),
++              makeSendSmsResult(0, "", 500));
++        return;
++    }
++
++    std::string finalText = decoded.text;
++    bool readyToSend = true;
++
++    if (decoded.concat.present && decoded.concat.total > 1 && decoded.concat.seq >= 1 &&
++        decoded.concat.seq <= decoded.concat.total) {
++        const auto now = std::chrono::steady_clock::now();
++        const std::string key = decoded.destination + "|" + std::to_string(decoded.concat.ref) +
++                                "|" + std::to_string(decoded.concat.total);
++
++        std::lock_guard<std::mutex> lock(mMutex);
++        // Prune stale incomplete multipart entries older than 30 seconds.
++        for (auto it = mPendingOutgoing.begin(); it != mPendingOutgoing.end();) {
++            if (now - it->second.lastUpdate > std::chrono::seconds(30)) {
++                it = mPendingOutgoing.erase(it);
++            } else {
++                ++it;
++            }
++        }
++
++        auto& entry = mPendingOutgoing[key];
++        if (entry.parts.size() != decoded.concat.total) {
++            entry.parts.assign(decoded.concat.total, {});
++            entry.received.assign(decoded.concat.total, false);
++        }
++        entry.parts[decoded.concat.seq - 1] = decoded.text;
++        entry.received[decoded.concat.seq - 1] = true;
++        entry.lastUpdate = now;
++
++        bool allPresent = std::all_of(entry.received.begin(), entry.received.end(),
++                                      [](bool b) { return b; });
++        if (!allPresent) {
++            readyToSend = false;
++        } else {
++            finalText.clear();
++            for (const auto& p : entry.parts) {
++                finalText.append(p);
++            }
++            mPendingOutgoing.erase(key);
++        }
++    }
++
++    if (!readyToSend) {
++        // Intermediate multipart segment buffered; acknowledge so framework sends next segment.
++        reply(noError(serial), makeSendSmsResult(decoded.messageRef, "", 0));
++        return;
++    }
++
++    if (!sendChunkedUtf8Sms(decoded.destination, finalText)) {
++        reply(errorResponse(serial, RadioError::SMS_SEND_FAIL_RETRY),
++              makeSendSmsResult(decoded.messageRef, "", 332));
++        return;
++    }
++
++    reply(noError(serial), makeSendSmsResult(decoded.messageRef, "", 0));
++}
++
++ScopedAStatus BlancRadioMessaging::setResponseFunctions(
++        const std::shared_ptr<aidlMsg::IRadioMessagingResponse>& radioMessagingResponse,
++        const std::shared_ptr<aidlMsg::IRadioMessagingIndication>& radioMessagingIndication) {
++    LOG_CALL_NOSERIAL << radioMessagingResponse << ' ' << radioMessagingIndication;
++    if (!radioMessagingResponse || !radioMessagingIndication) {
++        return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    respond = radioMessagingResponse;
++    indicate = radioMessagingIndication;
++    mCallbacksSet.store(true);
++    setResponseFunctionsBase();
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::sendSms(int32_t serial, const aidlMsg::GsmSmsMessage& message) {
++    LOG_CALL << "pduLen=" << message.pdu.size();
++    handleSendSmsInternal(serial, message, /*expectMore=*/false);
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::sendSmsExpectMore(int32_t serial,
++                                                     const aidlMsg::GsmSmsMessage& message) {
++    LOG_CALL << "pduLen=" << message.pdu.size();
++    handleSendSmsInternal(serial, message, /*expectMore=*/true);
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::acknowledgeLastIncomingGsmSms(
++        int32_t serial, bool success, aidlMsg::SmsAcknowledgeFailCause cause) {
++    LOG_CALL << success << ' ' << cause;
++    respond()->acknowledgeLastIncomingGsmSmsResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::acknowledgeIncomingGsmSmsWithPdu(int32_t serial, bool success,
++                                                                    const std::string& ackPdu) {
++    LOG_CALL << success << " ackPduLen=" << ackPdu.size();
++    respond()->acknowledgeIncomingGsmSmsWithPduResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::getSmscAddress(int32_t serial) {
++    LOG_CALL;
++    std::string smsc;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        smsc = mSmscAddress;
++    }
++    respond()->getSmscAddressResponse(noError(serial), smsc);
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::setSmscAddress(int32_t serial, const std::string& smsc) {
++    LOG_CALL << smsc;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mSmscAddress = smsc;
++    }
++    respond()->setSmscAddressResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::reportSmsMemoryStatus(int32_t serial, bool available) {
++    LOG_CALL << available;
++    respond()->reportSmsMemoryStatusResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::getGsmBroadcastConfig(int32_t serial) {
++    LOG_CALL;
++    respond()->getGsmBroadcastConfigResponse(noError(serial), {});
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::setGsmBroadcastActivation(int32_t serial, bool activate) {
++    LOG_CALL << activate;
++    respond()->setGsmBroadcastActivationResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::setGsmBroadcastConfig(
++        int32_t serial, const std::vector<aidlMsg::GsmBroadcastSmsConfigInfo>& configInfo) {
++    LOG_CALL << "count=" << configInfo.size();
++    respond()->setGsmBroadcastConfigResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::deleteSmsOnSim(int32_t serial, int32_t index) {
++    LOG_NOT_SUPPORTED << index;
++    respond()->deleteSmsOnSimResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::writeSmsToSim(int32_t serial,
++                                                 const aidlMsg::SmsWriteArgs& smsWriteArgs) {
++    LOG_NOT_SUPPORTED << smsWriteArgs.status;
++    respond()->writeSmsToSimResponse(notSupported(serial), -1);
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::sendImsSms(int32_t serial,
++                                              const aidlMsg::ImsSmsMessage& message) {
++    LOG_NOT_SUPPORTED << message.messageRef;
++    respond()->sendImsSmsResponse(notSupported(serial), makeSendSmsResult(0, "", 500));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::responseAcknowledgement() {
++    LOG_CALL_NOSERIAL;
++    return ok();
++}
++
++// --- Deprecated legacy CDMA methods ---
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++
++ScopedAStatus BlancRadioMessaging::acknowledgeLastIncomingCdmaSms(
++        int32_t serial, const aidlMsg::CdmaSmsAck& smsAck) {
++    LOG_NOT_SUPPORTED << smsAck.smsCauseCode;
++    respond()->acknowledgeLastIncomingCdmaSmsResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::deleteSmsOnRuim(int32_t serial, int32_t index) {
++    LOG_NOT_SUPPORTED << index;
++    respond()->deleteSmsOnRuimResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::getCdmaBroadcastConfig(int32_t serial) {
++    LOG_NOT_SUPPORTED;
++    respond()->getCdmaBroadcastConfigResponse(notSupported(serial), {});
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::sendCdmaSms(int32_t serial,
++                                               const aidlMsg::CdmaSmsMessage& sms) {
++    LOG_NOT_SUPPORTED << sms.teleserviceId;
++    respond()->sendCdmaSmsResponse(notSupported(serial), makeSendSmsResult(0, "", 500));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::sendCdmaSmsExpectMore(int32_t serial,
++                                                         const aidlMsg::CdmaSmsMessage& sms) {
++    LOG_NOT_SUPPORTED << sms.teleserviceId;
++    respond()->sendCdmaSmsExpectMoreResponse(notSupported(serial), makeSendSmsResult(0, "", 500));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::setCdmaBroadcastActivation(int32_t serial, bool activate) {
++    LOG_NOT_SUPPORTED << activate;
++    respond()->setCdmaBroadcastActivationResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::setCdmaBroadcastConfig(
++        int32_t serial, const std::vector<aidlMsg::CdmaBroadcastSmsConfigInfo>& configInfo) {
++    LOG_NOT_SUPPORTED << "count=" << configInfo.size();
++    respond()->setCdmaBroadcastConfigResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioMessaging::writeSmsToRuim(int32_t serial,
++                                                  const aidlMsg::CdmaSmsWriteArgs& cdmaSms) {
++    LOG_NOT_SUPPORTED << cdmaSms.status;
++    respond()->writeSmsToRuimResponse(notSupported(serial), -1);
++    return ok();
++}
++
++#pragma clang diagnostic pop
++
++}  // namespace android::hardware::radio::blanc
+diff --git a/radio/BlancRadioMessaging.h b/radio/BlancRadioMessaging.h
+new file mode 100644
+index 0000000..5ee57d6
+--- /dev/null
++++ b/radio/BlancRadioMessaging.h
+@@ -0,0 +1,132 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#pragma once
++
++#include "ModemBridge.h"
++
++#include <aidl/android/hardware/radio/messaging/BnRadioMessaging.h>
++#include <libminradio/GuaranteedCallback.h>
++#include <libminradio/RadioSlotBase.h>
++
++#include <atomic>
++#include <chrono>
++#include <deque>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace android::hardware::radio::blanc {
++
++class BlancRadioMessaging
++    : public minimal::RadioSlotBase,
++      public ::aidl::android::hardware::radio::messaging::BnRadioMessaging {
++  public:
++    BlancRadioMessaging(std::shared_ptr<minimal::SlotContext> context,
++                        std::shared_ptr<ModemBridge> bridge);
++
++    void onSmsReceived(const SmsInfo& sms);
++
++  protected:
++    void onUpdatedResponseFunctions() override;
++
++    ::ndk::ScopedAStatus acknowledgeIncomingGsmSmsWithPdu(int32_t serial, bool success,
++                                                          const std::string& ackPdu) override;
++    ::ndk::ScopedAStatus acknowledgeLastIncomingCdmaSms(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::messaging::CdmaSmsAck& smsAck) override;
++    ::ndk::ScopedAStatus acknowledgeLastIncomingGsmSms(
++            int32_t serial, bool success,
++            ::aidl::android::hardware::radio::messaging::SmsAcknowledgeFailCause cause) override;
++    ::ndk::ScopedAStatus deleteSmsOnRuim(int32_t serial, int32_t index) override;
++    ::ndk::ScopedAStatus deleteSmsOnSim(int32_t serial, int32_t index) override;
++    ::ndk::ScopedAStatus getCdmaBroadcastConfig(int32_t serial) override;
++    ::ndk::ScopedAStatus getGsmBroadcastConfig(int32_t serial) override;
++    ::ndk::ScopedAStatus getSmscAddress(int32_t serial) override;
++    ::ndk::ScopedAStatus reportSmsMemoryStatus(int32_t serial, bool available) override;
++    ::ndk::ScopedAStatus responseAcknowledgement() override;
++    ::ndk::ScopedAStatus sendCdmaSms(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::messaging::CdmaSmsMessage& sms) override;
++    ::ndk::ScopedAStatus sendCdmaSmsExpectMore(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::messaging::CdmaSmsMessage& sms) override;
++    ::ndk::ScopedAStatus sendImsSms(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::messaging::ImsSmsMessage& message) override;
++    ::ndk::ScopedAStatus sendSms(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::messaging::GsmSmsMessage& message) override;
++    ::ndk::ScopedAStatus sendSmsExpectMore(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::messaging::GsmSmsMessage& message) override;
++    ::ndk::ScopedAStatus setCdmaBroadcastActivation(int32_t serial, bool activate) override;
++    ::ndk::ScopedAStatus setCdmaBroadcastConfig(
++            int32_t serial,
++            const std::vector<
++                    ::aidl::android::hardware::radio::messaging::CdmaBroadcastSmsConfigInfo>&
++                    configInfo) override;
++    ::ndk::ScopedAStatus setGsmBroadcastActivation(int32_t serial, bool activate) override;
++    ::ndk::ScopedAStatus setGsmBroadcastConfig(
++            int32_t serial,
++            const std::vector<
++                    ::aidl::android::hardware::radio::messaging::GsmBroadcastSmsConfigInfo>&
++                    configInfo) override;
++    ::ndk::ScopedAStatus setResponseFunctions(
++            const std::shared_ptr<
++                    ::aidl::android::hardware::radio::messaging::IRadioMessagingResponse>&
++                    radioMessagingResponse,
++            const std::shared_ptr<
++                    ::aidl::android::hardware::radio::messaging::IRadioMessagingIndication>&
++                    radioMessagingIndication) override;
++    ::ndk::ScopedAStatus setSmscAddress(int32_t serial, const std::string& smsc) override;
++    ::ndk::ScopedAStatus writeSmsToRuim(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::messaging::CdmaSmsWriteArgs& cdmaSms) override;
++    ::ndk::ScopedAStatus writeSmsToSim(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::messaging::SmsWriteArgs& smsWriteArgs) override;
++
++  private:
++    struct PendingOutgoingConcat {
++        std::vector<std::string> parts;
++        std::vector<bool> received;
++        std::chrono::steady_clock::time_point lastUpdate;
++    };
++
++    void handleSendSmsInternal(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::messaging::GsmSmsMessage& message,
++            bool expectMore);
++    bool sendChunkedUtf8Sms(const std::string& destination, const std::string& utf8Text);
++
++    minimal::GuaranteedCallback<
++            ::aidl::android::hardware::radio::messaging::IRadioMessagingIndication,
++            ::aidl::android::hardware::radio::messaging::IRadioMessagingIndicationDefault, true>
++            indicate;
++    minimal::GuaranteedCallback<
++            ::aidl::android::hardware::radio::messaging::IRadioMessagingResponse,
++            ::aidl::android::hardware::radio::messaging::IRadioMessagingResponseDefault>
++            respond;
++
++    std::shared_ptr<ModemBridge> mBridge;
++    std::atomic<bool> mCallbacksSet{false};
++    std::atomic<uint8_t> mIncomingConcatRef{1};
++
++    std::mutex mMutex;
++    std::string mSmscAddress;
++    std::deque<std::string> mRecentDeliveredPaths;
++    std::deque<std::vector<uint8_t>> mPendingIncomingPdus;
++    std::map<std::string, PendingOutgoingConcat> mPendingOutgoing;
++};
++
++}  // namespace android::hardware::radio::blanc
+diff --git a/radio/BlancRadioVoice.cpp b/radio/BlancRadioVoice.cpp
+new file mode 100644
+index 0000000..4b7c311
+--- /dev/null
++++ b/radio/BlancRadioVoice.cpp
+@@ -0,0 +1,743 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#include "BlancRadioVoice.h"
++
++#include <aidl/android/hardware/radio/RadioError.h>
++#include <aidl/android/hardware/radio/RadioIndicationType.h>
++#include <aidl/android/hardware/radio/voice/AudioQuality.h>
++#include <aidl/android/hardware/radio/voice/Call.h>
++#include <aidl/android/hardware/radio/voice/CdmaSignalInfoRecord.h>
++#include <aidl/android/hardware/radio/voice/ClipStatus.h>
++#include <aidl/android/hardware/radio/voice/LastCallFailCause.h>
++#include <aidl/android/hardware/radio/voice/LastCallFailCauseInfo.h>
++#include <libminradio/debug.h>
++#include <libminradio/response.h>
++
++#include <algorithm>
++#include <set>
++
++#define RADIO_MODULE "BlancVoice"
++
++namespace android::hardware::radio::blanc {
++
++using namespace ::android::hardware::radio::minimal::binder_printing;
++using ::aidl::android::hardware::radio::RadioError;
++using ::aidl::android::hardware::radio::RadioIndicationType;
++using ::android::hardware::radio::minimal::errorResponse;
++using ::android::hardware::radio::minimal::noError;
++using ::android::hardware::radio::minimal::notSupported;
++using ::ndk::ScopedAStatus;
++
++namespace aidlVoice = ::aidl::android::hardware::radio::voice;
++
++namespace {
++
++constexpr auto ok = &ScopedAStatus::ok;
++
++bool mapMmCallState(const std::string& state, int32_t& outAidlState) {
++    if (state == "active") {
++        outAidlState = aidlVoice::Call::STATE_ACTIVE;
++        return true;
++    }
++    if (state == "held") {
++        outAidlState = aidlVoice::Call::STATE_HOLDING;
++        return true;
++    }
++    if (state == "dialing") {
++        outAidlState = aidlVoice::Call::STATE_DIALING;
++        return true;
++    }
++    if (state == "ringing_out") {
++        outAidlState = aidlVoice::Call::STATE_ALERTING;
++        return true;
++    }
++    if (state == "ringing_in") {
++        outAidlState = aidlVoice::Call::STATE_INCOMING;
++        return true;
++    }
++    if (state == "waiting") {
++        outAidlState = aidlVoice::Call::STATE_WAITING;
++        return true;
++    }
++    return false;  // "terminated", "unknown", etc. are omitted from getCurrentCalls
++}
++
++aidlVoice::LastCallFailCause mapFailCause(const std::string& reason) {
++    if (reason == "refused_or_busy") {
++        return aidlVoice::LastCallFailCause::BUSY;
++    }
++    if (reason == "error" || reason == "audio_setup_failed") {
++        return aidlVoice::LastCallFailCause::NORMAL_UNSPECIFIED;
++    }
++    return aidlVoice::LastCallFailCause::NORMAL;
++}
++
++}  // namespace
++
++BlancRadioVoice::BlancRadioVoice(std::shared_ptr<minimal::SlotContext> context,
++                                 std::shared_ptr<ModemBridge> bridge)
++    : minimal::RadioSlotBase(std::move(context)), mBridge(std::move(bridge)) {}
++
++int32_t BlancRadioVoice::getOrAssignIndexLocked(const std::string& path) {
++    auto it = mPathToIndex.find(path);
++    if (it != mPathToIndex.end()) {
++        return it->second;
++    }
++    for (int32_t idx = 1; idx <= 32; ++idx) {
++        if (mIndexToPath.find(idx) == mIndexToPath.end()) {
++            mPathToIndex[path] = idx;
++            mIndexToPath[idx] = path;
++            return idx;
++        }
++    }
++    int32_t nextIdx = mIndexToPath.empty() ? 1 : (mIndexToPath.rbegin()->first + 1);
++    mPathToIndex[path] = nextIdx;
++    mIndexToPath[nextIdx] = path;
++    return nextIdx;
++}
++
++void BlancRadioVoice::releaseIndexLocked(const std::string& path) {
++    auto it = mPathToIndex.find(path);
++    if (it != mPathToIndex.end()) {
++        mIndexToPath.erase(it->second);
++        mPathToIndex.erase(it);
++    }
++    mKnownCalls.erase(path);
++}
++
++void BlancRadioVoice::updateFailCauseLocked(const std::string& stateReason) {
++    mLastFailCause = mapFailCause(stateReason);
++    mLastVendorCause = stateReason;
++}
++
++std::string BlancRadioVoice::findCallPathByStates(const std::vector<std::string>& preferredStates) {
++    std::vector<CallInfo> calls;
++    if (mBridge->listCalls(calls)) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        for (const auto& c : calls) {
++            int32_t aidlState = 0;
++            if (mapMmCallState(c.state, aidlState)) {
++                (void)getOrAssignIndexLocked(c.path);
++                mKnownCalls[c.path] = c;
++            }
++        }
++    }
++
++    for (const auto& want : preferredStates) {
++        for (const auto& c : calls) {
++            if (c.state == want && !c.path.empty()) {
++                return c.path;
++            }
++        }
++    }
++
++    // Fallback to cached calls if bridge list was temporarily empty.
++    std::lock_guard<std::mutex> lock(mMutex);
++    for (const auto& want : preferredStates) {
++        for (const auto& [path, c] : mKnownCalls) {
++            if (c.state == want) {
++                return path;
++            }
++        }
++    }
++    return {};
++}
++
++void BlancRadioVoice::notifyCallStateChanged() {
++    if (mCallbacksSet.load()) {
++        indicate()->callStateChanged(RadioIndicationType::UNSOLICITED);
++    }
++}
++
++void BlancRadioVoice::onUpdatedResponseFunctions() {
++    // If there are already active/incoming calls when Telephony attaches, prompt a poll.
++    std::vector<CallInfo> calls;
++    if (mBridge->listCalls(calls)) {
++        bool hasActive = false;
++        for (const auto& c : calls) {
++            int32_t st = 0;
++            if (mapMmCallState(c.state, st)) {
++                hasActive = true;
++                break;
++            }
++        }
++        if (hasActive) {
++            notifyCallStateChanged();
++        }
++    }
++}
++
++void BlancRadioVoice::onCallStateEvent(const CallInfo& call) {
++    bool isIncomingRing = (call.state == "ringing_in");
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (call.state == "terminated") {
++            updateFailCauseLocked(call.stateReason);
++            releaseIndexLocked(call.path);
++        } else {
++            int32_t aidlState = 0;
++            if (mapMmCallState(call.state, aidlState)) {
++                (void)getOrAssignIndexLocked(call.path);
++                mKnownCalls[call.path] = call;
++            }
++        }
++    }
++
++    if (mCallbacksSet.load()) {
++        indicate()->callStateChanged(RadioIndicationType::UNSOLICITED);
++        if (isIncomingRing) {
++            aidlVoice::CdmaSignalInfoRecord emptyRec{};
++            indicate()->callRing(RadioIndicationType::UNSOLICITED, /*isGsm=*/true, emptyRec);
++        }
++    }
++}
++
++ScopedAStatus BlancRadioVoice::setResponseFunctions(
++        const std::shared_ptr<aidlVoice::IRadioVoiceResponse>& radioVoiceResponse,
++        const std::shared_ptr<aidlVoice::IRadioVoiceIndication>& radioVoiceIndication) {
++    LOG_CALL_NOSERIAL << radioVoiceResponse << ' ' << radioVoiceIndication;
++    if (!radioVoiceResponse || !radioVoiceIndication) {
++        return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
++    }
++    respond = radioVoiceResponse;
++    indicate = radioVoiceIndication;
++    mCallbacksSet.store(true);
++    setResponseFunctionsBase();
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::dial(int32_t serial, const aidlVoice::Dial& dialInfo) {
++    LOG_CALL << dialInfo.address;
++    bool wasMuted = false;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        wasMuted = mMuted;
++        // Per IRadioVoice.setMute spec, uplink mute must reset to disabled on new voice call.
++        mMuted = false;
++    }
++    if (wasMuted) {
++        (void)mBridge->setCallAudioMute(false);
++    }
++
++    if (dialInfo.address.empty()) {
++        respond()->dialResponse(errorResponse(serial, RadioError::INVALID_ARGUMENTS));
++        return ok();
++    }
++
++    std::string callPath;
++    if (!mBridge->dialCall(dialInfo.address, callPath)) {
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            mLastFailCause = aidlVoice::LastCallFailCause::ERROR_UNSPECIFIED;
++            mLastVendorCause = "dial_failed";
++        }
++        respond()->dialResponse(errorResponse(serial, RadioError::GENERIC_FAILURE));
++        return ok();
++    }
++
++    if (!callPath.empty()) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        (void)getOrAssignIndexLocked(callPath);
++        CallInfo provisional;
++        provisional.path = callPath;
++        provisional.number = dialInfo.address;
++        provisional.direction = "outgoing";
++        provisional.state = "dialing";
++        provisional.stateReason = "outgoing_started";
++        mKnownCalls[callPath] = std::move(provisional);
++    }
++
++    respond()->dialResponse(noError(serial));
++    notifyCallStateChanged();
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::emergencyDial(int32_t serial, const aidlVoice::Dial& dialInfo,
++                                             int32_t categories,
++                                             const std::vector<std::string>& urns,
++                                             aidlVoice::EmergencyCallRouting routing,
++                                             bool hasKnownUserIntentEmergency, bool isTesting) {
++    LOG_CALL << dialInfo.address << " cat=" << categories << " urns=" << urns.size()
++             << " routing=" << routing << " intent=" << hasKnownUserIntentEmergency
++             << " testing=" << isTesting;
++    if (isTesting) {
++        respond()->emergencyDialResponse(notSupported(serial));
++        return ok();
++    }
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mMuted = false;
++    }
++    std::string callPath;
++    if (dialInfo.address.empty() || !mBridge->dialCall(dialInfo.address, callPath)) {
++        respond()->emergencyDialResponse(errorResponse(serial, RadioError::GENERIC_FAILURE));
++        return ok();
++    }
++    if (!callPath.empty()) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        (void)getOrAssignIndexLocked(callPath);
++        CallInfo provisional;
++        provisional.path = callPath;
++        provisional.number = dialInfo.address;
++        provisional.direction = "outgoing";
++        provisional.state = "dialing";
++        mKnownCalls[callPath] = std::move(provisional);
++    }
++    respond()->emergencyDialResponse(noError(serial));
++    notifyCallStateChanged();
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::acceptCall(int32_t serial) {
++    LOG_CALL;
++    std::string path = findCallPathByStates({"ringing_in", "waiting"});
++    if (path.empty()) {
++        respond()->acceptCallResponse(errorResponse(serial, RadioError::INVALID_STATE));
++        return ok();
++    }
++
++    bool okCall = mBridge->answerCall(path);
++    if (!okCall) {
++        respond()->acceptCallResponse(errorResponse(serial, RadioError::GENERIC_FAILURE));
++        return ok();
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mMuted = false;
++        auto it = mKnownCalls.find(path);
++        if (it != mKnownCalls.end()) {
++            it->second.state = "active";
++        }
++    }
++    respond()->acceptCallResponse(noError(serial));
++    notifyCallStateChanged();
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::hangup(int32_t serial, int32_t gsmIndex) {
++    LOG_CALL << gsmIndex;
++    std::string path;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        auto it = mIndexToPath.find(gsmIndex);
++        if (it != mIndexToPath.end()) {
++            path = it->second;
++        }
++    }
++
++    if (path.empty()) {
++        // Refresh call list in case index wasn't cached yet.
++        std::vector<CallInfo> calls;
++        if (mBridge->listCalls(calls)) {
++            std::lock_guard<std::mutex> lock(mMutex);
++            std::string soleActive;
++            size_t activeCount = 0;
++            for (const auto& c : calls) {
++                int32_t st = 0;
++                if (mapMmCallState(c.state, st)) {
++                    int32_t idx = getOrAssignIndexLocked(c.path);
++                    mKnownCalls[c.path] = c;
++                    if (idx == gsmIndex) {
++                        path = c.path;
++                    }
++                    soleActive = c.path;
++                    ++activeCount;
++                }
++            }
++            if (path.empty() && activeCount == 1) {
++                path = soleActive;
++            }
++        }
++    }
++
++    if (path.empty()) {
++        // Call already terminated; reply OK so Telecom exits DISCONNECTING cleanly.
++        respond()->hangupConnectionResponse(noError(serial));
++        notifyCallStateChanged();
++        return ok();
++    }
++
++    bool okHangup = mBridge->hangupCall(path);
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mLastFailCause = aidlVoice::LastCallFailCause::NORMAL;
++        mLastVendorCause = "terminated";
++        releaseIndexLocked(path);
++    }
++    respond()->hangupConnectionResponse(
++            okHangup ? noError(serial) : errorResponse(serial, RadioError::GENERIC_FAILURE));
++    notifyCallStateChanged();
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::hangupForegroundResumeBackground(int32_t serial) {
++    LOG_CALL;
++    std::string path = findCallPathByStates({"active", "dialing", "ringing_out"});
++    if (!path.empty()) {
++        (void)mBridge->hangupCall(path);
++        std::lock_guard<std::mutex> lock(mMutex);
++        mLastFailCause = aidlVoice::LastCallFailCause::NORMAL;
++        mLastVendorCause = "terminated";
++        releaseIndexLocked(path);
++    }
++    respond()->hangupForegroundResumeBackgroundResponse(noError(serial));
++    notifyCallStateChanged();
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::hangupWaitingOrBackground(int32_t serial) {
++    LOG_CALL;
++    std::string path = findCallPathByStates({"waiting", "ringing_in", "held"});
++    if (!path.empty()) {
++        (void)mBridge->hangupCall(path);
++        std::lock_guard<std::mutex> lock(mMutex);
++        mLastFailCause = aidlVoice::LastCallFailCause::NORMAL;
++        mLastVendorCause = "terminated";
++        releaseIndexLocked(path);
++    }
++    respond()->hangupWaitingOrBackgroundResponse(noError(serial));
++    notifyCallStateChanged();
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::rejectCall(int32_t serial) {
++    LOG_CALL;
++    std::string path = findCallPathByStates({"ringing_in", "waiting"});
++    if (path.empty()) {
++        respond()->rejectCallResponse(noError(serial));
++        return ok();
++    }
++    bool okReject = mBridge->hangupCall(path);
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mLastFailCause = aidlVoice::LastCallFailCause::CALL_REJECTED;
++        mLastVendorCause = "refused_or_busy";
++        releaseIndexLocked(path);
++    }
++    respond()->rejectCallResponse(
++            okReject ? noError(serial) : errorResponse(serial, RadioError::GENERIC_FAILURE));
++    notifyCallStateChanged();
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::getCurrentCalls(int32_t serial) {
++    LOG_CALL;
++    std::vector<CallInfo> liveCalls;
++    bool okList = mBridge->listCalls(liveCalls);
++
++    std::vector<aidlVoice::Call> aidlCalls;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (okList) {
++            std::set<std::string> activePaths;
++            for (const auto& c : liveCalls) {
++                int32_t aidlState = 0;
++                if (!mapMmCallState(c.state, aidlState)) {
++                    if (c.state == "terminated") {
++                        updateFailCauseLocked(c.stateReason);
++                    }
++                    continue;
++                }
++                activePaths.insert(c.path);
++                int32_t gsmIndex = getOrAssignIndexLocked(c.path);
++                mKnownCalls[c.path] = c;
++
++                aidlVoice::Call outCall{};
++                outCall.state = aidlState;
++                outCall.index = gsmIndex;
++                outCall.toa = (!c.number.empty() && c.number[0] == '+') ? 145 : 129;
++                outCall.isMpty = c.multiparty;
++                outCall.isMT = (c.direction == "incoming");
++                outCall.als = 0;
++                outCall.isVoice = true;
++                outCall.number = c.number;
++                outCall.numberPresentation =
++                        c.number.empty()
++                                ? static_cast<int32_t>(aidlVoice::Call::PRESENTATION_UNKNOWN)
++                                : static_cast<int32_t>(aidlVoice::Call::PRESENTATION_ALLOWED);
++                outCall.name = "";
++                outCall.namePresentation = aidlVoice::Call::PRESENTATION_UNKNOWN;
++                outCall.uusInfo = {};
++                outCall.audioQuality = aidlVoice::AudioQuality::UNSPECIFIED;
++                outCall.forwardedNumber = "";
++                aidlCalls.push_back(std::move(outCall));
++            }
++
++            // Release stale indices for calls no longer reported as active.
++            std::vector<std::string> stale;
++            for (const auto& [path, idx] : mPathToIndex) {
++                (void)idx;
++                if (activePaths.find(path) == activePaths.end()) {
++                    stale.push_back(path);
++                }
++            }
++            for (const auto& path : stale) {
++                releaseIndexLocked(path);
++            }
++        }
++    }
++
++    std::sort(aidlCalls.begin(), aidlCalls.end(),
++              [](const aidlVoice::Call& a, const aidlVoice::Call& b) { return a.index < b.index; });
++    respond()->getCurrentCallsResponse(noError(serial), aidlCalls);
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::sendDtmf(int32_t serial, const std::string& s) {
++    LOG_CALL << s;
++    std::string path = findCallPathByStates({"active", "dialing", "ringing_out"});
++    if (path.empty() || s.empty()) {
++        respond()->sendDtmfResponse(errorResponse(serial, RadioError::INVALID_STATE));
++        return ok();
++    }
++    bool okDtmf = mBridge->sendDtmf(path, s);
++    respond()->sendDtmfResponse(
++            okDtmf ? noError(serial) : errorResponse(serial, RadioError::GENERIC_FAILURE));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::startDtmf(int32_t serial, const std::string& s) {
++    LOG_CALL << s;
++    std::string path = findCallPathByStates({"active", "dialing", "ringing_out"});
++    if (!path.empty() && !s.empty()) {
++        (void)mBridge->sendDtmf(path, s);
++    }
++    respond()->startDtmfResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::stopDtmf(int32_t serial) {
++    LOG_CALL;
++    // ModemManager SendDtmf sends fixed-duration tones; stopDtmf completes cleanly.
++    respond()->stopDtmfResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::sendBurstDtmf(int32_t serial, const std::string& dtmf, int32_t on,
++                                             int32_t off) {
++    LOG_CALL << dtmf << " on=" << on << " off=" << off;
++    std::string path = findCallPathByStates({"active", "dialing", "ringing_out"});
++    if (path.empty() || dtmf.empty()) {
++        respond()->sendBurstDtmfResponse(errorResponse(serial, RadioError::INVALID_STATE));
++        return ok();
++    }
++    bool okDtmf = mBridge->sendDtmf(path, dtmf);
++    respond()->sendBurstDtmfResponse(
++            okDtmf ? noError(serial) : errorResponse(serial, RadioError::GENERIC_FAILURE));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::setMute(int32_t serial, bool enable) {
++    LOG_CALL << enable;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mMuted = enable;
++    }
++    (void)mBridge->setCallAudioMute(enable);
++    respond()->setMuteResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::getMute(int32_t serial) {
++    LOG_CALL;
++    bool muted = false;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        muted = mMuted;
++    }
++    respond()->getMuteResponse(noError(serial), muted);
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::getLastCallFailCause(int32_t serial) {
++    LOG_CALL;
++    aidlVoice::LastCallFailCauseInfo info{};
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        info.causeCode = mLastFailCause;
++        info.vendorCause = mLastVendorCause;
++    }
++    respond()->getLastCallFailCauseResponse(noError(serial), info);
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::getClip(int32_t serial) {
++    LOG_CALL;
++    respond()->getClipResponse(noError(serial), aidlVoice::ClipStatus::CLIP_PROVISIONED);
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::getClir(int32_t serial) {
++    LOG_CALL;
++    int32_t clir = 0;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        clir = mClirStatus;
++    }
++    // TS 27.007 7.7: m=4 means CLIR provisioned in temporary mode, presentation allowed.
++    respond()->getClirResponse(noError(serial), clir, 4);
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::setClir(int32_t serial, int32_t status) {
++    LOG_CALL << status;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mClirStatus = status;
++    }
++    respond()->setClirResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::getCallWaiting(int32_t serial, int32_t serviceClass) {
++    LOG_CALL << serviceClass;
++    respond()->getCallWaitingResponse(noError(serial), false, 0);
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::setCallWaiting(int32_t serial, bool enable, int32_t serviceClass) {
++    LOG_NOT_SUPPORTED << enable << ' ' << serviceClass;
++    respond()->setCallWaitingResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::getCallForwardStatus(int32_t serial,
++                                                    const aidlVoice::CallForwardInfo& callInfo) {
++    LOG_CALL << callInfo.reason << ' ' << callInfo.serviceClass;
++    respond()->getCallForwardStatusResponse(noError(serial), {});
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::setCallForward(int32_t serial,
++                                              const aidlVoice::CallForwardInfo& callInfo) {
++    LOG_NOT_SUPPORTED << callInfo.reason << ' ' << callInfo.status;
++    respond()->setCallForwardResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::getTtyMode(int32_t serial) {
++    LOG_CALL;
++    aidlVoice::TtyMode mode = aidlVoice::TtyMode::OFF;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mode = mTtyMode;
++    }
++    respond()->getTtyModeResponse(noError(serial), mode);
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::setTtyMode(int32_t serial, aidlVoice::TtyMode mode) {
++    LOG_CALL << mode;
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mTtyMode = mode;
++    }
++    respond()->setTtyModeResponse(noError(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::getPreferredVoicePrivacy(int32_t serial) {
++    LOG_CALL;
++    respond()->getPreferredVoicePrivacyResponse(noError(serial), false);
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::setPreferredVoicePrivacy(int32_t serial, bool enable) {
++    LOG_NOT_SUPPORTED << enable;
++    respond()->setPreferredVoicePrivacyResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::isVoNrEnabled(int32_t serial) {
++    LOG_CALL;
++    respond()->isVoNrEnabledResponse(noError(serial), false);
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::setVoNrEnabled(int32_t serial, bool enable) {
++    LOG_NOT_SUPPORTED << enable;
++    respond()->setVoNrEnabledResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::switchWaitingOrHoldingAndActive(int32_t serial) {
++    LOG_CALL;
++    std::string path = findCallPathByStates({"waiting", "ringing_in"});
++    if (!path.empty()) {
++        bool okAns = mBridge->answerCall(path);
++        respond()->switchWaitingOrHoldingAndActiveResponse(
++                okAns ? noError(serial) : errorResponse(serial, RadioError::GENERIC_FAILURE));
++        notifyCallStateChanged();
++        return ok();
++    }
++    respond()->switchWaitingOrHoldingAndActiveResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::cancelPendingUssd(int32_t serial) {
++    LOG_NOT_SUPPORTED;
++    respond()->cancelPendingUssdResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::conference(int32_t serial) {
++    LOG_NOT_SUPPORTED;
++    respond()->conferenceResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::exitEmergencyCallbackMode(int32_t serial) {
++    LOG_NOT_SUPPORTED;
++    respond()->exitEmergencyCallbackModeResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::explicitCallTransfer(int32_t serial) {
++    LOG_NOT_SUPPORTED;
++    respond()->explicitCallTransferResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::handleStkCallSetupRequestFromSim(int32_t serial, bool accept) {
++    LOG_NOT_SUPPORTED << accept;
++    respond()->handleStkCallSetupRequestFromSimResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::responseAcknowledgement() {
++    LOG_CALL_NOSERIAL;
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::sendCdmaFeatureCode(int32_t serial,
++                                                   const std::string& featureCode) {
++    LOG_NOT_SUPPORTED << featureCode;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    respond()->sendCdmaFeatureCodeResponse(notSupported(serial));
++#pragma clang diagnostic pop
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::sendUssd(int32_t serial, const std::string& ussd) {
++    LOG_NOT_SUPPORTED << ussd;
++    respond()->sendUssdResponse(notSupported(serial));
++    return ok();
++}
++
++ScopedAStatus BlancRadioVoice::separateConnection(int32_t serial, int32_t gsmIndex) {
++    LOG_NOT_SUPPORTED << gsmIndex;
++    respond()->separateConnectionResponse(notSupported(serial));
++    return ok();
++}
++
++}  // namespace android::hardware::radio::blanc
+diff --git a/radio/BlancRadioVoice.h b/radio/BlancRadioVoice.h
+new file mode 100644
+index 0000000..67af0a3
+--- /dev/null
++++ b/radio/BlancRadioVoice.h
+@@ -0,0 +1,128 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#pragma once
++
++#include "ModemBridge.h"
++
++#include <aidl/android/hardware/radio/voice/BnRadioVoice.h>
++#include <libminradio/GuaranteedCallback.h>
++#include <libminradio/RadioSlotBase.h>
++
++#include <atomic>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace android::hardware::radio::blanc {
++
++class BlancRadioVoice : public minimal::RadioSlotBase,
++                        public ::aidl::android::hardware::radio::voice::BnRadioVoice {
++  public:
++    BlancRadioVoice(std::shared_ptr<minimal::SlotContext> context,
++                    std::shared_ptr<ModemBridge> bridge);
++
++    void onCallStateEvent(const CallInfo& call);
++
++  protected:
++    void onUpdatedResponseFunctions() override;
++
++    ::ndk::ScopedAStatus acceptCall(int32_t serial) override;
++    ::ndk::ScopedAStatus cancelPendingUssd(int32_t serial) override;
++    ::ndk::ScopedAStatus conference(int32_t serial) override;
++    ::ndk::ScopedAStatus dial(
++            int32_t serial, const ::aidl::android::hardware::radio::voice::Dial& dialInfo) override;
++    ::ndk::ScopedAStatus emergencyDial(
++            int32_t serial, const ::aidl::android::hardware::radio::voice::Dial& dialInfo,
++            int32_t categories, const std::vector<std::string>& urns,
++            ::aidl::android::hardware::radio::voice::EmergencyCallRouting routing,
++            bool hasKnownUserIntentEmergency, bool isTesting) override;
++    ::ndk::ScopedAStatus exitEmergencyCallbackMode(int32_t serial) override;
++    ::ndk::ScopedAStatus explicitCallTransfer(int32_t serial) override;
++    ::ndk::ScopedAStatus getCallForwardStatus(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::voice::CallForwardInfo& callInfo) override;
++    ::ndk::ScopedAStatus getCallWaiting(int32_t serial, int32_t serviceClass) override;
++    ::ndk::ScopedAStatus getClip(int32_t serial) override;
++    ::ndk::ScopedAStatus getClir(int32_t serial) override;
++    ::ndk::ScopedAStatus getCurrentCalls(int32_t serial) override;
++    ::ndk::ScopedAStatus getLastCallFailCause(int32_t serial) override;
++    ::ndk::ScopedAStatus getMute(int32_t serial) override;
++    ::ndk::ScopedAStatus getPreferredVoicePrivacy(int32_t serial) override;
++    ::ndk::ScopedAStatus getTtyMode(int32_t serial) override;
++    ::ndk::ScopedAStatus handleStkCallSetupRequestFromSim(int32_t serial, bool accept) override;
++    ::ndk::ScopedAStatus hangup(int32_t serial, int32_t gsmIndex) override;
++    ::ndk::ScopedAStatus hangupForegroundResumeBackground(int32_t serial) override;
++    ::ndk::ScopedAStatus hangupWaitingOrBackground(int32_t serial) override;
++    ::ndk::ScopedAStatus isVoNrEnabled(int32_t serial) override;
++    ::ndk::ScopedAStatus rejectCall(int32_t serial) override;
++    ::ndk::ScopedAStatus responseAcknowledgement() override;
++    ::ndk::ScopedAStatus sendBurstDtmf(int32_t serial, const std::string& dtmf, int32_t on,
++                                       int32_t off) override;
++    ::ndk::ScopedAStatus sendCdmaFeatureCode(int32_t serial,
++                                             const std::string& featureCode) override;
++    ::ndk::ScopedAStatus sendDtmf(int32_t serial, const std::string& s) override;
++    ::ndk::ScopedAStatus sendUssd(int32_t serial, const std::string& ussd) override;
++    ::ndk::ScopedAStatus separateConnection(int32_t serial, int32_t gsmIndex) override;
++    ::ndk::ScopedAStatus setCallForward(
++            int32_t serial,
++            const ::aidl::android::hardware::radio::voice::CallForwardInfo& callInfo) override;
++    ::ndk::ScopedAStatus setCallWaiting(int32_t serial, bool enable,
++                                        int32_t serviceClass) override;
++    ::ndk::ScopedAStatus setClir(int32_t serial, int32_t status) override;
++    ::ndk::ScopedAStatus setMute(int32_t serial, bool enable) override;
++    ::ndk::ScopedAStatus setPreferredVoicePrivacy(int32_t serial, bool enable) override;
++    ::ndk::ScopedAStatus setResponseFunctions(
++            const std::shared_ptr<::aidl::android::hardware::radio::voice::IRadioVoiceResponse>&
++                    radioVoiceResponse,
++            const std::shared_ptr<::aidl::android::hardware::radio::voice::IRadioVoiceIndication>&
++                    radioVoiceIndication) override;
++    ::ndk::ScopedAStatus setTtyMode(
++            int32_t serial, ::aidl::android::hardware::radio::voice::TtyMode mode) override;
++    ::ndk::ScopedAStatus setVoNrEnabled(int32_t serial, bool enable) override;
++    ::ndk::ScopedAStatus startDtmf(int32_t serial, const std::string& s) override;
++    ::ndk::ScopedAStatus stopDtmf(int32_t serial) override;
++    ::ndk::ScopedAStatus switchWaitingOrHoldingAndActive(int32_t serial) override;
++
++  private:
++    int32_t getOrAssignIndexLocked(const std::string& path);
++    void releaseIndexLocked(const std::string& path);
++    void updateFailCauseLocked(const std::string& stateReason);
++    std::string findCallPathByStates(const std::vector<std::string>& preferredStates);
++    void notifyCallStateChanged();
++
++    minimal::GuaranteedCallback<
++            ::aidl::android::hardware::radio::voice::IRadioVoiceIndication,
++            ::aidl::android::hardware::radio::voice::IRadioVoiceIndicationDefault, true>
++            indicate;
++    minimal::GuaranteedCallback<
++            ::aidl::android::hardware::radio::voice::IRadioVoiceResponse,
++            ::aidl::android::hardware::radio::voice::IRadioVoiceResponseDefault>
++            respond;
++
++    std::shared_ptr<ModemBridge> mBridge;
++    std::atomic<bool> mCallbacksSet{false};
++
++    std::mutex mMutex;
++    std::map<std::string, int32_t> mPathToIndex;
++    std::map<int32_t, std::string> mIndexToPath;
++    std::map<std::string, CallInfo> mKnownCalls;
++    bool mMuted = false;
++    int32_t mClirStatus = 0;
++    ::aidl::android::hardware::radio::voice::TtyMode mTtyMode =
++            ::aidl::android::hardware::radio::voice::TtyMode::OFF;
++    ::aidl::android::hardware::radio::voice::LastCallFailCause mLastFailCause =
++            ::aidl::android::hardware::radio::voice::LastCallFailCause::NORMAL;
++    std::string mLastVendorCause;
++};
++
++}  // namespace android::hardware::radio::blanc
+diff --git a/radio/ModemBridge.cpp b/radio/ModemBridge.cpp
+index 8b3aff6..fae0c90 100644
+--- a/radio/ModemBridge.cpp
++++ b/radio/ModemBridge.cpp
+@@ -17,6 +17,7 @@
+ #include <cctype>
+ #include <cerrno>
+ #include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <sys/socket.h>
+@@ -29,77 +30,124 @@ namespace android::hardware::radio::blanc {
+ namespace {
+ 
+ constexpr const char* kHalSocketPath = "/run/robot-bridge/hal.sock";
++constexpr size_t kMaxLineBytes = 262144;
+ 
+-bool findJsonValuePos(const std::string& json, const char* key, size_t& valPos) {
+-    std::string needle = std::string("\"") + key + "\"";
+-    size_t pos = 0;
+-    while (true) {
+-        pos = json.find(needle, pos);
+-        if (pos == std::string::npos) return false;
+-        size_t afterKey = pos + needle.size();
+-        while (afterKey < json.size() && std::isspace(static_cast<unsigned char>(json[afterKey]))) {
+-            ++afterKey;
+-        }
+-        if (afterKey < json.size() && json[afterKey] == ':') {
+-            size_t v = afterKey + 1;
+-            while (v < json.size() && std::isspace(static_cast<unsigned char>(json[v]))) {
+-                ++v;
+-            }
+-            if (v < json.size()) {
+-                valPos = v;
+-                return true;
+-            }
+-        }
+-        pos = afterKey;
+-    }
++int hexNibble(char c) {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
++    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
++    return -1;
+ }
+ 
+-bool jsonGetBool(const std::string& json, const char* key, bool& out) {
+-    size_t p = 0;
+-    if (!findJsonValuePos(json, key, p)) return false;
+-    if (json.compare(p, 4, "true") == 0) {
+-        out = true;
+-        return true;
++void appendUtf8Codepoint(std::string& out, uint32_t cp) {
++    if (cp <= 0x7F) {
++        out.push_back(static_cast<char>(cp));
++    } else if (cp <= 0x7FF) {
++        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
++        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++    } else if (cp <= 0xFFFF) {
++        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
++        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
++        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++    } else if (cp <= 0x10FFFF) {
++        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
++        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
++        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
++        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+     }
+-    if (json.compare(p, 5, "false") == 0) {
+-        out = false;
+-        return true;
++}
++
++std::string jsonEscape(const std::string& in) {
++    std::string out;
++    out.reserve(in.size() + 8);
++    out.push_back('"');
++    for (unsigned char c : in) {
++        switch (c) {
++            case '"': out.append("\\\""); break;
++            case '\\': out.append("\\\\"); break;
++            case '\b': out.append("\\b"); break;
++            case '\f': out.append("\\f"); break;
++            case '\n': out.append("\\n"); break;
++            case '\r': out.append("\\r"); break;
++            case '\t': out.append("\\t"); break;
++            default:
++                if (c < 0x20) {
++                    char buf[8];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
++                    out.append(buf);
++                } else {
++                    out.push_back(static_cast<char>(c));
++                }
++                break;
++        }
+     }
+-    return false;
++    out.push_back('"');
++    return out;
+ }
+ 
+-bool jsonGetInt(const std::string& json, const char* key, int32_t& out) {
+-    size_t p = 0;
+-    if (!findJsonValuePos(json, key, p)) return false;
+-    char* end = nullptr;
+-    long v = std::strtol(json.c_str() + p, &end, 10);
+-    if (end == json.c_str() + p) return false;
+-    out = static_cast<int32_t>(v);
+-    return true;
++size_t skipWs(const std::string& s, size_t p, size_t end) {
++    while (p < end && std::isspace(static_cast<unsigned char>(s[p]))) {
++        ++p;
++    }
++    return p;
+ }
+ 
+-bool jsonGetString(const std::string& json, const char* key, std::string& out) {
+-    size_t p = 0;
+-    if (!findJsonValuePos(json, key, p)) return false;
+-    if (json[p] != '"') return false;
++bool parseJsonStringAt(const std::string& s, size_t& p, size_t end, std::string& out) {
++    if (p >= end || s[p] != '"') return false;
+     ++p;
+     std::string res;
+-    while (p < json.size()) {
+-        char c = json[p++];
++    while (p < end) {
++        char c = s[p++];
+         if (c == '"') {
+             out = std::move(res);
+             return true;
+         }
+-        if (c == '\\' && p < json.size()) {
+-            char esc = json[p++];
++        if (c == '\\' && p < end) {
++            char esc = s[p++];
+             switch (esc) {
+                 case '"': res.push_back('"'); break;
+                 case '\\': res.push_back('\\'); break;
+                 case '/': res.push_back('/'); break;
++                case 'b': res.push_back('\b'); break;
++                case 'f': res.push_back('\f'); break;
+                 case 'n': res.push_back('\n'); break;
+                 case 'r': res.push_back('\r'); break;
+                 case 't': res.push_back('\t'); break;
+-                default: res.push_back(esc); break;
++                case 'u':
++                    if (p + 4 <= end) {
++                        int h0 = hexNibble(s[p]);
++                        int h1 = hexNibble(s[p + 1]);
++                        int h2 = hexNibble(s[p + 2]);
++                        int h3 = hexNibble(s[p + 3]);
++                        if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
++                            uint32_t u1 = static_cast<uint32_t>((h0 << 12) | (h1 << 8) |
++                                                                (h2 << 4) | h3);
++                            p += 4;
++                            // Decode UTF-16 surrogate pair if present.
++                            if (u1 >= 0xD800 && u1 <= 0xDBFF && p + 6 <= end &&
++                                s[p] == '\\' && s[p + 1] == 'u') {
++                                int l0 = hexNibble(s[p + 2]);
++                                int l1 = hexNibble(s[p + 3]);
++                                int l2 = hexNibble(s[p + 4]);
++                                int l3 = hexNibble(s[p + 5]);
++                                if (l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0) {
++                                    uint32_t u2 = static_cast<uint32_t>((l0 << 12) | (l1 << 8) |
++                                                                        (l2 << 4) | l3);
++                                    if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
++                                        p += 6;
++                                        u1 = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
++                                    }
++                                }
++                            }
++                            appendUtf8Codepoint(res, u1);
++                            break;
++                        }
++                    }
++                    res.push_back('u');
++                    break;
++                default:
++                    res.push_back(esc);
++                    break;
+             }
+         } else {
+             res.push_back(c);
+@@ -108,6 +156,145 @@ bool jsonGetString(const std::string& json, const char* key, std::string& out) {
+     return false;
+ }
+ 
++bool skipJsonValue(const std::string& s, size_t& p, size_t end) {
++    p = skipWs(s, p, end);
++    if (p >= end) return false;
++
++    if (s[p] == '"') {
++        std::string dummy;
++        return parseJsonStringAt(s, p, end, dummy);
++    }
++    if (s[p] == '{' || s[p] == '[') {
++        char openCh = s[p];
++        char closeCh = (openCh == '{') ? '}' : ']';
++        int depth = 1;
++        ++p;
++        while (p < end && depth > 0) {
++            if (s[p] == '"') {
++                std::string dummy;
++                if (!parseJsonStringAt(s, p, end, dummy)) return false;
++                continue;
++            }
++            if (s[p] == openCh) {
++                ++depth;
++            } else if (s[p] == closeCh) {
++                --depth;
++            }
++            ++p;
++        }
++        return depth == 0;
++    }
++
++    // Primitive (number, true, false, null)
++    while (p < end) {
++        char c = s[p];
++        if (c == ',' || c == '}' || c == ']' || std::isspace(static_cast<unsigned char>(c))) {
++            break;
++        }
++        ++p;
++    }
++    return true;
++}
++
++// Finds a top-level field value range [valStart, valEnd) inside the JSON object spanning [objStart, objEnd).
++bool findTopLevelField(const std::string& json, size_t objStart, size_t objEnd, const char* key,
++                       size_t& valStart, size_t& valEnd) {
++    size_t p = skipWs(json, objStart, objEnd);
++    if (p >= objEnd || json[p] != '{') return false;
++    ++p;
++
++    while (p < objEnd) {
++        p = skipWs(json, p, objEnd);
++        if (p >= objEnd || json[p] == '}') return false;
++        if (json[p] == ',') {
++            ++p;
++            continue;
++        }
++        std::string fieldKey;
++        if (!parseJsonStringAt(json, p, objEnd, fieldKey)) return false;
++        p = skipWs(json, p, objEnd);
++        if (p >= objEnd || json[p] != ':') return false;
++        ++p;
++        p = skipWs(json, p, objEnd);
++        size_t vs = p;
++        if (!skipJsonValue(json, p, objEnd)) return false;
++        size_t ve = p;
++
++        if (fieldKey == key) {
++            valStart = vs;
++            valEnd = ve;
++            return true;
++        }
++    }
++    return false;
++}
++
++bool jsonGetBool(const std::string& json, const char* key, bool& out) {
++    size_t vs = 0, ve = 0;
++    if (!findTopLevelField(json, 0, json.size(), key, vs, ve)) return false;
++    if (ve - vs == 4 && json.compare(vs, 4, "true") == 0) {
++        out = true;
++        return true;
++    }
++    if (ve - vs == 5 && json.compare(vs, 5, "false") == 0) {
++        out = false;
++        return true;
++    }
++    return false;
++}
++
++bool jsonGetInt(const std::string& json, const char* key, int32_t& out) {
++    size_t vs = 0, ve = 0;
++    if (!findTopLevelField(json, 0, json.size(), key, vs, ve)) return false;
++    std::string slice = json.substr(vs, ve - vs);
++    char* end = nullptr;
++    long v = std::strtol(slice.c_str(), &end, 10);
++    if (end == slice.c_str()) return false;
++    out = static_cast<int32_t>(v);
++    return true;
++}
++
++bool jsonGetString(const std::string& json, const char* key, std::string& out) {
++    size_t vs = 0, ve = 0;
++    if (!findTopLevelField(json, 0, json.size(), key, vs, ve)) return false;
++    size_t p = vs;
++    return parseJsonStringAt(json, p, ve, out);
++}
++
++bool jsonGetObject(const std::string& json, const char* key, std::string& outObj) {
++    size_t vs = 0, ve = 0;
++    if (!findTopLevelField(json, 0, json.size(), key, vs, ve)) return false;
++    if (vs >= ve || json[vs] != '{') return false;
++    outObj = json.substr(vs, ve - vs);
++    return true;
++}
++
++bool jsonGetObjectArray(const std::string& json, const char* key,
++                        std::vector<std::string>& outObjs) {
++    outObjs.clear();
++    size_t vs = 0, ve = 0;
++    if (!findTopLevelField(json, 0, json.size(), key, vs, ve)) return false;
++    if (vs >= ve || json[vs] != '[') return false;
++
++    size_t p = vs + 1;
++    size_t end = ve - 1;
++    while (p < end) {
++        p = skipWs(json, p, end);
++        if (p >= end || json[p] == ']') break;
++        if (json[p] == ',') {
++            ++p;
++            continue;
++        }
++        size_t es = p;
++        if (!skipJsonValue(json, p, end)) break;
++        size_t ee = p;
++        if (es < ee && json[es] == '{') {
++            outObjs.push_back(json.substr(es, ee - es));
++        }
++    }
++    return true;
++}
++
+ }  // namespace
+ 
+ ModemBridge::ModemBridge() = default;
+@@ -116,6 +303,16 @@ ModemBridge::~ModemBridge() {
+     stop();
+ }
+ 
++void ModemBridge::setCallCallback(CallEventCallback cb) {
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    mCallCallback = std::move(cb);
++}
++
++void ModemBridge::setSmsCallback(SmsEventCallback cb) {
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    mSmsCallback = std::move(cb);
++}
++
+ void ModemBridge::start(ChangeCallback cb) {
+     {
+         std::lock_guard<std::mutex> lock(mStateMutex);
+@@ -173,7 +370,7 @@ bool ModemBridge::sendLine(int fd, const std::string& line) {
+ bool ModemBridge::readLine(int fd, std::string& out) {
+     out.clear();
+     char ch = 0;
+-    while (out.size() < 65536) {
++    while (out.size() < kMaxLineBytes) {
+         ssize_t n = ::recv(fd, &ch, 1, 0);
+         if (n < 0) {
+             if (errno == EINTR) continue;
+@@ -186,6 +383,18 @@ bool ModemBridge::readLine(int fd, std::string& out) {
+     return true;
+ }
+ 
++bool ModemBridge::rpcExchange(const std::string& reqJson, int timeoutMs, std::string& respJson) {
++    int fd = connectHalSocket(timeoutMs);
++    if (fd < 0) return false;
++    bool ok = sendLine(fd, reqJson);
++    if (ok) ok = readLine(fd, respJson);
++    ::close(fd);
++    if (!ok) return false;
++
++    bool rpcOk = false;
++    return jsonGetBool(respJson, "ok", rpcOk) && rpcOk;
++}
++
+ bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
+     ModemSnapshot s = out;
+     bool any = false;
+@@ -232,18 +441,37 @@ bool ModemBridge::parseModemJson(const std::string& json, ModemSnapshot& out) {
+     return any;
+ }
+ 
+-bool ModemBridge::refreshNow() {
+-    int fd = connectHalSocket(1500);
+-    if (fd < 0) return false;
+-    bool ok = sendLine(fd, "{\"id\":1,\"cmd\":\"modem_state\"}\n");
+-    std::string line;
+-    if (ok) ok = readLine(fd, line);
+-    ::close(fd);
+-    if (!ok) return false;
++bool ModemBridge::parseCallJson(const std::string& json, CallInfo& out) {
++    CallInfo c;
++    bool hasPath = jsonGetString(json, "path", c.path);
++    jsonGetString(json, "number", c.number);
++    jsonGetString(json, "direction", c.direction);
++    jsonGetString(json, "state", c.state);
++    jsonGetString(json, "stateReason", c.stateReason);
++    jsonGetBool(json, "multiparty", c.multiparty);
++    if (!hasPath || c.path.empty()) return false;
++    out = std::move(c);
++    return true;
++}
+ 
+-    bool rpcOk = false;
+-    if (!jsonGetBool(line, "ok", rpcOk) || !rpcOk) return false;
++bool ModemBridge::parseSmsJson(const std::string& json, SmsInfo& out) {
++    SmsInfo s;
++    bool hasPath = jsonGetString(json, "path", s.path);
++    bool hasNumber = jsonGetString(json, "number", s.number);
++    bool hasText = jsonGetString(json, "text", s.text);
++    jsonGetString(json, "timestamp", s.timestamp);
++    jsonGetString(json, "state", s.state);
++    jsonGetString(json, "pduType", s.pduType);
++    if (!hasPath && !hasNumber && !hasText) return false;
++    out = std::move(s);
++    return true;
++}
+ 
++bool ModemBridge::refreshNow() {
++    std::string line;
++    if (!rpcExchange("{\"id\":1,\"cmd\":\"modem_state\"}\n", 1500, line)) {
++        return false;
++    }
+     std::lock_guard<std::mutex> lock(mStateMutex);
+     return parseModemJson(line, mSnapshot);
+ }
+@@ -263,31 +491,110 @@ ModemSnapshot ModemBridge::getSnapshot() {
+ }
+ 
+ bool ModemBridge::setDataEnabled(bool enabled) {
+-    int fd = connectHalSocket(2000);
+-    if (fd < 0) return false;
+     std::string req = std::string("{\"id\":1,\"cmd\":\"modem_set_data_enabled\",\"enabled\":") +
+                       (enabled ? "true" : "false") + "}\n";
+-    bool ok = sendLine(fd, req);
+     std::string line;
+-    if (ok) ok = readLine(fd, line);
+-    ::close(fd);
+-    if (ok) {
+-        std::lock_guard<std::mutex> lock(mStateMutex);
+-        mSnapshot.dataEnabled = enabled;
+-    }
+-    return ok;
++    if (!rpcExchange(req, 2000, line)) return false;
++    std::lock_guard<std::mutex> lock(mStateMutex);
++    mSnapshot.dataEnabled = enabled;
++    return true;
+ }
+ 
+ bool ModemBridge::setAirplaneMode(bool enabled) {
+-    int fd = connectHalSocket(2000);
+-    if (fd < 0) return false;
+     std::string req = std::string("{\"id\":1,\"cmd\":\"airplane_set\",\"enabled\":") +
+                       (enabled ? "true" : "false") + "}\n";
+-    bool ok = sendLine(fd, req);
+     std::string line;
+-    if (ok) ok = readLine(fd, line);
+-    ::close(fd);
+-    return ok;
++    return rpcExchange(req, 2000, line);
++}
++
++bool ModemBridge::listCalls(std::vector<CallInfo>& out) {
++    out.clear();
++    std::string line;
++    if (!rpcExchange("{\"id\":1,\"cmd\":\"call_list\"}\n", 2000, line)) {
++        return false;
++    }
++    std::vector<std::string> objs;
++    if (!jsonGetObjectArray(line, "calls", objs)) {
++        return true;
++    }
++    for (const auto& obj : objs) {
++        CallInfo c;
++        if (parseCallJson(obj, c)) {
++            out.push_back(std::move(c));
++        }
++    }
++    return true;
++}
++
++bool ModemBridge::dialCall(const std::string& number, std::string& outPath) {
++    outPath.clear();
++    std::string req =
++            std::string("{\"id\":1,\"cmd\":\"call_dial\",\"number\":") + jsonEscape(number) + "}\n";
++    std::string line;
++    if (!rpcExchange(req, 5000, line)) return false;
++    jsonGetString(line, "path", outPath);
++    return true;
++}
++
++bool ModemBridge::answerCall(const std::string& path) {
++    std::string req =
++            std::string("{\"id\":1,\"cmd\":\"call_answer\",\"path\":") + jsonEscape(path) + "}\n";
++    std::string line;
++    return rpcExchange(req, 3000, line);
++}
++
++bool ModemBridge::hangupCall(const std::string& path) {
++    std::string req =
++            std::string("{\"id\":1,\"cmd\":\"call_hangup\",\"path\":") + jsonEscape(path) + "}\n";
++    std::string line;
++    return rpcExchange(req, 3000, line);
++}
++
++bool ModemBridge::sendDtmf(const std::string& path, const std::string& tones) {
++    std::string req = std::string("{\"id\":1,\"cmd\":\"call_dtmf\",\"path\":") +
++                      jsonEscape(path) + ",\"tones\":" + jsonEscape(tones) + "}\n";
++    std::string line;
++    return rpcExchange(req, 2000, line);
++}
++
++bool ModemBridge::setCallAudioMute(bool muted) {
++    std::string req = std::string("{\"id\":1,\"cmd\":\"call_audio_mute\",\"muted\":") +
++                      (muted ? "true" : "false") + "}\n";
++    std::string line;
++    return rpcExchange(req, 1000, line);
++}
++
++bool ModemBridge::listSms(std::vector<SmsInfo>& out) {
++    out.clear();
++    std::string line;
++    if (!rpcExchange("{\"id\":1,\"cmd\":\"sms_list\"}\n", 3000, line)) {
++        return false;
++    }
++    std::vector<std::string> objs;
++    if (!jsonGetObjectArray(line, "messages", objs)) {
++        return true;
++    }
++    for (const auto& obj : objs) {
++        SmsInfo s;
++        if (parseSmsJson(obj, s)) {
++            out.push_back(std::move(s));
++        }
++    }
++    return true;
++}
++
++bool ModemBridge::sendSms(const std::string& number, const std::string& text) {
++    std::string req = std::string("{\"id\":1,\"cmd\":\"sms_send\",\"number\":") +
++                      jsonEscape(number) + ",\"text\":" + jsonEscape(text) + "}\n";
++    std::string line;
++    return rpcExchange(req, 10000, line);
++}
++
++bool ModemBridge::deleteSms(const std::string& path) {
++    std::string req =
++            std::string("{\"id\":1,\"cmd\":\"sms_delete\",\"path\":") + jsonEscape(path) + "}\n";
++    std::string line;
++    return rpcExchange(req, 3000, line);
+ }
+ 
+ void ModemBridge::subscriberLoop() {
+@@ -304,15 +611,16 @@ void ModemBridge::subscriberLoop() {
+         tv.tv_usec = 0;
+         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+ 
+-        if (!sendLine(fd, "{\"id\":1,\"cmd\":\"subscribe\",\"topics\":[\"network\"]}\n")) {
++        if (!sendLine(fd,
++                      "{\"id\":1,\"cmd\":\"subscribe\",\"topics\":[\"network\",\"calls\",\"sms\"]}\n")) {
+             ::close(fd);
+             std::this_thread::sleep_for(std::chrono::seconds(2));
+             continue;
+         }
+ 
+-        ALOGI("Subscribed to hal.sock network events");
++        ALOGI("Subscribed to hal.sock network/calls/sms events");
+         std::string buf;
+-        char chunk[2048];
++        char chunk[4096];
+         while (mRunning.load()) {
+             ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+             if (n < 0) {
+@@ -323,6 +631,10 @@ void ModemBridge::subscriberLoop() {
+             }
+             if (n == 0) break;
+             buf.append(chunk, static_cast<size_t>(n));
++            if (buf.size() > kMaxLineBytes * 2) {
++                buf.clear();
++                continue;
++            }
+             size_t nl = 0;
+             while ((nl = buf.find('\n')) != std::string::npos) {
+                 std::string line = buf.substr(0, nl);
+@@ -330,7 +642,9 @@ void ModemBridge::subscriberLoop() {
+                 if (line.empty()) continue;
+ 
+                 std::string ev;
+-                if (jsonGetString(line, "event", ev) && ev == "modem_changed") {
++                if (!jsonGetString(line, "event", ev)) continue;
++
++                if (ev == "modem_changed") {
+                     ModemSnapshot updated;
+                     ChangeCallback cb;
+                     {
+@@ -343,6 +657,32 @@ void ModemBridge::subscriberLoop() {
+                     if (cb && updated.valid) {
+                         cb(updated);
+                     }
++                } else if (ev == "call_state") {
++                    std::string callObj;
++                    CallInfo call;
++                    if (jsonGetObject(line, "call", callObj) && parseCallJson(callObj, call)) {
++                        CallEventCallback cb;
++                        {
++                            std::lock_guard<std::mutex> lock(mStateMutex);
++                            cb = mCallCallback;
++                        }
++                        if (cb) {
++                            cb(call);
++                        }
++                    }
++                } else if (ev == "sms_received") {
++                    std::string smsObj;
++                    SmsInfo sms;
++                    if (jsonGetObject(line, "sms", smsObj) && parseSmsJson(smsObj, sms)) {
++                        SmsEventCallback cb;
++                        {
++                            std::lock_guard<std::mutex> lock(mStateMutex);
++                            cb = mSmsCallback;
++                        }
++                        if (cb) {
++                            cb(sms);
++                        }
++                    }
+                 }
+             }
+         }
+diff --git a/radio/ModemBridge.h b/radio/ModemBridge.h
+index 783dee1..e0e57f2 100644
+--- a/radio/ModemBridge.h
++++ b/radio/ModemBridge.h
+@@ -16,6 +16,7 @@
+ #include <mutex>
+ #include <string>
+ #include <thread>
++#include <vector>
+ 
+ namespace android::hardware::radio::blanc {
+ 
+@@ -51,13 +52,36 @@ struct ModemSnapshot {
+     std::string imei;
+ };
+ 
++struct CallInfo {
++    std::string path;         // e.g. "/org/freedesktop/ModemManager1/Call/0"
++    std::string number;       // e.g. "+8610086"
++    std::string direction;    // "incoming", "outgoing", "unknown"
++    std::string state;        // "dialing", "ringing_out", "ringing_in", "active", "held", "waiting", "terminated"
++    std::string stateReason;  // "outgoing_started", "incoming_new", "accepted", "terminated", "refused_or_busy", ...
++    bool multiparty = false;
++};
++
++struct SmsInfo {
++    std::string path;       // e.g. "/org/freedesktop/ModemManager1/SMS/0"
++    std::string number;     // sender or recipient number
++    std::string text;       // UTF-8 message body
++    std::string timestamp;  // ISO-8601 timestamp from ModemManager
++    std::string state;      // "stored", "receiving", "received", "sending", "sent"
++    std::string pduType;    // "deliver", "submit", "status_report"
++};
++
+ class ModemBridge {
+   public:
+     using ChangeCallback = std::function<void(const ModemSnapshot&)>;
++    using CallEventCallback = std::function<void(const CallInfo&)>;
++    using SmsEventCallback = std::function<void(const SmsInfo&)>;
+ 
+     ModemBridge();
+     ~ModemBridge();
+ 
++    void setCallCallback(CallEventCallback cb);
++    void setSmsCallback(SmsEventCallback cb);
++
+     void start(ChangeCallback cb);
+     void stop();
+ 
+@@ -66,17 +90,35 @@ class ModemBridge {
+     bool setDataEnabled(bool enabled);
+     bool setAirplaneMode(bool enabled);
+ 
++    // Voice call RPCs via hal.sock (ModemManager + callaudiod)
++    bool listCalls(std::vector<CallInfo>& out);
++    bool dialCall(const std::string& number, std::string& outPath);
++    bool answerCall(const std::string& path);
++    bool hangupCall(const std::string& path);
++    bool sendDtmf(const std::string& path, const std::string& tones);
++    bool setCallAudioMute(bool muted);
++
++    // SMS RPCs via hal.sock (ModemManager)
++    bool listSms(std::vector<SmsInfo>& out);
++    bool sendSms(const std::string& number, const std::string& text);
++    bool deleteSms(const std::string& path);
++
+   private:
+     static int connectHalSocket(int timeoutMs);
+     static bool sendLine(int fd, const std::string& line);
+     static bool readLine(int fd, std::string& out);
++    static bool rpcExchange(const std::string& reqJson, int timeoutMs, std::string& respJson);
+     static bool parseModemJson(const std::string& json, ModemSnapshot& out);
++    static bool parseCallJson(const std::string& json, CallInfo& out);
++    static bool parseSmsJson(const std::string& json, SmsInfo& out);
+ 
+     void subscriberLoop();
+ 
+     std::mutex mStateMutex;
+     ModemSnapshot mSnapshot;
+     ChangeCallback mCallback;
++    CallEventCallback mCallCallback;
++    SmsEventCallback mSmsCallback;
+ 
+     std::atomic<bool> mRunning{false};
+     std::thread mSubThread;
+diff --git a/radio/SmsPdu.cpp b/radio/SmsPdu.cpp
+new file mode 100644
+index 0000000..c4578d4
+--- /dev/null
++++ b/radio/SmsPdu.cpp
+@@ -0,0 +1,741 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#include "SmsPdu.h"
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++
++namespace android::hardware::radio::blanc {
++
++namespace {
++
++// 3GPP TS 23.038 Section 6.2.1 GSM 7-bit Default Alphabet -> Unicode codepoint.
++constexpr std::array<uint16_t, 128> kGsm7BasicTable = {
++        0x0040, 0x00A3, 0x0024, 0x00A5, 0x00E8, 0x00E9, 0x00F9, 0x00EC,  // 0x00..0x07
++        0x00F2, 0x00C7, 0x000A, 0x00D8, 0x00F8, 0x000D, 0x00C5, 0x00E5,  // 0x08..0x0F
++        0x0394, 0x005F, 0x03A6, 0x0393, 0x039B, 0x03A9, 0x03A0, 0x03A8,  // 0x10..0x17
++        0x03A3, 0x0398, 0x039E, 0x001B, 0x00C6, 0x00E6, 0x00DF, 0x00C9,  // 0x18..0x1F
++        0x0020, 0x0021, 0x0022, 0x0023, 0x00A4, 0x0025, 0x0026, 0x0027,  // 0x20..0x27
++        0x0028, 0x0029, 0x002A, 0x002B, 0x002C, 0x002D, 0x002E, 0x002F,  // 0x28..0x2F
++        0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,  // 0x30..0x37
++        0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F,  // 0x38..0x3F
++        0x00A1, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045, 0x0046, 0x0047,  // 0x40..0x47
++        0x0048, 0x0049, 0x004A, 0x004B, 0x004C, 0x004D, 0x004E, 0x004F,  // 0x48..0x4F
++        0x0050, 0x0051, 0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057,  // 0x50..0x57
++        0x0058, 0x0059, 0x005A, 0x00C4, 0x00D6, 0x00D1, 0x00DC, 0x00A7,  // 0x58..0x5F
++        0x00BF, 0x0061, 0x0062, 0x0063, 0x0064, 0x0065, 0x0066, 0x0067,  // 0x60..0x67
++        0x0068, 0x0069, 0x006A, 0x006B, 0x006C, 0x006D, 0x006E, 0x006F,  // 0x68..0x6F
++        0x0070, 0x0071, 0x0072, 0x0073, 0x0074, 0x0075, 0x0076, 0x0077,  // 0x70..0x77
++        0x0078, 0x0079, 0x007A, 0x00E4, 0x00F6, 0x00F1, 0x00FC, 0x00E0,  // 0x78..0x7F
++};
++
++uint32_t gsm7ExtensionToUnicode(uint8_t code) {
++    switch (code) {
++        case 0x0A: return 0x000C;  // Form Feed
++        case 0x14: return 0x005E;  // ^
++        case 0x28: return 0x007B;  // {
++        case 0x29: return 0x007D;  // }
++        case 0x2F: return 0x005C;  // backslash
++        case 0x3C: return 0x005B;  // [
++        case 0x3D: return 0x007E;  // ~
++        case 0x3E: return 0x005D;  // ]
++        case 0x40: return 0x007C;  // |
++        case 0x65: return 0x20AC;  // Euro sign
++        default: return 0x0020;    // Space per TS 23.038
++    }
++}
++
++bool unicodeToGsm7(uint32_t cp, uint8_t& outCode, bool& outEscaped) {
++    outEscaped = false;
++    // Check extension table first for characters not in basic table.
++    switch (cp) {
++        case 0x000C: outCode = 0x0A; outEscaped = true; return true;
++        case 0x005E: outCode = 0x14; outEscaped = true; return true;
++        case 0x007B: outCode = 0x28; outEscaped = true; return true;
++        case 0x007D: outCode = 0x29; outEscaped = true; return true;
++        case 0x005C: outCode = 0x2F; outEscaped = true; return true;
++        case 0x005B: outCode = 0x3C; outEscaped = true; return true;
++        case 0x007E: outCode = 0x3D; outEscaped = true; return true;
++        case 0x005D: outCode = 0x3E; outEscaped = true; return true;
++        case 0x007C: outCode = 0x40; outEscaped = true; return true;
++        case 0x20AC: outCode = 0x65; outEscaped = true; return true;
++        default: break;
++    }
++    if (cp > 0xFFFF || cp == 0x001B) return false;
++    for (size_t i = 0; i < kGsm7BasicTable.size(); ++i) {
++        if (i == 0x1B) continue;
++        if (kGsm7BasicTable[i] == static_cast<uint16_t>(cp)) {
++            outCode = static_cast<uint8_t>(i);
++            return true;
++        }
++    }
++    return false;
++}
++
++void appendUtf8(std::string& out, uint32_t cp) {
++    if (cp <= 0x7F) {
++        out.push_back(static_cast<char>(cp));
++    } else if (cp <= 0x7FF) {
++        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
++        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++    } else if (cp <= 0xFFFF) {
++        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
++        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
++        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++    } else if (cp <= 0x10FFFF) {
++        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
++        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
++        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
++        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++    } else {
++        out.append("\xEF\xBF\xBD");  // U+FFFD
++    }
++}
++
++std::vector<uint32_t> utf8ToCodepoints(const std::string& utf8) {
++    std::vector<uint32_t> cps;
++    cps.reserve(utf8.size());
++    size_t i = 0;
++    const size_t n = utf8.size();
++    while (i < n) {
++        uint8_t b0 = static_cast<uint8_t>(utf8[i]);
++        if ((b0 & 0x80) == 0) {
++            cps.push_back(b0);
++            ++i;
++        } else if ((b0 & 0xE0) == 0xC0 && i + 1 < n) {
++            uint8_t b1 = static_cast<uint8_t>(utf8[i + 1]);
++            if ((b1 & 0xC0) == 0x80) {
++                cps.push_back(((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu));
++                i += 2;
++            } else {
++                cps.push_back(0xFFFD);
++                ++i;
++            }
++        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < n) {
++            uint8_t b1 = static_cast<uint8_t>(utf8[i + 1]);
++            uint8_t b2 = static_cast<uint8_t>(utf8[i + 2]);
++            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
++                cps.push_back(((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu));
++                i += 3;
++            } else {
++                cps.push_back(0xFFFD);
++                ++i;
++            }
++        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < n) {
++            uint8_t b1 = static_cast<uint8_t>(utf8[i + 1]);
++            uint8_t b2 = static_cast<uint8_t>(utf8[i + 2]);
++            uint8_t b3 = static_cast<uint8_t>(utf8[i + 3]);
++            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
++                cps.push_back(((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) |
++                              ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu));
++                i += 4;
++            } else {
++                cps.push_back(0xFFFD);
++                ++i;
++            }
++        } else {
++            cps.push_back(0xFFFD);
++            ++i;
++        }
++    }
++    return cps;
++}
++
++std::vector<uint16_t> codepointsToUtf16(const std::vector<uint32_t>& cps) {
++    std::vector<uint16_t> out;
++    out.reserve(cps.size());
++    for (uint32_t cp : cps) {
++        if (cp <= 0xFFFF) {
++            out.push_back(static_cast<uint16_t>(cp));
++        } else if (cp <= 0x10FFFF) {
++            uint32_t v = cp - 0x10000;
++            out.push_back(static_cast<uint16_t>(0xD800 + (v >> 10)));
++            out.push_back(static_cast<uint16_t>(0xDC00 + (v & 0x3FF)));
++        } else {
++            out.push_back(0xFFFD);
++        }
++    }
++    return out;
++}
++
++std::string decodeUtf16Be(const uint8_t* data, size_t byteLen) {
++    std::string out;
++    size_t i = 0;
++    while (i + 1 < byteLen) {
++        uint16_t u1 = static_cast<uint16_t>((static_cast<uint16_t>(data[i]) << 8) | data[i + 1]);
++        i += 2;
++        if (u1 >= 0xD800 && u1 <= 0xDBFF && i + 1 < byteLen) {
++            uint16_t u2 =
++                    static_cast<uint16_t>((static_cast<uint16_t>(data[i]) << 8) | data[i + 1]);
++            if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
++                i += 2;
++                uint32_t cp = 0x10000u + ((static_cast<uint32_t>(u1 - 0xD800u) << 10) |
++                                          static_cast<uint32_t>(u2 - 0xDC00u));
++                appendUtf8(out, cp);
++                continue;
++            }
++        }
++        appendUtf8(out, u1);
++    }
++    return out;
++}
++
++std::string decodeGsm7Packed(const uint8_t* data, size_t dataLen, size_t numSeptets,
++                             size_t fillBits) {
++    std::string out;
++    out.reserve(numSeptets);
++    bool escaped = false;
++    for (size_t i = 0; i < numSeptets; ++i) {
++        size_t bitPos = fillBits + i * 7;
++        size_t byteIdx = bitPos / 8;
++        size_t bitOff = bitPos % 8;
++        if (byteIdx >= dataLen) break;
++
++        uint8_t septet = static_cast<uint8_t>((data[byteIdx] >> bitOff) & 0x7Fu);
++        if (bitOff > 1 && (byteIdx + 1) < dataLen) {
++            septet = static_cast<uint8_t>(
++                    (septet | (static_cast<uint32_t>(data[byteIdx + 1]) << (8 - bitOff))) & 0x7Fu);
++        }
++
++        if (escaped) {
++            escaped = false;
++            appendUtf8(out, gsm7ExtensionToUnicode(septet));
++        } else if (septet == 0x1B) {
++            escaped = true;
++        } else {
++            appendUtf8(out, kGsm7BasicTable[septet]);
++        }
++    }
++    return out;
++}
++
++std::vector<uint8_t> packGsm7Septets(const std::vector<uint8_t>& septets, size_t fillBits) {
++    const size_t totalBits = fillBits + septets.size() * 7;
++    const size_t totalBytes = (totalBits + 7) / 8;
++    std::vector<uint8_t> out(totalBytes, 0);
++
++    for (size_t i = 0; i < septets.size(); ++i) {
++        size_t bitPos = fillBits + i * 7;
++        size_t byteIdx = bitPos / 8;
++        size_t bitOff = bitPos % 8;
++        uint8_t val = static_cast<uint8_t>(septets[i] & 0x7Fu);
++        out[byteIdx] |= static_cast<uint8_t>(val << bitOff);
++        if (bitOff > 1 && (byteIdx + 1) < totalBytes) {
++            out[byteIdx + 1] |= static_cast<uint8_t>(val >> (8 - bitOff));
++        }
++    }
++
++    // 3GPP TS 23.040 Section 9.2.3.16: if 7 spare padding bits remain in the last octet,
++    // pad them with 0x0D (<CR>) so a decoder never mistakes 0x00 for '@'.
++    if (totalBytes > 0 && (totalBits % 8) == 1) {
++        out[totalBytes - 1] |= static_cast<uint8_t>(0x0Du << 1);
++    }
++    return out;
++}
++
++int hexVal(char c) {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
++    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
++    return -1;
++}
++
++bool decodeHex(const std::string& hex, std::vector<uint8_t>& out) {
++    out.clear();
++    if (hex.empty() || (hex.size() % 2) != 0) return false;
++    out.reserve(hex.size() / 2);
++    for (size_t i = 0; i < hex.size(); i += 2) {
++        int hi = hexVal(hex[i]);
++        int lo = hexVal(hex[i + 1]);
++        if (hi < 0 || lo < 0) return false;
++        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
++    }
++    return true;
++}
++
++char bcdNibbleToChar(uint8_t nib) {
++    if (nib <= 9) return static_cast<char>('0' + nib);
++    switch (nib) {
++        case 0xA: return '*';
++        case 0xB: return '#';
++        case 0xC: return 'a';
++        case 0xD: return 'b';
++        case 0xE: return 'c';
++        default: return '\0';
++    }
++}
++
++int charToBcdNibble(char c) {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c == '*') return 0xA;
++    if (c == '#') return 0xB;
++    return -1;
++}
++
++uint8_t toSwappedBcd(int val) {
++    if (val < 0) val = 0;
++    if (val > 99) val %= 100;
++    return static_cast<uint8_t>(((val % 10) << 4) | (val / 10));
++}
++
++bool parseTwoDigits(const char* p, int& out) {
++    if (!std::isdigit(static_cast<unsigned char>(p[0])) ||
++        !std::isdigit(static_cast<unsigned char>(p[1]))) {
++        return false;
++    }
++    out = (p[0] - '0') * 10 + (p[1] - '0');
++    return true;
++}
++
++// Encodes 7-byte TP-SCTS (3GPP TS 23.040 Section 9.2.3.11).
++// Parses ISO-8601 strings from ModemManager (e.g. "2026-12-30T19:45:12+08:00" or "...Z"),
++// falling back to current local system time if empty or unparseable.
++void encodeTimestamp(const std::string& isoTimestamp, std::vector<uint8_t>& out) {
++    int year = 2026, month = 1, day = 1, hour = 0, minute = 0, second = 0;
++    int tzOffsetMinutes = 0;
++    bool parsed = false;
++
++    if (isoTimestamp.size() >= 19 && isoTimestamp[4] == '-' && isoTimestamp[7] == '-' &&
++        (isoTimestamp[10] == 'T' || isoTimestamp[10] == ' ') && isoTimestamp[13] == ':' &&
++        isoTimestamp[16] == ':') {
++        int yHi = 0, yLo = 0;
++        if (parseTwoDigits(isoTimestamp.c_str(), yHi) &&
++            parseTwoDigits(isoTimestamp.c_str() + 2, yLo) &&
++            parseTwoDigits(isoTimestamp.c_str() + 5, month) &&
++            parseTwoDigits(isoTimestamp.c_str() + 8, day) &&
++            parseTwoDigits(isoTimestamp.c_str() + 11, hour) &&
++            parseTwoDigits(isoTimestamp.c_str() + 14, minute) &&
++            parseTwoDigits(isoTimestamp.c_str() + 17, second)) {
++            year = yHi * 100 + yLo;
++            size_t tzPos = 19;
++            if (tzPos < isoTimestamp.size() &&
++                (isoTimestamp[tzPos] == '.' || isoTimestamp[tzPos] == ',')) {
++                ++tzPos;
++                while (tzPos < isoTimestamp.size() &&
++                       std::isdigit(static_cast<unsigned char>(isoTimestamp[tzPos]))) {
++                    ++tzPos;
++                }
++            }
++            if (tzPos < isoTimestamp.size()) {
++                char sign = isoTimestamp[tzPos];
++                if (sign == 'Z' || sign == 'z') {
++                    tzOffsetMinutes = 0;
++                } else if (sign == '+' || sign == '-') {
++                    int tzH = 0, tzM = 0;
++                    if (tzPos + 3 <= isoTimestamp.size() &&
++                        parseTwoDigits(isoTimestamp.c_str() + tzPos + 1, tzH)) {
++                        if (tzPos + 6 <= isoTimestamp.size() && isoTimestamp[tzPos + 3] == ':') {
++                            parseTwoDigits(isoTimestamp.c_str() + tzPos + 4, tzM);
++                        } else if (tzPos + 5 <= isoTimestamp.size()) {
++                            parseTwoDigits(isoTimestamp.c_str() + tzPos + 3, tzM);
++                        }
++                        tzOffsetMinutes = tzH * 60 + tzM;
++                        if (sign == '-') tzOffsetMinutes = -tzOffsetMinutes;
++                    }
++                }
++            }
++            if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour >= 0 && hour <= 23 &&
++                minute >= 0 && minute <= 59 && second >= 0 && second <= 59) {
++                parsed = true;
++            }
++        }
++    }
++
++    if (!parsed) {
++        std::time_t now = std::time(nullptr);
++        struct tm localTm {};
++        localtime_r(&now, &localTm);
++        year = localTm.tm_year + 1900;
++        month = localTm.tm_mon + 1;
++        day = localTm.tm_mday;
++        hour = localTm.tm_hour;
++        minute = localTm.tm_min;
++        second = localTm.tm_sec;
++        tzOffsetMinutes = static_cast<int>(localTm.tm_gmtoff / 60);
++    }
++
++    int yy = year % 100;
++    int tzQuarters = tzOffsetMinutes / 15;
++    bool tzNeg = tzQuarters < 0;
++    int absQuarters = std::abs(tzQuarters);
++    if (absQuarters > 79) absQuarters = 79;
++
++    out.push_back(toSwappedBcd(yy));
++    out.push_back(toSwappedBcd(month));
++    out.push_back(toSwappedBcd(day));
++    out.push_back(toSwappedBcd(hour));
++    out.push_back(toSwappedBcd(minute));
++    out.push_back(toSwappedBcd(second));
++    uint8_t tzByte = toSwappedBcd(absQuarters);
++    if (tzNeg) tzByte |= 0x08u;  // Bit 3 of byte 6 is sign bit per TS 23.040
++    out.push_back(tzByte);
++}
++
++void encodeOriginatingAddress(const std::string& sender, std::vector<uint8_t>& out) {
++    if (sender.empty()) {
++        out.push_back(0x00);  // Length 0
++        out.push_back(0x81);  // TOA unknown
++        return;
++    }
++
++    // Check if sender is a standard phone number (optional leading '+' + BCD digits).
++    bool isIntl = (sender[0] == '+');
++    size_t start = isIntl ? 1 : 0;
++    bool isNumeric = (start < sender.size());
++    std::vector<uint8_t> nibbles;
++    for (size_t i = start; i < sender.size(); ++i) {
++        char c = sender[i];
++        if (c == ' ' || c == '-' || c == '(' || c == ')') continue;
++        int nib = charToBcdNibble(c);
++        if (nib < 0) {
++            isNumeric = false;
++            break;
++        }
++        nibbles.push_back(static_cast<uint8_t>(nib));
++    }
++
++    if (isNumeric && !nibbles.empty() && nibbles.size() <= 20) {
++        out.push_back(static_cast<uint8_t>(nibbles.size()));  // Semi-octet digit count
++        out.push_back(isIntl ? 0x91u : 0x81u);
++        for (size_t i = 0; i < nibbles.size(); i += 2) {
++            uint8_t lo = nibbles[i] & 0x0Fu;
++            uint8_t hi = (i + 1 < nibbles.size()) ? (nibbles[i + 1] & 0x0Fu) : 0x0Fu;
++            out.push_back(static_cast<uint8_t>((hi << 4) | lo));
++        }
++        return;
++    }
++
++    // Alphanumeric sender address (TON=5, NPI=0 -> TOA=0xD0), max 11 GSM-7 septets.
++    std::vector<uint32_t> cps = utf8ToCodepoints(sender);
++    std::vector<uint8_t> septets;
++    for (uint32_t cp : cps) {
++        uint8_t code = 0;
++        bool esc = false;
++        if (!unicodeToGsm7(cp, code, esc)) {
++            code = 0x3F;  // '?'
++            esc = false;
++        }
++        size_t need = esc ? 2 : 1;
++        if (septets.size() + need > 11) break;
++        if (esc) septets.push_back(0x1B);
++        septets.push_back(code);
++    }
++    if (septets.empty()) {
++        out.push_back(0x00);
++        out.push_back(0x81);
++        return;
++    }
++
++    std::vector<uint8_t> packed = packGsm7Septets(septets, 0);
++    // Semi-octet count such that floor(addrLen * 4 / 7) == septets.size()
++    // and (addrLen + 1) / 2 == packed.size().
++    uint8_t addrLen = static_cast<uint8_t>((septets.size() * 7 + 3) / 4);
++    out.push_back(addrLen);
++    out.push_back(0xD0u);
++    out.insert(out.end(), packed.begin(), packed.end());
++}
++
++enum class SmsAlphabet {
++    Gsm7,
++    EightBit,
++    Ucs2,
++};
++
++SmsAlphabet dcsToAlphabet(uint8_t dcs) {
++    if ((dcs & 0x80u) == 0) {
++        switch ((dcs >> 2) & 0x03u) {
++            case 0: return SmsAlphabet::Gsm7;
++            case 1: return SmsAlphabet::EightBit;
++            case 2: return SmsAlphabet::Ucs2;
++            default: return SmsAlphabet::Gsm7;
++        }
++    }
++    if ((dcs & 0xF0u) == 0xF0u) {
++        return ((dcs & 0x04u) == 0) ? SmsAlphabet::Gsm7 : SmsAlphabet::EightBit;
++    }
++    if ((dcs & 0xF0u) == 0xE0u) {
++        return SmsAlphabet::Ucs2;
++    }
++    return SmsAlphabet::Gsm7;
++}
++
++}  // namespace
++
++bool decodeSmsSubmitPdu(const std::string& hexPdu, DecodedSubmitSms& out) {
++    out = DecodedSubmitSms{};
++    std::vector<uint8_t> pdu;
++    if (!decodeHex(hexPdu, pdu) || pdu.size() < 6) {
++        return false;
++    }
++
++    size_t pos = 0;
++    uint8_t firstOctet = pdu[pos++];
++    uint8_t mti = firstOctet & 0x03u;
++    if (mti != 0x01u) {
++        // Expect SMS-SUBMIT (MTI=01), but fail gracefully on invalid PDU types.
++        return false;
++    }
++
++    bool hasUdh = (firstOctet & 0x40u) != 0;
++    uint8_t vpf = (firstOctet >> 3) & 0x03u;
++
++    out.messageRef = pdu[pos++];
++
++    // TP-DA (Destination Address)
++    if (pos + 2 > pdu.size()) return false;
++    uint8_t daDigits = pdu[pos++];
++    uint8_t daToa = pdu[pos++];
++    size_t daByteLen = (static_cast<size_t>(daDigits) + 1) / 2;
++    if (pos + daByteLen > pdu.size()) return false;
++
++    uint8_t ton = (daToa >> 4) & 0x07u;
++    if (ton == 5) {
++        // Alphanumeric destination address
++        size_t septets = (static_cast<size_t>(daDigits) * 4) / 7;
++        out.destination = decodeGsm7Packed(pdu.data() + pos, daByteLen, septets, 0);
++    } else {
++        if (ton == 1) {
++            out.destination.push_back('+');
++        }
++        size_t emitted = 0;
++        for (size_t i = 0; i < daByteLen && emitted < daDigits; ++i) {
++            uint8_t b = pdu[pos + i];
++            uint8_t lo = b & 0x0Fu;
++            if (lo == 0x0Fu) break;
++            char c0 = bcdNibbleToChar(lo);
++            if (c0) out.destination.push_back(c0);
++            ++emitted;
++            if (emitted >= daDigits) break;
++
++            uint8_t hi = (b >> 4) & 0x0Fu;
++            if (hi == 0x0Fu) break;
++            char c1 = bcdNibbleToChar(hi);
++            if (c1) out.destination.push_back(c1);
++            ++emitted;
++        }
++    }
++    pos += daByteLen;
++
++    // TP-PID and TP-DCS
++    if (pos + 2 > pdu.size()) return false;
++    /* uint8_t tpPid = */ ++pos;
++    out.dcs = pdu[pos++];
++
++    // TP-VP
++    size_t vpLen = 0;
++    if (vpf == 0x02u) {
++        vpLen = 1;  // Relative
++    } else if (vpf == 0x01u || vpf == 0x03u) {
++        vpLen = 7;  // Enhanced or Absolute
++    }
++    if (pos + vpLen >= pdu.size()) return false;
++    pos += vpLen;
++
++    // TP-UDL
++    uint8_t udl = pdu[pos++];
++    SmsAlphabet alphabet = dcsToAlphabet(out.dcs);
++
++    size_t udhTotalBytes = 0;
++    if (hasUdh) {
++        if (pos >= pdu.size()) return false;
++        uint8_t udhl = pdu[pos++];
++        if (pos + udhl > pdu.size()) return false;
++        udhTotalBytes = static_cast<size_t>(udhl) + 1;
++
++        // Parse UDH Information Elements (check for 8-bit or 16-bit concat).
++        size_t iePos = pos;
++        size_t ieEnd = pos + udhl;
++        while (iePos + 2 <= ieEnd) {
++            uint8_t iei = pdu[iePos++];
++            uint8_t iedl = pdu[iePos++];
++            if (iePos + iedl > ieEnd) break;
++            if (iei == 0x00u && iedl == 3) {
++                out.concat.present = true;
++                out.concat.ref = pdu[iePos];
++                out.concat.total = pdu[iePos + 1];
++                out.concat.seq = pdu[iePos + 2];
++            } else if (iei == 0x08u && iedl == 4) {
++                out.concat.present = true;
++                out.concat.ref = static_cast<uint16_t>(
++                        (static_cast<uint16_t>(pdu[iePos]) << 8) | pdu[iePos + 1]);
++                out.concat.total = pdu[iePos + 2];
++                out.concat.seq = pdu[iePos + 3];
++            }
++            iePos += iedl;
++        }
++        pos += udhl;
++    }
++
++    const size_t remBytes = (pos <= pdu.size()) ? (pdu.size() - pos) : 0;
++    if (alphabet == SmsAlphabet::Gsm7) {
++        size_t headerSeptets = 0;
++        size_t fillBits = 0;
++        if (hasUdh) {
++            size_t headerBits = udhTotalBytes * 8;
++            headerSeptets = (headerBits + 6) / 7;
++            fillBits = headerSeptets * 7 - headerBits;
++        }
++        size_t textSeptets = (udl > headerSeptets) ? (udl - headerSeptets) : 0;
++        out.text = decodeGsm7Packed(pdu.data() + pos, remBytes, textSeptets, fillBits);
++    } else if (alphabet == SmsAlphabet::Ucs2) {
++        size_t textBytes = (udl > udhTotalBytes) ? (udl - udhTotalBytes) : 0;
++        textBytes = std::min(textBytes, remBytes);
++        out.text = decodeUtf16Be(pdu.data() + pos, textBytes);
++    } else {
++        // 8-bit data fallback: map each octet as ISO-8859-1 -> UTF-8.
++        size_t textBytes = (udl > udhTotalBytes) ? (udl - udhTotalBytes) : 0;
++        textBytes = std::min(textBytes, remBytes);
++        for (size_t i = 0; i < textBytes; ++i) {
++            appendUtf8(out.text, pdu[pos + i]);
++        }
++    }
++
++    return !out.destination.empty();
++}
++
++std::vector<std::vector<uint8_t>> encodeSmsDeliverPdus(const std::string& sender,
++                                                       const std::string& utf8Text,
++                                                       const std::string& isoTimestamp,
++                                                       uint8_t concatRef) {
++    std::vector<uint32_t> cps = utf8ToCodepoints(utf8Text);
++
++    // Try GSM 7-bit first (more compact, 160 septets single-part / 153 septets multi-part).
++    bool fitsGsm7 = true;
++    std::vector<uint8_t> gsm7Septets;
++    gsm7Septets.reserve(cps.size());
++    for (uint32_t cp : cps) {
++        uint8_t code = 0;
++        bool esc = false;
++        if (!unicodeToGsm7(cp, code, esc)) {
++            fitsGsm7 = false;
++            break;
++        }
++        if (esc) gsm7Septets.push_back(0x1B);
++        gsm7Septets.push_back(code);
++    }
++
++    auto buildDeliverHeader = [&](bool withUdh, uint8_t dcs) {
++        std::vector<uint8_t> pdu;
++        pdu.reserve(176);
++        pdu.push_back(0x00u);                        // SMSC address length = 0 (per TS 27.005)
++        pdu.push_back(withUdh ? 0x44u : 0x04u);      // TP-MTI=SMS-DELIVER, TP-MMS=1, optional UDHI
++        encodeOriginatingAddress(sender, pdu);       // TP-OA
++        pdu.push_back(0x00u);                        // TP-PID
++        pdu.push_back(dcs);                          // TP-DCS
++        encodeTimestamp(isoTimestamp, pdu);          // TP-SCTS (7 bytes)
++        return pdu;
++    };
++
++    std::vector<std::vector<uint8_t>> results;
++
++    if (fitsGsm7) {
++        if (gsm7Septets.size() <= 160) {
++            std::vector<uint8_t> pdu = buildDeliverHeader(/*withUdh=*/false, 0x00u);
++            pdu.push_back(static_cast<uint8_t>(gsm7Septets.size()));
++            std::vector<uint8_t> packed = packGsm7Septets(gsm7Septets, 0);
++            pdu.insert(pdu.end(), packed.begin(), packed.end());
++            results.push_back(std::move(pdu));
++            return results;
++        }
++
++        // Split GSM-7 septets into chunks of <= 153 septets without splitting 0x1B escapes.
++        std::vector<std::vector<uint8_t>> chunks;
++        size_t i = 0;
++        while (i < gsm7Septets.size() && chunks.size() < 255) {
++            size_t len = std::min<size_t>(153, gsm7Septets.size() - i);
++            if (len > 1 && i + len < gsm7Septets.size() && gsm7Septets[i + len - 1] == 0x1B) {
++                --len;
++            }
++            chunks.emplace_back(gsm7Septets.begin() + static_cast<std::ptrdiff_t>(i),
++                                gsm7Septets.begin() + static_cast<std::ptrdiff_t>(i + len));
++            i += len;
++        }
++
++        const uint8_t total = static_cast<uint8_t>(chunks.size());
++        for (size_t part = 0; part < chunks.size(); ++part) {
++            std::vector<uint8_t> pdu = buildDeliverHeader(/*withUdh=*/true, 0x00u);
++            // UDH = 6 bytes (UDHL=05, IEI=00, IEDL=03, ref, total, seq) = 48 bits -> 7 septets + 1 fill bit
++            const size_t headerSeptets = 7;
++            const size_t fillBits = 1;
++            pdu.push_back(static_cast<uint8_t>(headerSeptets + chunks[part].size()));
++            pdu.push_back(0x05u);
++            pdu.push_back(0x00u);
++            pdu.push_back(0x03u);
++            pdu.push_back(concatRef);
++            pdu.push_back(total);
++            pdu.push_back(static_cast<uint8_t>(part + 1));
++            std::vector<uint8_t> packed = packGsm7Septets(chunks[part], fillBits);
++            pdu.insert(pdu.end(), packed.begin(), packed.end());
++            results.push_back(std::move(pdu));
++        }
++        return results;
++    }
++
++    // UCS-2 / UTF-16BE (70 code units single-part / 67 code units multi-part)
++    std::vector<uint16_t> utf16 = codepointsToUtf16(cps);
++    if (utf16.size() <= 70) {
++        std::vector<uint8_t> pdu = buildDeliverHeader(/*withUdh=*/false, 0x08u);
++        pdu.push_back(static_cast<uint8_t>(utf16.size() * 2));
++        for (uint16_t u : utf16) {
++            pdu.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
++            pdu.push_back(static_cast<uint8_t>(u & 0xFFu));
++        }
++        results.push_back(std::move(pdu));
++        return results;
++    }
++
++    std::vector<std::vector<uint16_t>> chunks;
++    size_t i = 0;
++    while (i < utf16.size() && chunks.size() < 255) {
++        size_t len = std::min<size_t>(67, utf16.size() - i);
++        // Never split a UTF-16 high/low surrogate pair across chunks.
++        if (len > 1 && i + len < utf16.size() &&
++            utf16[i + len - 1] >= 0xD800 && utf16[i + len - 1] <= 0xDBFF) {
++            --len;
++        }
++        chunks.emplace_back(utf16.begin() + static_cast<std::ptrdiff_t>(i),
++                            utf16.begin() + static_cast<std::ptrdiff_t>(i + len));
++        i += len;
++    }
++
++    const uint8_t total = static_cast<uint8_t>(chunks.size());
++    for (size_t part = 0; part < chunks.size(); ++part) {
++        std::vector<uint8_t> pdu = buildDeliverHeader(/*withUdh=*/true, 0x08u);
++        const size_t udhBytes = 6;
++        pdu.push_back(static_cast<uint8_t>(udhBytes + chunks[part].size() * 2));
++        pdu.push_back(0x05u);
++        pdu.push_back(0x00u);
++        pdu.push_back(0x03u);
++        pdu.push_back(concatRef);
++        pdu.push_back(total);
++        pdu.push_back(static_cast<uint8_t>(part + 1));
++        for (uint16_t u : chunks[part]) {
++            pdu.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
++            pdu.push_back(static_cast<uint8_t>(u & 0xFFu));
++        }
++        results.push_back(std::move(pdu));
++    }
++    return results;
++}
++
++std::vector<uint8_t> encodeSmsDeliverPdu(const std::string& sender,
++                                         const std::string& utf8Text,
++                                         const std::string& isoTimestamp) {
++    auto pdus = encodeSmsDeliverPdus(sender, utf8Text, isoTimestamp, 1);
++    return pdus.empty() ? std::vector<uint8_t>{} : std::move(pdus.front());
++}
++
++}  // namespace android::hardware::radio::blanc
+diff --git a/radio/SmsPdu.h b/radio/SmsPdu.h
+new file mode 100644
+index 0000000..5a3aa96
+--- /dev/null
++++ b/radio/SmsPdu.h
+@@ -0,0 +1,55 @@
++/*
++ * Copyright (C) 2026 Motorola Razr Fold (blanc) Linux Bridge Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace android::hardware::radio::blanc {
++
++struct SmsConcatInfo {
++    bool present = false;
++    uint16_t ref = 0;
++    uint8_t total = 1;
++    uint8_t seq = 1;
++};
++
++struct DecodedSubmitSms {
++    std::string destination;
++    std::string text;  // UTF-8
++    uint8_t messageRef = 0;
++    uint8_t dcs = 0;
++    SmsConcatInfo concat;
++};
++
++// Decodes a 3GPP TS 23.040 SMS-SUBMIT TPDU given as an ASCII hex string
++// (without leading SMSC address, matching IRadioMessaging::sendSms GsmSmsMessage.pdu).
++// Supports GSM 7-bit default + extension alphabet, UCS-2 / UTF-16BE (with surrogate pairs),
++// 8-bit data fallback, and UDH (including 8-bit and 16-bit concatenated SMS headers).
++bool decodeSmsSubmitPdu(const std::string& hexPdu, DecodedSubmitSms& out);
++
++// Encodes an incoming SMS into one or more 3GPP TS 23.040 SMS-DELIVER PDUs
++// prefixed with a 0x00 SMSC address length octet per TS 27.005 (+CMT:) and
++// Android IRadioMessagingIndication::newSms().
++// Automatically selects GSM 7-bit when all characters fit, or UCS-2 (UTF-16BE) otherwise,
++// and splits long messages into concatenated PDUs with UDH IE 0x00 when needed.
++std::vector<std::vector<uint8_t>> encodeSmsDeliverPdus(const std::string& sender,
++                                                       const std::string& utf8Text,
++                                                       const std::string& isoTimestamp,
++                                                       uint8_t concatRef = 1);
++
++// Convenience helper returning the first SMS-DELIVER PDU (or empty vector on error).
++std::vector<uint8_t> encodeSmsDeliverPdu(const std::string& sender,
++                                         const std::string& utf8Text,
++                                         const std::string& isoTimestamp);
++
++}  // namespace android::hardware::radio::blanc
+diff --git a/radio/radio-blanc.rc b/radio/radio-blanc.rc
+index 77f1865..d9291c1 100644
+--- a/radio/radio-blanc.rc
++++ b/radio/radio-blanc.rc
+@@ -5,6 +5,8 @@ service vendor.radio-blanc /vendor/bin/hw/android.hardware.radio-service.blanc
+     capabilities NET_ADMIN NET_RAW
+     interface aidl android.hardware.radio.config.IRadioConfig/default
+     interface aidl android.hardware.radio.data.IRadioData/slot1
++    interface aidl android.hardware.radio.messaging.IRadioMessaging/slot1
+     interface aidl android.hardware.radio.modem.IRadioModem/slot1
+     interface aidl android.hardware.radio.network.IRadioNetwork/slot1
+     interface aidl android.hardware.radio.sim.IRadioSim/slot1
++    interface aidl android.hardware.radio.voice.IRadioVoice/slot1
+diff --git a/radio/radio-blanc.xml b/radio/radio-blanc.xml
+index 3ef129e..da48189 100644
+--- a/radio/radio-blanc.xml
++++ b/radio/radio-blanc.xml
+@@ -9,6 +9,11 @@
+         <fqname>IRadioData/slot1</fqname>
+         <version>4</version>
+     </hal>
++    <hal format="aidl">
++        <name>android.hardware.radio.messaging</name>
++        <fqname>IRadioMessaging/slot1</fqname>
++        <version>4</version>
++    </hal>
+     <hal format="aidl">
+         <name>android.hardware.radio.modem</name>
+         <fqname>IRadioModem/slot1</fqname>
+@@ -24,4 +29,9 @@
+         <fqname>IRadioSim/slot1</fqname>
+         <version>4</version>
+     </hal>
++    <hal format="aidl">
++        <name>android.hardware.radio.voice</name>
++        <fqname>IRadioVoice/slot1</fqname>
++        <version>4</version>
++    </hal>
+ </manifest>
+diff --git a/radio/service.cpp b/radio/service.cpp
+index 8627d18..b32718c 100644
+--- a/radio/service.cpp
++++ b/radio/service.cpp
+@@ -9,6 +9,8 @@
+  */
+ 
+ #include "BlancRadioHals.h"
++#include "BlancRadioMessaging.h"
++#include "BlancRadioVoice.h"
+ #include "ModemBridge.h"
+ 
+ #include <android-base/logging.h>
+@@ -58,7 +60,7 @@ void runService() {
+     base::SetMinimumLogSeverity(base::INFO);
+     LOG(INFO) << "Blanc Radio AIDL HAL service starting...";
+ 
+-    ABinderProcess_setThreadPoolMaxThreadCount(4);
++    ABinderProcess_setThreadPoolMaxThreadCount(8);
+     ABinderProcess_startThreadPool();
+ 
+     auto bridge = std::make_shared<ModemBridge>();
+@@ -66,14 +68,23 @@ void runService() {
+ 
+     publishRadioConfig(bridge);
+     auto dataHal = publishRadioHal<BlancRadioData>("slot1", slot1Context, bridge);
++    auto msgHal = publishRadioHal<BlancRadioMessaging>("slot1", slot1Context, bridge);
+     publishRadioHal<BlancRadioModem>("slot1", slot1Context, bridge);
+     auto netHal = publishRadioHal<BlancRadioNetwork>("slot1", slot1Context, bridge);
+     auto simHal = publishRadioHal<BlancRadioSim>("slot1", slot1Context, bridge);
++    auto voiceHal = publishRadioHal<BlancRadioVoice>("slot1", slot1Context, bridge);
+ 
+     // Mark slot connected before starting async bridge sync so early RIL polls
+     // never fail with IllegalStateException: Service not connected.
+     slot1Context->setConnected();
+ 
++    bridge->setCallCallback([voiceHal](const CallInfo& call) {
++        if (voiceHal) voiceHal->onCallStateEvent(call);
++    });
++    bridge->setSmsCallback([msgHal](const SmsInfo& sms) {
++        if (msgHal) msgHal->onSmsReceived(sms);
++    });
++
+     bridge->start([netHal, simHal, dataHal](const ModemSnapshot& snap) {
+         if (simHal) simHal->onModemChanged(snap);
+         if (netHal) netHal->onModemChanged(snap);
