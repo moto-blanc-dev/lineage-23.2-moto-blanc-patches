@@ -1,0 +1,166 @@
+From 9cb06f6e37ae9c9f26d82219eadce9f68698534d Mon Sep 17 00:00:00 2001
+From: moto-blanc-dev <hcgstd@proton.me>
+Date: Thu, 31 Dec 2026 16:25:36 +0800
+Subject: [PATCH] blanc: route cellular DNS via waydroid0 gateway and honor
+ real bearer MTU
+
+---
+ radio/BlancRadioHals.cpp | 67 +++++++++++++++++++++++++++++++++++-----
+ radio/ModemBridge.cpp    |  1 +
+ radio/ModemBridge.h      |  1 +
+ 3 files changed, 62 insertions(+), 7 deletions(-)
+
+diff --git a/radio/BlancRadioHals.cpp b/radio/BlancRadioHals.cpp
+index 9d9658a..e69ffe3 100644
+--- a/radio/BlancRadioHals.cpp
++++ b/radio/BlancRadioHals.cpp
+@@ -22,9 +22,15 @@
+ #include <libminradio/sim/IccUtils.h>
+ #include <libnetdevice/libnetdevice.h>
+ 
++#include <net/if.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
+ #include <algorithm>
+ #include <cctype>
+ #include <cstdint>
++#include <cstring>
+ #include <vector>
+ 
+ #define RADIO_MODULE "BlancRadio"
+@@ -998,6 +1004,28 @@ std::pair<std::string, std::string> resolveRmnetAddrAndGw(int32_t slotIdx) {
+     return {"192.168.240" + hostOctet, "192.168.240.1"};
+ }
+ 
++int32_t resolveEffectiveMtu(int32_t bridgeMtu) {
++    // Honor the real modem bearer MTU reported by host bridge (e.g. 1430 on QMAP),
++    // defaulting to 1430 (standard 3GPP LTE/5G MTU) instead of 1500 so TCP/TLS traffic
++    // (including Strict Private DNS DoT/DoH and HTTPS) avoids cellular PMTU drops.
++    if (bridgeMtu >= 1280 && bridgeMtu <= 1492) {
++        return bridgeMtu;
++    }
++    return 1430;
++}
++
++bool setInterfaceMtu(const char* ifname, int32_t mtu) {
++    if (!ifname || mtu < 1280 || mtu > 1500) return false;
++    int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) return false;
++    struct ifreq ifr {};
++    std::strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
++    ifr.ifr_mtu = mtu;
++    const bool ok = (::ioctl(fd, SIOCSIFMTU, &ifr) == 0);
++    ::close(fd);
++    return ok;
++}
++
+ }  // namespace
+ 
+ BlancRadioData::BlancRadioData(std::shared_ptr<minimal::SlotContext> context,
+@@ -1023,8 +1051,21 @@ void BlancRadioData::onModemChanged(const ModemSnapshot& snap) {
+                     (void)netdevice::down(iface);
+                 }
+             }
+-        } else if (!mLastDataConnected && getDataCallListBase().empty()) {
+-            shouldNudge = true;
++        } else {
++            auto active = getDataCallListBase();
++            if (active.empty()) {
++                if (!mLastDataConnected) {
++                    shouldNudge = true;
++                }
++            } else {
++                const int32_t effectiveMtu = resolveEffectiveMtu(s.mtu);
++                if (active.front().mtuV4 != effectiveMtu) {
++                    (void)setInterfaceMtu(iface, effectiveMtu);
++                    auto updated = active.front();
++                    updated.mtuV4 = effectiveMtu;
++                    setupDataCallBase(updated);
++                }
++            }
+         }
+         mLastDataConnected = ready;
+     }
+@@ -1146,9 +1187,11 @@ ScopedAStatus BlancRadioData::setupDataCall(
+     }
+ 
+     auto [rmnetIp, rmnetGw] = resolveRmnetAddrAndGw(idx);
++    const int32_t effectiveMtu = resolveEffectiveMtu(s.mtu);
+     bool ifaceOk = netdevice::exists(iface);
+     if (ifaceOk) {
+         (void)netdevice::setAddr4(iface, rmnetIp, 24);
++        (void)setInterfaceMtu(iface, effectiveMtu);
+         ifaceOk = netdevice::up(iface);
+     }
+ 
+@@ -1164,6 +1207,16 @@ ScopedAStatus BlancRadioData::setupDataCall(
+         return ok();
+     }
+ 
++    // Route cellular DNS via Waydroid's local bridge gateway (192.168.240.1,
++    // dnsmasq -> host systemd-resolved) just like eth0. Host systemd-resolved
++    // already tracks the active uplink's real carrier DNS (qmapmux0.0 / qmapmux0.1)
++    // and survives Wi-Fi <-> cellular handovers without stale NAT state.
++    // Do NOT inject hardcoded public DoH/DoT resolvers (8.8.8.8 / 223.5.5.5) or
++    // external carrier DoT IPs directly onto rmnet*: in Android's default
++    // opportunistic Private DNS mode, 8.8.8.8 triggers Google QUIC DoH (30s timeout)
++    // and external port-853 DoT servers stall across cellular NAT / handovers.
++    // Users who explicitly configure a Strict Private DNS hostname in Settings still
++    // resolve it via rmnetGw and connect directly over rmnet* with the real bearer MTU.
+     std::vector<std::string> resolvedDns;
+     auto pushUniqueDns = [&](const std::string& ip) {
+         if (ip.empty()) return;
+@@ -1171,11 +1224,11 @@ ScopedAStatus BlancRadioData::setupDataCall(
+             resolvedDns.push_back(ip);
+         }
+     };
+-    pushUniqueDns(s.dns1);
+-    pushUniqueDns(s.dns2);
+     pushUniqueDns(rmnetGw);
+-    pushUniqueDns("223.5.5.5");
+-    pushUniqueDns("8.8.8.8");
++    if (resolvedDns.empty()) {
++        pushUniqueDns(s.dns1);
++        pushUniqueDns(s.dns2);
++    }
+ 
+     aidlData::SetupDataCallResult result{
+             .cause = aidlData::DataCallFailCause::NONE,
+@@ -1193,7 +1246,7 @@ ScopedAStatus BlancRadioData::setupDataCall(
+             .dnses = std::move(resolvedDns),
+             .gateways = {rmnetGw},
+             .pcscf = {},
+-            .mtuV4 = 1500,
++            .mtuV4 = effectiveMtu,
+             .mtuV6 = 0,
+             .defaultQos = {},
+             .qosSessions = {},
+diff --git a/radio/ModemBridge.cpp b/radio/ModemBridge.cpp
+index 6b9259d..afc19bc 100644
+--- a/radio/ModemBridge.cpp
++++ b/radio/ModemBridge.cpp
+@@ -472,6 +472,7 @@ bool ModemBridge::parseSlotJson(const std::string& json, int32_t defaultSlotIdx,
+     any |= jsonGetInt(json, "signalQuality", s.signalQuality);
+     any |= jsonGetInt(json, "signalDbm", s.signalDbm);
+     any |= jsonGetInt(json, "signalLevel", s.signalLevel);
++    any |= jsonGetInt(json, "mtu", s.mtu);
+     any |= jsonGetUint32(json, "cellId", s.cellId);
+     any |= jsonGetUint32(json, "tac", s.tac);
+ 
+diff --git a/radio/ModemBridge.h b/radio/ModemBridge.h
+index 184062f..c42d290 100644
+--- a/radio/ModemBridge.h
++++ b/radio/ModemBridge.h
+@@ -37,6 +37,7 @@ struct SlotSnapshot {
+     int32_t signalQuality = 0;   // 0..100
+     int32_t signalDbm = -113;    // negative dBm (e.g. -58)
+     int32_t signalLevel = 0;     // 0..4
++    int32_t mtu = 0;             // real bearer MTU reported by host bridge (e.g. 1430)
+     uint32_t cellId = 0;
+     uint32_t tac = 0;
+ 
+-- 
+2.98.0
+
